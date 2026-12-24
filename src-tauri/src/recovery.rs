@@ -617,7 +617,9 @@ pub fn sync_auto_restart(enabled: bool) {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::System::Recovery::{RegisterApplicationRestart, UnregisterApplicationRestart};
-        if allowed {
+        // Windows keeps only the command line, not the environment: it would bring a test
+        // instance back without its profile, on the operator's data.
+        if allowed && !crate::app_identity::has_profile() {
             let wide: Vec<u16> = RECOVERED_FLAG.encode_utf16().chain(std::iter::once(0)).collect();
             // Flags 0: restart after a crash, a hang, an update and a reboot.
             // Windows only restarts a process that ran for at least 60 s,

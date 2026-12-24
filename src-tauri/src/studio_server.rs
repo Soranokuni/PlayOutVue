@@ -651,7 +651,7 @@ pub fn get_preset_storage_path<R: Runtime>(app: &AppHandle<R>) -> PathBuf {
         return app_dir.join("advisory_default_preset.json");
     }
     dirs_next::data_dir()
-        .map(|d| d.join("PlayOutVue").join("advisory_default_preset.json"))
+        .map(|d| d.join(crate::app_identity::template_folder()).join("advisory_default_preset.json"))
         .unwrap_or_else(|| PathBuf::from("./advisory_default_preset.json"))
 }
 

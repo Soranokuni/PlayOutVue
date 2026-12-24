@@ -20,6 +20,7 @@ param(
     # Left out: the release builds of the two checkouts, side by side.
     [string]$Transcoder,
     [string]$Aether,
+    # A folder of its own; it is made if it does not exist.
     [string]$Root = 'D:\aether-rig',
     [string]$VideoMode = '1080i5000',
     [int]$TranscoderPort = 4363,
@@ -49,16 +50,19 @@ function Stop-Rig {
     if (-not (Test-Path -LiteralPath $state)) { return }
     # Into a variable first: 5.1 sends a JSON list down a pipe as one thing.
     $parts = Get-Content -LiteralPath $state -Raw | ConvertFrom-Json
+    $left = @()
     foreach ($p in $parts) {
         # The start time is checked too: Windows reuses process ids.
         $live = Get-Process -Id $p.id -ErrorAction SilentlyContinue
         if ($live -and [Math]::Abs(($live.StartTime.ToUniversalTime() - ([DateTime]$p.started).ToUniversalTime()).TotalSeconds) -lt 2) {
             # Not through a pipe: in 5.1 anything taskkill says on stderr would end this script here.
             $kill = Start-Process taskkill.exe -ArgumentList '/PID', $p.id, '/T', '/F' -WindowStyle Hidden -PassThru -Wait
-            if ($kill.ExitCode -and (Get-Process -Id $p.id -ErrorAction SilentlyContinue)) { Write-Warning "Could not stop $($p.name) (pid $($p.id))."; continue }
+            if ($kill.ExitCode -and (Get-Process -Id $p.id -ErrorAction SilentlyContinue)) { Write-Warning "Could not stop $($p.name) (pid $($p.id))."; $left += $p; continue }
             Write-Host "  stopped $($p.name)"
         }
     }
+    # What is still alive stays on the list, for the next try.
+    if ($left.Count) { Write-Text $state (ConvertTo-Json @($left)); throw 'Some parts of the rig are still running.' }
     Remove-Item -LiteralPath $state
 }
 if ($Stop) { Stop-Rig; return }
@@ -87,7 +91,20 @@ foreach ($f in $engineExe, $Transcoder, $Aether) { if (-not (Test-Path -LiteralP
 foreach ($t in 'ffmpeg', 'node') { if (-not (Get-Command $t -ErrorAction SilentlyContinue)) { throw "$t is not on the PATH." } }
 # Without profile support Aether would open on the operator's own data. Look before starting it.
 if (-not [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Aether).Path)).Contains('AETHER_PROFILE')) { throw "This Aether has no AETHER_PROFILE support, so it would use your real settings and rundown: $Aether" }
+
+# The rig mirrors into $Root\engine, so $Root has to be a folder of its own.
+$Root = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+$Engine = (Resolve-Path -LiteralPath $Engine).Path.TrimEnd('\')
+$marker = Join-Path $Root '.aether-rig'
+if ($Root.Length -le 3) { throw "-Root must be a folder of its own, not a drive: $Root" }
+if ("$Root\".StartsWith("$Engine\", 'OrdinalIgnoreCase') -or "$Engine\".StartsWith("$Root\", 'OrdinalIgnoreCase')) { throw "-Root and -Engine must not be inside one another: $Root, $Engine" }
+if ((Test-Path -LiteralPath $Root) -and -not (Test-Path -LiteralPath $marker) -and @(Get-ChildItem -LiteralPath $Root -Force).Count) { throw "-Root holds files the rig did not make: $Root. Give an empty folder, or one that does not exist yet." }
 Stop-Rig
+# Two Aethers on one engine: the second is read-only, and the first could act on the rig's engine.
+$other = $null
+if ([Threading.Mutex]::TryOpenExisting('Local\PlayOutVue_Instance_Port_5250', [ref]$other)) { $other.Dispose(); throw 'Another Aether is open. Close it and run this again.' }
+New-Item -ItemType Directory -Force -Path $Root | Out-Null
+Write-Text $marker 'Made by scripts/rig.ps1. Everything in this folder can be deleted.'
 foreach ($port in 5250, $TranscoderPort, $DebugPort) { if (Test-Port $port) { throw "Port $port is in use. Close the program that holds it (Get-NetTCPConnection -LocalPort $port) and run this again." } }
 
 $total = [Diagnostics.Stopwatch]::StartNew()

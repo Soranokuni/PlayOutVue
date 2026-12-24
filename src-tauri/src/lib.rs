@@ -211,7 +211,7 @@ pub fn run() {
     }
 
     let mut context = tauri::generate_context!();
-    if app_identity::identifier() != app_identity::DEFAULT_IDENTIFIER {
+    if app_identity::has_profile() {
         context.config_mut().identifier = app_identity::identifier().to_string();
         // A test instance must not be mistaken for the one on air.
         for window in &mut context.config_mut().app.windows {

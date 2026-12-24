@@ -417,7 +417,7 @@ fn resolve_caspar_template_dir<R: Runtime>(app: Option<&AppHandle<R>>, explicit:
     }
 
     dirs_next::data_dir()
-        .map(|d| d.join("PlayOutVue").join("templates"))
+        .map(|d| d.join(crate::app_identity::template_folder()).join("templates"))
         .unwrap_or_else(|| PathBuf::from("./templates"))
 }
 
@@ -560,7 +560,7 @@ pub async fn open_cg_studio_in_browser<R: Runtime>(
     } else {
         // Fallback to app data directory
         let fallback = dirs_next::data_dir()
-            .map(|d| d.join("PlayOutVue").join("templates").join("playout").join("advisory.html"))
+            .map(|d| d.join(crate::app_identity::template_folder()).join("templates").join("playout").join("advisory.html"))
             .unwrap_or_else(|| PathBuf::from("./templates/playout/advisory.html"));
         if !fallback.exists() {
             if let Some(parent) = fallback.parent() {
@@ -638,7 +638,7 @@ pub async fn open_advisory_in_editor<R: Runtime>(
         advisory_file
     } else {
         dirs_next::data_dir()
-            .map(|d| d.join("PlayOutVue").join("templates").join("playout").join("advisory.html"))
+            .map(|d| d.join(crate::app_identity::template_folder()).join("templates").join("playout").join("advisory.html"))
             .unwrap_or_else(|| PathBuf::from("./templates/playout/advisory.html"))
     };
 
@@ -678,7 +678,7 @@ pub async fn open_template_directory<R: Runtime>(
         base_dir
     } else {
         dirs_next::data_dir()
-            .map(|d| d.join("PlayOutVue").join("templates").join("playout"))
+            .map(|d| d.join(crate::app_identity::template_folder()).join("templates").join("playout"))
             .unwrap_or_else(|| PathBuf::from("./templates/playout"))
     };
 
