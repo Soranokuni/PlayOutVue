@@ -3,6 +3,7 @@ import { vTooltip } from '../lib/tooltip';
 import { computed } from 'vue';
 import { useIngestorStatusStore } from '../stores/ingestorStatus';
 import { useSettingsStore } from '../stores/settings';
+import { APP_VERSION } from '../lib/appVersion';
 
 const status = useIngestorStatusStore();
 const settings = useSettingsStore();
@@ -15,6 +16,9 @@ const tooltip = computed(() => {
             : 'unknown';
         if (status.isAuthRejected) {
             return `Ingestor reachable but rejecting the API token (HTTP 401)\n${base}\nSet the token under Settings > PlayoutTranscode Ingestor API\nLast heartbeat: ${seen}`;
+        }
+        if (status.hasOtherVersion) {
+            return `Ingestor online, but another version\nPlayoutTranscode ${status.transcoderVersion}, Aether ${APP_VERSION}\nInstall the same version of both\n${base}\nLast heartbeat: ${seen}`;
         }
         return `Ingestor online\n${base}\nLast heartbeat: ${seen}`;
     }
@@ -32,6 +36,7 @@ const tooltip = computed(() => {
       :class="{
         online: status.isIngestorOnline && !status.isAuthRejected,
         'auth-rejected': status.isAuthRejected,
+        'other-version': status.hasOtherVersion && !status.isAuthRejected,
         offline: !status.isIngestorOnline
       }"
     ></span>
@@ -71,6 +76,11 @@ const tooltip = computed(() => {
   background: var(--status-warning);
 }
 
+/* It works, but the two programs are not the same version: amber, and still. */
+.status-dot.other-version {
+  background: var(--status-warning);
+}
+
 /* PERF: this dot sits in the always-visible control bar. The ping used to
    animate `box-shadow`, repainting it every frame for the whole session. The
    expanding ring is now a sibling overlay whose opacity and transform animate
@@ -94,6 +104,10 @@ const tooltip = computed(() => {
 .status-dot.online::after {
   color: var(--status-ready);
   opacity: var(--opacity-muted);
+}
+
+.status-dot.other-version::after {
+  color: var(--status-warning);
 }
 
 .status-dot.auth-rejected::after {

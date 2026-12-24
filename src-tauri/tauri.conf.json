@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Aether",
-  "version": "3.0.0",
+  "version": "4.0.0-alpha.0",
   "identifier": "com.playout.client",
   "build": {
     "frontendDist": "../dist",

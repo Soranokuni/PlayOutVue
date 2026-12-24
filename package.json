@@ -1,6 +1,6 @@
 {
   "name": "aether-playout",
-  "version": "3.0.0",
+  "version": "4.0.0-alpha.0",
   "description": "Professional Master Control Playout & Automation Client for CasparCG and PlayoutTranscode",
   "author": "Alex Fountas (Soranokuni) <fountasalexandros@gmail.com> (https://github.com/Soranokuni)",
   "contributors": [

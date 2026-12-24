@@ -38,6 +38,7 @@ import { useIngestorStatusStore } from './stores/ingestorStatus';
 import { useMediaLibraryStore } from './stores/mediaLibrary';
 import { useOperatorShortcuts, activeModalName, closeCommandPalette, activeInspectorItem, openInspectorModal, closeInspectorModal } from './composables/useOperatorShortcuts';
 import { advanceNext, manualTakeFailure, engineRecovery, dismissEngineRecovery, engineMode } from './services/caspar';
+import { APP_VERSION } from './lib/appVersion';
 import { persistenceFault, clearPersistenceFault } from './lib/persistenceStorage';
 import { frontendFaults, dismissFrontendFault } from './lib/frontendFaults';
 import {
@@ -294,7 +295,6 @@ const toggleControlBarMore = () => {
 };
 
 const APP_NAME = 'Aether';
-const APP_VERSION = '3.0';
 
 const appHighlights = [
   'Multi-playlist rundown planning with separate offline prep and on-air control.',
@@ -842,10 +842,11 @@ onMounted(async () => {
   const studioPresetPromise = invoke<any>('get_studio_default_preset').catch(() => null);
   const [heartbeatUnlisten, haltedUnlisten] = await Promise.all([
     listen('ingestor-heartbeat',
-      (event: { payload: { online: boolean; last_seen_at: number; error?: string; auth_rejected?: boolean } }) => {
+      (event: { payload: { online: boolean; last_seen_at: number; error?: string; auth_rejected?: boolean; version?: string | null } }) => {
         const payload = event.payload;
         ingestorStatus.setOnline(payload.online, payload.last_seen_at);
         ingestorStatus.setAuthRejected(payload.auth_rejected === true);
+        if (payload.online) ingestorStatus.setTranscoderVersion(payload.version);
         if (!payload.online && payload.error) {
           ingestorStatus.logWarning('ingestor-heartbeat', `Connection lost: ${payload.error}`);
         }
@@ -1322,6 +1323,9 @@ onUnmounted(() => {
             </div>
             <button type="button" class="btn btn--icon btn--sm ctrl-meta-close" @click.stop="closeFooterPanels" aria-label="Close info">×</button>
           </div>
+          <p v-if="ingestorStatus.hasOtherVersion" class="ctrl-meta-copy ctrl-meta-warning">
+            PlayoutTranscode is {{ ingestorStatus.transcoderVersion }}. Install the same version of both.
+          </p>
           <p class="ctrl-meta-copy">Broadcast playout control built for rundown-driven operations and rapid operator decisions.</p>
           <ul class="ctrl-meta-list">
             <li v-for="item in appHighlights" :key="item">{{ item }}</li>
@@ -1966,6 +1970,10 @@ onUnmounted(() => {
   font-size: var(--fs-lg);
   font-weight: var(--fw-bold);
   color: var(--text-primary);
+}
+
+.ctrl-meta-copy.ctrl-meta-warning {
+  color: var(--status-warning);
 }
 
 .ctrl-meta-copy {

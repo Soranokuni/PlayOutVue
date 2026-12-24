@@ -2,6 +2,7 @@ import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { useSettingsStore } from './settings';
+import { APP_VERSION } from '../lib/appVersion';
 
 export type DiagnosticLevel = 'warn' | 'error';
 
@@ -27,6 +28,13 @@ export const useIngestorStatusStore = defineStore(
         // heartbeat result from this session may report "offline".
         const checkedThisSession = ref(false);
 
+        // What the transcoder says it is. Null while offline, or when it is too
+        // old to say: neither is a reason to warn.
+        const transcoderVersion = ref<string | null>(null);
+        const hasOtherVersion = computed(
+            () => isIngestorOnline.value && !!transcoderVersion.value && transcoderVersion.value !== APP_VERSION
+        );
+
         const isOffline = computed(() => !isIngestorOnline.value);
         const isAuthRejected = computed(() => isIngestorOnline.value && authRejected.value);
 
@@ -49,6 +57,15 @@ export const useIngestorStatusStore = defineStore(
                     'Ingestor rejected the API token (HTTP 401). Set the token from `PlayoutTranscode gen-token` under Settings > PlayoutTranscode Ingestor API.',
                     'error'
                 );
+            }
+        }
+
+        function setTranscoderVersion(version: string | null | undefined) {
+            const next = version || null;
+            if (next === transcoderVersion.value) return;
+            transcoderVersion.value = next;
+            if (next && next !== APP_VERSION) {
+                log('version', `Aether is ${APP_VERSION} and PlayoutTranscode is ${next}. Install the same version of both.`);
             }
         }
 
@@ -94,8 +111,11 @@ export const useIngestorStatusStore = defineStore(
             isOffline,
             isAuthRejected,
             checkedThisSession,
+            transcoderVersion,
+            hasOtherVersion,
             setOnline,
             setAuthRejected,
+            setTranscoderVersion,
             log,
             logWarning,
             logError,

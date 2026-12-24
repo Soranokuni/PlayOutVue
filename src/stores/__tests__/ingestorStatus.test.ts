@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { setActivePinia, createPinia } from 'pinia';
 import { useIngestorStatusStore } from '../ingestorStatus';
 import { useSettingsStore } from '../settings';
+import { APP_VERSION } from '../../lib/appVersion';
 
 const mockInvoke = vi.fn(() => Promise.resolve());
 
@@ -58,5 +59,42 @@ describe('ingestorStatus auth rejection', () => {
             expect(pick).not.toContain('authRejected');
         }
         expect(store.authRejected).toBe(false);
+    });
+});
+
+// Aether and PlayoutTranscode of one release carry the same version. The check
+// is a hint, so it stays quiet whenever it cannot know.
+describe('ingestorStatus transcoder version', () => {
+    beforeEach(() => {
+        mockInvoke.mockClear();
+        setActivePinia(createPinia());
+    });
+
+    it('warns only about a version that is known, different and online', () => {
+        const status = useIngestorStatusStore();
+        status.setOnline(true);
+        expect(status.hasOtherVersion).toBe(false);
+        status.setTranscoderVersion(null);
+        expect(status.hasOtherVersion).toBe(false);
+        status.setTranscoderVersion(APP_VERSION);
+        expect(status.hasOtherVersion).toBe(false);
+        status.setTranscoderVersion('3.0.0');
+        expect(status.hasOtherVersion).toBe(true);
+        status.setOnline(false);
+        expect(status.hasOtherVersion).toBe(false);
+    });
+
+    it('compares the whole text', () => {
+        const status = useIngestorStatusStore();
+        status.setOnline(true);
+        status.setTranscoderVersion(`${APP_VERSION}.1`);
+        expect(status.hasOtherVersion).toBe(true);
+    });
+
+    it('logs a difference once, not on every heartbeat', () => {
+        const status = useIngestorStatusStore();
+        for (let i = 0; i < 3; i++) status.setTranscoderVersion('3.0.0');
+        expect(mockInvoke).toHaveBeenCalledTimes(1);
+        expect(mockInvoke).toHaveBeenCalledWith('push_diagnostic_log', expect.objectContaining({ level: 'warn', scope: 'version' }));
     });
 });

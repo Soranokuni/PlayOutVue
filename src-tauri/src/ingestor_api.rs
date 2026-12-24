@@ -345,6 +345,17 @@ pub struct HeartbeatEvent {
     /// alone cannot tell "reachable" from "reachable but rejecting us".
     #[serde(default)]
     pub auth_rejected: bool,
+    /// The service's own version, from the health answer. `None` when it is
+    /// offline or too old to say.
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+/// The `version` of a health answer, if it states one.
+fn health_version(body: &str) -> Option<String> {
+    let health: serde_json::Value = serde_json::from_str(body).ok()?;
+    let version = health.get("version")?.as_str()?.trim();
+    (!version.is_empty() && version.len() <= 64).then(|| version.to_string())
 }
 
 /// Audit T2-6: every asset id is interpolated into a URL path. Accept only a
@@ -1351,12 +1362,17 @@ pub fn spawn_ingestor_heartbeat<R: Runtime>(app: AppHandle<R>) {
             // `/api/health` is exempt from the token, so this only proves the
             // service is reachable; `auth_rejected` carries whether our
             // authenticated calls are currently being accepted.
+            let mut version = None;
             let (online, error) = match IngestorClient::connect(&app, None) {
                 Ok(ingestor) => {
                     let url = format!("{}/api/health", ingestor.base_url);
                     match ingestor.get(&url).send().await {
                         Ok(response) => {
                             if response.status().is_success() {
+                                version = read_body_capped(response)
+                                    .await
+                                    .ok()
+                                    .and_then(|body| health_version(&body));
                                 (true, None)
                             } else {
                                 (
@@ -1394,6 +1410,7 @@ pub fn spawn_ingestor_heartbeat<R: Runtime>(app: AppHandle<R>) {
                 last_seen_at: now_ms(),
                 error,
                 auth_rejected,
+                version,
             };
 
             let _ = app.emit("ingestor-heartbeat", payload);
@@ -2112,6 +2129,16 @@ pub async fn fetch_media_root<R: Runtime>(app: &AppHandle<R>) -> MediaRootFetch 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn health_version_is_optional() {
+        assert_eq!(health_version(r#"{"status":"ok","version":"4.0.0-alpha.0"}"#).as_deref(), Some("4.0.0-alpha.0"));
+        // Older services, and anything that is not the expected answer, say nothing.
+        assert_eq!(health_version(r#"{"status":"ok"}"#), None);
+        assert_eq!(health_version(r#"{"version":4}"#), None);
+        assert_eq!(health_version(r#"{"version":" "}"#), None);
+        assert_eq!(health_version("OK"), None);
+    }
 
     #[test]
     fn media_root_v2_reply_parses_the_c1_shape() {
