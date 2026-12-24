@@ -1,4 +1,5 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { layers } from './candidate.mjs'
@@ -28,6 +29,9 @@ const EVERY_STEP = [
   0, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.92, 1.05, 1.2, 1.5, 15, 30.88, 30.95, 31.1, 31.2, 31.32, 31.45,
   31.6, 31.75, 31.95, 32.1, 45, 61.75, 61.9, 62.05, 62.2, 62.35, 62.5, 62.7, 90, 3600,
 ]
+/** Where a row is cut: while it enters, holds, changes to the warning, holds again and leaves. */
+const CUTS = [0.3, 1.3, 15, 31.05, 31.5, 45, 62.2]
+const AFTER_CUT = [0, 0.1, 0.3, 0.6, 1.1, 5, 31.1, 31.6, 45, 62.2, 64]
 const PIXELS = [0.2, 0.6, 5, 31.1, 31.5, 45, 62, 62.3, 90]
 
 const live = JSON.parse(readFileSync(path.join(TEMPLATES, 'advisory_default_preset.json'), 'utf8'))
@@ -37,7 +41,8 @@ let stage: Awaited<ReturnType<typeof openStage>>
 const reference = ['/reference/advisory.html?onair=1']
 const candidate = (root = 'candidate') => layers.map((layer: any) => `/${root}/${layer.url}`)
 const forLayers = (payload: any) => layers.map((layer: any) => layer.data(payload))
-const job = (row: Row, fault = (p: any) => p) => ({
+const job = (row: Row, fault = (p: any) => p, times?: number[]) => ({
+  times,
   name: rowName(row),
   reference: frozenPayload(row),
   candidate: forLayers(fault(livePayload(row, styling))),
@@ -50,6 +55,15 @@ const row = (rating: string, descriptors: string, more: Partial<Row> = {}): Row 
   tag: 'none',
   ...more,
 })
+
+const cutRows = [
+  row('16', 'violence sex', { tp: true, tag: 'live' }),
+  row('12', 'violence'),
+  row('k', '', { tag: 'movie' }),
+  row('18', 'language', { badgeOnly: true, tag: 'news' }),
+  row('8', '', { badgeOnly: true }),
+  row('none', ''),
+]
 
 async function open(page: any, root?: string) {
   await page.run((a: any, b: any) => Promise.all([load('reference', a), load('candidate', b)]).then(() => null), reference, candidate(root))
@@ -135,8 +149,12 @@ beforeAll(async () => {
 afterAll(() => stage?.close())
 
 describe('advisory graphics against the approved look', () => {
-  it('sends the approved look', () => {
+  it('sends the approved look, and draws it with the approved fonts', () => {
     expect(styling).toEqual(frozen.styling)
+    const folder = path.join(TEMPLATES, 'fonts')
+    const hash = createHash('sha256')
+    for (const name of readdirSync(folder).sort()) hash.update(name).update(readFileSync(path.join(folder, name)))
+    expect(hash.digest('hex')).toBe(frozen.fonts)
   })
 
   it('paints every row of the menu the same, one after the other', async () => {
@@ -149,6 +167,38 @@ describe('advisory graphics against the approved look', () => {
   it('moves the same at every step: text, warnings and ΤΠ, and every tag', async () => {
     const rows = allRows().filter((r) => r.tag === 'none' || (r.descriptors.join() === 'violence,language' && r.rating !== '8' && r.rating !== '12'))
     expect((await compareAll(rows, EVERY_STEP)).found).toEqual([])
+  })
+
+  it('takes over the same from a row that is cut at any moment', async () => {
+    const jobs = CUTS.flatMap((at) =>
+      cutRows.flatMap((from) => cutRows.map((to) => [job(from, undefined, [at]), { ...job(to, undefined, AFTER_CUT), name: `${rowName(from)}, cut at ${at} s by ${rowName(to)}` }])))
+    const found: any[] = []
+    await spread(slices(jobs, 40), async (page, part) => {
+      if (found.length >= 5) return
+      await open(page)
+      found.push(...(await page.run((a: any) => compare(a), part.flat())).found)
+    })
+    expect(found).toEqual([])
+  })
+
+  it('reads a stack of layers as one picture', async () => {
+    // Today's template twice: one shows only the logo, the other only the badge and its texts.
+    const only = (hidden: string) => ['</head>', `<style>#${hidden}{display:none!important}</style></head>`] as const
+    change('only-logo', ...only('advisory-stage'))
+    change('only-badge', ...only('station-logo-stage'))
+    change('only-badge-moved', '</head>', '<style>#station-logo-stage{display:none!important}#advisory-stage{margin-right:1px}</style></head>')
+    const page = stage.pages[0]
+    const stack = async (roots: string[]) => {
+      await page.run((a: any, b: any) => Promise.all([load('reference', a), load('candidate', b)]).then(() => null), reference,
+        roots.map((root) => `/${root}/advisory.html?onair=1`))
+      const jobs = cutRows.map((r) => ({ ...job(r), candidate: roots.map(() => livePayload(r, styling)) }))
+      return (await page.run((a: any, b: any) => compare(a, b), jobs, EVERY_STEP)).found
+    }
+    expect(await stack(['only-logo', 'only-badge'])).toEqual([])
+    expect(await stack(['only-badge', 'only-logo'])).toEqual([])
+    expect((await stack(['only-logo', 'only-badge-moved'])).length).toBeGreaterThan(0)
+    // Two logos on top of each other look almost right and are not.
+    expect((await stack(['only-logo', 'only-logo', 'only-badge'])).length).toBeGreaterThan(0)
   })
 
   it('keeps the order in which the warnings were clicked', async () => {
@@ -173,6 +223,7 @@ describe('advisory graphics against the approved look', () => {
       (r) =>
         (r.tag === 'none' && !r.tp && [0, 1, 2, 4].includes(r.descriptors.length)) ||
         (r.rating === '16' && !r.badgeOnly && r.descriptors.join() === 'violence,sex') ||
+        (r.tp && r.tag === 'live' && r.descriptors.join() === 'violence') ||
         (r.rating === 'none' && r.descriptors.length === 0),
     )
     const found: any[] = []
@@ -273,13 +324,15 @@ describe('a deliberate fault is noticed', () => {
 
   it('in the template', async () => {
     const missed: string[] = []
-    await spread(templateFaults as [string, string, string][], async (page, [name, from, to]) => {
-      const crlf = (text: string) => text.replace(/\n/g, '\r\n')
-      expect(source.includes(crlf(from)), `"${name}" no longer finds its line in the template: update mutations.mjs`).toBe(true)
+    const cuts = [job(rows[0]!, undefined, [15]), job(rows[1]!, undefined, AFTER_CUT)]
+    await spread(templateFaults as [string, ...string[]][], async (page, [name, ...pairs]) => {
+      const crlf = pairs.map((text) => text.replace(/\n/g, '\r\n'))
+      for (let i = 0; i < crlf.length; i += 2)
+        expect(source.includes(crlf[i]!), `"${name}" no longer finds its line in the template: update mutations.mjs`).toBe(true)
       const root = `fault-${templateFaults.findIndex((f: any) => f[0] === name)}`
-      change(root, crlf(from), crlf(to))
+      change(root, ...crlf)
       await open(page, root)
-      const { found } = await page.run((a: any, b: any) => compare(a, b, 1), rows.map((r) => job(r)), EVERY_STEP)
+      const { found } = await page.run((a: any, b: any) => compare(a, b, 1), [...rows.map((r) => job(r)), ...cuts], EVERY_STEP)
       if (!found.length) missed.push(name)
     })
     expect(missed).toEqual([])
@@ -293,6 +346,13 @@ describe('a deliberate fault is noticed', () => {
       if (!found.length) missed.push(name)
     })
     expect(missed).toEqual([])
+  })
+
+  it('in what is left to the wall clock', async () => {
+    change('fault-timer', "beginDeferredRender();\r\n      try {", "beginDeferredRender(); setTimeout(function() {}, 60000);\r\n      try {")
+    const page = stage.pages[0]
+    await open(page, 'fault-timer')
+    await expect(page.run((p: any) => (update('candidate', p), null), forLayers(livePayload(rows[0]!, styling)))).rejects.toThrow('setTimeout')
   })
 
   it('in the pixels alone', async () => {

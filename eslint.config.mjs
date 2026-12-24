@@ -27,8 +27,6 @@ export default defineConfigWithVueTs(
       // undefined global and every handler as an unused function. The template's
       // own guard tests cover it (advisoryBuild, advisoryOnAir, templatesParity).
       'templates-src/**',
-      // A frozen copy of the template the graphics tests compare with.
-      'tests/graphics/reference/**',
     ],
   },
   pluginVue.configs['flat/essential'],

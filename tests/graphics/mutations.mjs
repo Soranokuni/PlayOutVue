@@ -18,6 +18,12 @@ export const templateFaults = [
   ['the LIVE dot beats faster', 'livePulse 1.8s', 'livePulse 1.7s'],
   ['the LIVE dot is another red', '#ef4444', '#ef4544'],
   ['LIVE has lost its dot', "iconHtml = '<span class=\"station-live-dot\"></span>';", "iconHtml = '';"],
+  // Seen only when a row is cut before its end.
+  ['the text box is not reset', "gsap.set(textSlotMask, { width: 0, height: 44, opacity: 1 });\n      gsap.set(accentLine, { scaleX: 0 });", ''],
+  // Seen only after CG ADD, which is update() and then play().
+  ['play() hides the logo', "endDeferredRender();\n      }\n      if (window.__cgDebug) window.__cgDebug.updates++;\n      window.play();",
+    "endDeferredRender();\n      }\n      if (masterTL) masterTL.play(0);",
+    "window.play = function() {", "window.play = function() {\n      gsap.set('#station-logo-stage', { opacity: 0 });"],
   ['the badge disappears with the explanation', "scaleX: 0,\n            duration: 0.3,", "scaleX: 0,\n            onComplete: () => gsap.set(stAdvStage, { opacity: 0 }),\n            duration: 0.3,"],
 ]
 

@@ -1,5 +1,5 @@
 // A small web server and a headless Chrome for the graphics tests. No packages.
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -9,9 +9,27 @@ import { fileURLToPath } from 'node:url'
 import { Page, sleep, until } from '../../scripts/rig/lib.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
-export const REFERENCE = path.join(here, 'reference')
+/** The approved look: the template as it was in this commit of main, 24 December 2026. */
+const APPROVED = '5cc6d0f633ae3f8ab212e88098f61988057a237f'
 /** What is tested. GRAPHICS_TEMPLATES points it at another folder, for example one on the station's engine. */
 export const TEMPLATES = path.resolve(process.env.GRAPHICS_TEMPLATES ?? path.join(here, '../../public/templates/playout'))
+
+const approved = new Map()
+function readApproved(name) {
+  if (!approved.has(name)) {
+    const show = () => execFileSync('git', ['show', `${APPROVED}:public/templates/playout/${name}`], { cwd: here, maxBuffer: 1e8, stdio: ['ignore', 'pipe', 'ignore'] })
+    let file
+    try {
+      file = show()
+    } catch {
+      // A shallow clone, as CI makes, does not have the commit yet.
+      execFileSync('git', ['fetch', '--quiet', '--depth=1', 'origin', APPROVED], { cwd: here })
+      file = show()
+    }
+    approved.set(name, file)
+  }
+  return approved.get(name)
+}
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.woff2': 'font/woff2', '.json': 'application/json' }
 const HOST = `<!doctype html><meta charset="utf-8"><style>
@@ -19,9 +37,9 @@ html,body{margin:0;background:transparent;overflow:hidden}
 .side,iframe{position:absolute;inset:0;width:1920px;height:1080px;border:0;background:transparent}
 </style><body><script src="/host.js"></script>`
 
-/** Changes the text of a served template; key = path in the URL, value = [from, to]. */
+/** Changes the text of a served template; key = path in the URL, then what to replace with what, in turns. */
 const changes = new Map()
-export const change = (key, from, to) => changes.set(key, [from, to])
+export const change = (key, ...pairs) => changes.set(key, pairs)
 
 function answer(request, response) {
   const url = decodeURIComponent(new URL(request.url, 'http://x').pathname)
@@ -31,14 +49,15 @@ function answer(request, response) {
   const [, root, ...rest] = url.split('/')
   const name = path.normalize(rest.join('/'))
   if (!rest.length || name.startsWith('..')) return response.writeHead(404).end()
-  // The reference keeps its own page and its own GSAP; fonts are shared (see the hash test).
-  const places = root === 'reference' ? [REFERENCE, TEMPLATES] : [TEMPLATES]
-  const file = places.map((place) => path.join(place, name)).find(existsSync)
-  if (!file) return response.writeHead(404).end()
-  const type = TYPES[path.extname(file)] ?? 'application/octet-stream'
+  const type = TYPES[path.extname(name)] ?? 'application/octet-stream'
+  if (root === 'reference') return send(type, readApproved(name.replaceAll('\\', '/')))
+  const file = path.join(TEMPLATES, name)
+  if (!existsSync(file)) return response.writeHead(404).end()
   if (!changes.has(root) || !file.endsWith('.html')) return send(type, readFileSync(file))
-  const [from, to] = changes.get(root)
-  return send(type, readFileSync(file, 'utf8').replaceAll(from, to))
+  const pairs = changes.get(root)
+  let text = readFileSync(file, 'utf8')
+  for (let i = 0; i < pairs.length; i += 2) text = text.replaceAll(pairs[i], pairs[i + 1])
+  return send(type, text)
 }
 
 function findChrome() {

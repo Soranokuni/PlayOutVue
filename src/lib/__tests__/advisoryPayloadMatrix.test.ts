@@ -12,7 +12,7 @@ describe('advisory data for every rating, warning, ΤΠ and tag', () => {
         for (const row of rows) expect(livePayload(row, frozen.styling), rowName(row)).toEqual(frozenPayload(row))
     })
 
-    // The graphics tests share these files with the reference, so a changed font would pass them unseen.
+    // The graphics tests need Chrome; this one catches a changed font everywhere.
     it('is drawn with the approved fonts', () => {
         const folder = path.resolve(__dirname, '../../../public/templates/playout/fonts')
         const hash = createHash('sha256')

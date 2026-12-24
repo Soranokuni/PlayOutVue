@@ -18,22 +18,39 @@ async function load(name, urls) {
       const win = frame.contentWindow
       const doc = frame.contentDocument
       await Promise.all([...doc.fonts].map((font) => font.load()))
+      // A layer without GSAP is fine: CSS animations are moved too.
       const { gsap } = win
-      gsap.ticker.lagSmoothing(0)
-      gsap.ticker.remove(gsap.updateRoot)
-      return { win, doc, gsap, started: new WeakMap() }
+      gsap?.ticker.lagSmoothing(0)
+      gsap?.ticker.remove(gsap.updateRoot)
+      const layer = { win, doc, gsap, started: new WeakMap(), timers: [], added: false }
+      watchTimers(layer)
+      return layer
     }),
   )
-  const now = Math.ceil(Math.max(...layers.map((l) => l.gsap.globalTimeline.time()))) + 1
+  const now = Math.ceil(Math.max(0, ...layers.map((l) => l.gsap?.globalTimeline.time() ?? 0))) + 1
   sides[name] = { box, layers, now, zero: now }
   move(sides[name], now)
 }
 
+/** Time moves by hand here, so anything a template leaves to the wall clock would go unseen. */
+function watchTimers(layer) {
+  for (const name of ['setTimeout', 'setInterval', 'requestAnimationFrame']) {
+    const original = layer.win[name].bind(layer.win)
+    layer.win[name] = (...args) => {
+      if (!/gsap/.test(new Error().stack.split('\n')[2] ?? '')) layer.timers.push(name)
+      return original(...args)
+    }
+  }
+}
+
 function move(side, now) {
   side.now = now
-  for (const { gsap, doc, started } of side.layers) {
-    gsap.updateRoot(now + gsap.globalTimeline.startTime())
-    if (Math.abs(gsap.globalTimeline.time() - now) > 1e-4) throw new Error('The template clock did not follow')
+  for (const { gsap, doc, started, timers } of side.layers) {
+    if (timers.length) throw new Error(`The template used ${timers[0]}. Use GSAP or CSS, which this test can follow.`)
+    if (gsap) {
+      gsap.updateRoot(now + gsap.globalTimeline.startTime())
+      if (Math.abs(gsap.globalTimeline.time() - now) > 1e-4) throw new Error('The template clock did not follow')
+    }
     for (const animation of doc.getAnimations()) {
       if (!started.has(animation)) {
         animation.pause()
@@ -44,15 +61,24 @@ function move(side, now) {
   }
 }
 
-/** Sends the data as CG ADD / CG UPDATE does. Time counts from here. */
+/**
+ * Sends the data as the engine does: CG ADD is update() and then play(), CG UPDATE
+ * is update() alone. No data for a layer (null) means that it gets no command.
+ * Time counts from here.
+ */
 function update(name, payloads) {
   const side = sides[name]
-  side.layers.forEach((layer, i) => layer.win.update(JSON.stringify(payloads[i])))
+  side.layers.forEach((layer, i) => {
+    if (payloads[i] === null) return
+    layer.win.update(JSON.stringify(payloads[i]))
+    if (!layer.added) layer.win.play()
+    layer.added = true
+  })
   side.zero = side.now
   move(side, side.now)
 }
 
-const stop = (name) => sides[name].layers.forEach((layer) => layer.win.stop())
+const stop = (name) => sides[name].layers.forEach((layer) => layer.win.stop?.())
 const seek = (name, t) => move(sides[name], sides[name].zero + t)
 
 function show(name) {
@@ -60,64 +86,107 @@ function show(name) {
 }
 
 const round = (n) => Math.round(n * 100) / 100
-const place = (r) => `${round(r.x)},${round(r.y)} ${round(r.width)}x${round(r.height)}`
+const place = (r) => `${round(r.left)},${round(r.top)} ${round(r.right - r.left)}x${round(r.bottom - r.top)}`
 const plain = (css) => css.replace(/url\([^)]*\)/g, 'url()')
 const CLEAR = 'rgba(0, 0, 0, 0)'
+const DEFINITIONS = ['defs', 'title', 'desc', 'clipPath', 'mask', 'filter', 'linearGradient', 'radialGradient']
 
-/** Everything the layers paint right now, one line for each thing, whatever the markup around it. */
+/** What a box that cuts its content leaves of `rect`, for the line of the thing it cuts. */
+function cut(rect, clip) {
+  if (!clip) return ''
+  const left = Math.max(rect.left, clip.left)
+  const top = Math.max(rect.top, clip.top)
+  const right = Math.min(rect.right, clip.right)
+  const bottom = Math.min(rect.bottom, clip.bottom)
+  if (right <= left || bottom <= top) return null
+  if (left - rect.left < 0.01 && top - rect.top < 0.01 && rect.right - right < 0.01 && rect.bottom - bottom < 0.01) return ''
+  return ` cut to ${place({ left, top, right, bottom })} r${clip.radius}`
+}
+function inside(outer, el, css) {
+  const r = el.getBoundingClientRect()
+  if (!outer) return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, radius: css.borderRadius }
+  return {
+    left: Math.max(outer.left, r.left), top: Math.max(outer.top, r.top),
+    right: Math.min(outer.right, r.right), bottom: Math.min(outer.bottom, r.bottom),
+    radius: css.borderRadius,
+  }
+}
+
+/**
+ * Everything the layers paint right now, one line for each thing, whatever the
+ * markup around it. Boxes that paint nothing are left out; what they do to
+ * their content (opacity, cutting, filters) is written on the content.
+ */
 function painted(side) {
   const lines = []
   for (const { win, doc } of side.layers) {
-    const visit = (el, alpha) => {
+    const add = (rect, clip, text) => {
+      const left = cut(rect, clip)
+      if (left !== null) lines.push(text + left)
+    }
+    const visit = (el, alpha, clip, effects) => {
       const css = win.getComputedStyle(el)
       if (css.display === 'none') return
       alpha *= Number(css.opacity)
       if (alpha <= 0) return
-      const a = alpha.toFixed(3)
+      const a = `a${alpha.toFixed(3)}`
+      for (const effect of [css.filter, css.maskImage]) if (effect && effect !== 'none') effects += ` ${plain(effect)}`
+      if (css.mixBlendMode !== 'normal') effects += ` ${css.mixBlendMode}`
       const seen = css.visibility === 'visible'
-      if (seen) {
-        const svg = el instanceof win.SVGElement
-        if (svg ? el.tagName !== 'svg' && el.tagName !== 'g' : false) {
-          if (['defs', 'title', 'desc', 'clipPath', 'mask', 'filter', 'linearGradient', 'radialGradient'].includes(el.tagName)) return
-          lines.push(
-            `${el.tagName} ${place(el.getBoundingClientRect())} a${a} fill ${plain(css.fill)} ${css.fillOpacity} ` +
-              `stroke ${plain(css.stroke)} ${css.strokeWidth} ${plain(css.filter)} ${el.getAttribute('d') ?? el.textContent.trim()}`,
-          )
-        } else if (
-          css.backgroundColor !== CLEAR || css.backgroundImage !== 'none' || css.boxShadow !== 'none' ||
-          css.filter !== 'none' || css.overflowX !== 'visible' || parseFloat(css.borderTopWidth) > 0
-        ) {
-          lines.push(
-            `box ${place(el.getBoundingClientRect())} a${a} ${css.backgroundColor} ${plain(css.backgroundImage)} ` +
-              `r${css.borderRadius} b${css.borderTopWidth} ${css.borderTopColor} s${css.boxShadow} ${plain(css.filter)} ${css.overflowX}`,
-          )
-        }
+      const svg = el instanceof win.SVGElement
+      if (svg && DEFINITIONS.includes(el.tagName)) return
+      const rect = el.getBoundingClientRect()
+      if (seen && svg && el.tagName !== 'svg' && el.tagName !== 'g') {
+        add(rect, clip,
+          `${el.tagName} ${place(rect)} ${a} fill ${plain(css.fill)} ${css.fillOpacity} ` +
+            `stroke ${plain(css.stroke)} ${css.strokeWidth}${effects} ${el.getAttribute('d') ?? el.textContent.trim()}`)
+      } else if (
+        seen && !svg &&
+        (css.backgroundColor !== CLEAR || css.backgroundImage !== 'none' || css.boxShadow !== 'none' ||
+          css.backdropFilter !== 'none' || parseFloat(css.borderTopWidth) > 0)
+      ) {
+        add(rect, clip,
+          `box ${place(rect)} ${a} ${css.backgroundColor} ${plain(css.backgroundImage)} r${css.borderRadius} ` +
+            `b${css.borderTopWidth} ${css.borderTopColor} s${css.boxShadow} ${css.backdropFilter}${effects}`)
       }
+      if (css.overflowX !== 'visible') clip = inside(clip, el, css)
       for (const node of el.childNodes) {
-        if (node.nodeType === 1) visit(node, alpha)
-        else if (seen && node.nodeType === 3 && node.data.trim() && !(el instanceof win.SVGElement)) {
+        if (node.nodeType === 1) visit(node, alpha, clip, effects)
+        else if (seen && node.nodeType === 3 && node.data.trim() && !svg) {
           const range = doc.createRange()
           range.selectNodeContents(node)
-          lines.push(
-            `text "${node.data.trim()}" ${place(range.getBoundingClientRect())} a${a} ${css.color} ${css.fontSize} ` +
-              `${css.fontWeight} ${css.letterSpacing} ${css.fontFamily} ${css.textTransform} ${css.textShadow}`,
-          )
+          const r = range.getBoundingClientRect()
+          add(r, clip,
+            `text "${node.data.trim()}" ${place(r)} ${a} ${css.color} ${css.fontSize} ${css.fontWeight} ${css.letterSpacing} ` +
+              `${css.fontFamily} ${css.textTransform} ${css.textShadow} ${css.webkitTextStroke}${effects}`)
         }
       }
     }
-    visit(doc.body, 1)
+    visit(doc.body, 1, null, '')
   }
-  return side.layers.length > 1 ? lines.sort() : lines
+  return lines
 }
 
 function difference(want, got, sort) {
-  if (sort) want = [...want].sort()
+  if (sort) [want, got] = [[...want].sort(), [...got].sort()]
   if (want.length === got.length && want.every((line, i) => line === got[i])) return null
-  const only = (a, b) => a.filter((line) => !b.includes(line)).slice(0, 4)
-  return { reference: only(want, got), candidate: only(got, want) }
+  // Counted, not looked up: one line too many of a kind is a difference as well.
+  const only = (a, b) => {
+    const rest = [...b]
+    return a.filter((line) => {
+      const i = rest.indexOf(line)
+      if (i >= 0) rest.splice(i, 1)
+      return i < 0
+    }).slice(0, 4)
+  }
+  const [reference, candidate] = [only(want, got), only(got, want)]
+  return reference.length || candidate.length ? { reference, candidate } : { order: got.filter((line, i) => line !== want[i]).slice(0, 4) }
 }
 
-/** Plays each job on both sides and reports where they part. */
+/**
+ * Plays the jobs one after the other on both sides and reports where they part.
+ * A job with `times` of its own ends at the last of them: the next one cuts it.
+ */
 function compare(jobs, times, most = 5) {
   const found = []
   let samples = 0
@@ -125,7 +194,7 @@ function compare(jobs, times, most = 5) {
   for (const job of jobs) {
     update('reference', [job.reference])
     update('candidate', job.candidate)
-    for (const t of times) {
+    for (const t of job.times ?? times) {
       seek('reference', t)
       seek('candidate', t)
       samples++
