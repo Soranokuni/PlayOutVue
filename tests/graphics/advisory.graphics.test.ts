@@ -349,13 +349,14 @@ describe('a deliberate fault is noticed', () => {
   })
 
   it('in what is left to the wall clock', async () => {
-    change('fault-timer', "beginDeferredRender();\r\n      try {", "beginDeferredRender(); setTimeout(function() {}, 60000);\r\n      try {")
     const page = stage.pages[0]
-    await open(page, 'fault-timer')
-    const send = () => page.run((p: any) => (update('candidate', p), null), forLayers(livePayload(rows[0]!, styling)))
-    await expect(send()).rejects.toThrow('setTimeout')
-    change('fault-timer-at-load', '</head>', '<script>setTimeout(function gsapLater() {}, 60000)</script></head>')
+    const timer = '<script>setTimeout(function gsapLater() {}, 60000)</script></head>'
+    change('fault-timer-at-load', '</head>', timer)
     await expect(open(page, 'fault-timer-at-load')).rejects.toThrow('setTimeout')
+    change('fault-timer', 'window.play = function() {', 'window.play = function() {\r\n      setTimeout(function() {}, 60000);')
+    await open(page, 'fault-timer')
+    const send = page.run((p: any) => (update('candidate', p), null), forLayers(livePayload(rows[0]!, styling)))
+    await expect(send).rejects.toThrow('setTimeout')
   })
 
   it('in the pixels alone', async () => {
