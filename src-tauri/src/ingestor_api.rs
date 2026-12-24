@@ -358,6 +358,17 @@ fn health_version(body: &str) -> Option<String> {
     (!version.is_empty() && version.len() <= 64).then(|| version.to_string())
 }
 
+/// How long the heartbeat waits for the body of a health answer. The status line
+/// alone says the service is up, so a slow body must not hold the news back.
+const HEALTH_BODY_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// `Some(version)` when the body was read, with the version it states if any.
+/// `None` when it could not be read: that says nothing about the version.
+async fn read_health_version(response: reqwest::Response) -> Option<Option<String>> {
+    let body = tokio::time::timeout(HEALTH_BODY_TIMEOUT, read_body_capped(response)).await.ok()?.ok()?;
+    Some(health_version(&body))
+}
+
 /// Audit T2-6: every asset id is interpolated into a URL path. Accept only a
 /// canonical RFC 4122 textual UUID (`8-4-4-4-12` hex) so a value such as
 /// `../folders/purge` can never rewrite the route. Case is preserved so the
@@ -1357,22 +1368,22 @@ pub async fn rename_ingestor_asset<R: Runtime>(
 
 pub fn spawn_ingestor_heartbeat<R: Runtime>(app: AppHandle<R>) {
     tauri::async_runtime::spawn(async move {
+        // Outlives one beat, so that a body that did not arrive changes nothing.
+        let mut version = None;
         loop {
             let start = std::time::Instant::now();
             // `/api/health` is exempt from the token, so this only proves the
             // service is reachable; `auth_rejected` carries whether our
             // authenticated calls are currently being accepted.
-            let mut version = None;
             let (online, error) = match IngestorClient::connect(&app, None) {
                 Ok(ingestor) => {
                     let url = format!("{}/api/health", ingestor.base_url);
                     match ingestor.get(&url).send().await {
                         Ok(response) => {
                             if response.status().is_success() {
-                                version = read_body_capped(response)
-                                    .await
-                                    .ok()
-                                    .and_then(|body| health_version(&body));
+                                if let Some(stated) = read_health_version(response).await {
+                                    version = stated;
+                                }
                                 (true, None)
                             } else {
                                 (
@@ -1410,7 +1421,7 @@ pub fn spawn_ingestor_heartbeat<R: Runtime>(app: AppHandle<R>) {
                 last_seen_at: now_ms(),
                 error,
                 auth_rejected,
-                version,
+                version: version.clone(),
             };
 
             let _ = app.emit("ingestor-heartbeat", payload);
@@ -2138,6 +2149,38 @@ mod tests {
         assert_eq!(health_version(r#"{"version":4}"#), None);
         assert_eq!(health_version(r#"{"version":" "}"#), None);
         assert_eq!(health_version("OK"), None);
+    }
+
+    #[tokio::test]
+    async fn a_health_body_that_does_not_come_says_nothing_and_is_not_waited_for() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn ask(answer: &'static str) -> (Option<Option<String>>, Duration) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/api/health", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = socket.read(&mut [0u8; 1024]).await;
+                socket.write_all(answer.as_bytes()).await.unwrap();
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            });
+            let response = reqwest::Client::new().get(&url).send().await.unwrap();
+            assert!(response.status().is_success());
+            let start = std::time::Instant::now();
+            let version = read_health_version(response).await;
+            server.abort();
+            (version, start.elapsed())
+        }
+
+        let (version, _) = ask("HTTP/1.1 200 OK\r\nContent-Length: 19\r\n\r\n{\"version\":\"4.0.0\"}").await;
+        assert_eq!(version, Some(Some("4.0.0".to_string())));
+        let (version, _) = ask("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK").await;
+        assert_eq!(version, Some(None));
+        let (version, waited) = ask("HTTP/1.1 200 OK\r\nContent-Length: 19\r\n\r\n{\"ver").await;
+        assert_eq!(version, None);
+        assert!(waited < Duration::from_secs(3), "waited {waited:?}");
+        let (version, _) = ask("HTTP/1.1 200 OK\r\nContent-Length: 99999999999\r\n\r\n{").await;
+        assert_eq!(version, None);
     }
 
     #[test]

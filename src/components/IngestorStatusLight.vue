@@ -76,11 +76,6 @@ const tooltip = computed(() => {
   background: var(--status-warning);
 }
 
-/* It works, but the two programs are not the same version: amber, and still. */
-.status-dot.other-version {
-  background: var(--status-warning);
-}
-
 /* PERF: this dot sits in the always-visible control bar. The ping used to
    animate `box-shadow`, repainting it every frame for the whole session. The
    expanding ring is now a sibling overlay whose opacity and transform animate
@@ -106,8 +101,11 @@ const tooltip = computed(() => {
   opacity: var(--opacity-muted);
 }
 
+/* It works, so the dot stays as it is. Only the ring says that the two programs
+   are not the same version, and it stands still. */
 .status-dot.other-version::after {
   color: var(--status-warning);
+  opacity: 1;
 }
 
 .status-dot.auth-rejected::after {
