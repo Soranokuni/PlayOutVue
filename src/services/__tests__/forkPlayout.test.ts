@@ -100,6 +100,7 @@ vi.mock('@tauri-apps/api/event', () => ({
     emit: vi.fn().mockResolvedValue(undefined),
 }));
 
+import { invoke } from '@tauri-apps/api/core';
 import { setActivePinia, createPinia } from 'pinia';
 import {
     applyForkFallbackSettings,
@@ -351,6 +352,19 @@ describe('fork mode playout', () => {
         expect(engine.log).toContain('CLEAR 1-10');
         expect(fallbackHealth.onAir).toBeNull();
         expect(fallbackHealth.rundownFinished).toBe(false);
+    });
+
+    // The station's logo is to stay when nothing plays. Today it is drawn by the advisory
+    // template, so STOP takes it off with the badge. A2 gives it a layer of its own: then
+    // STOP must leave that layer alone, and this test changes with it.
+    it('KNOWN, for A2: STOP clears the advisory layer, and the station logo with it', async () => {
+        await startOn([item('a')]);
+        vi.mocked(invoke).mockClear();
+        await casparPlayoutService.stop();
+
+        const cleared = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'caspar_clear_layer').map(([, args]: any) => args.layer);
+        expect(cleared).toContain(32);
+        expect(cleared).not.toContain(30);
     });
 
     it('F1: also when the fallback reaches air before the ended event', async () => {
