@@ -49,7 +49,8 @@ function ConvertTo-JsonString([string]$Text) {
     return $sb.Append('"').ToString()
 }
 
-$TomlTokenPattern = '(?m)^(\s*api_token\s*=\s*)(?:"((?:[^"\\]|\\.)*)"|''([^'']*)'')'
+# A token that was only commented out is still a token.
+$TomlTokenPattern = '(?m)^(\s*#?\s*api_token\s*=\s*)(?:"((?:[^"\\]|\\.)*)"|''([^'']*)'')'
 function Get-TomlString([string]$Toml, [string]$Key) {
     $m = [regex]::Match($Toml, "(?m)^\s*$Key\s*=\s*(?:""((?:[^""\\]|\\.)*)""|'([^']*)')")
     if (-not $m.Success) { return '' }
@@ -57,7 +58,7 @@ function Get-TomlString([string]$Toml, [string]$Key) {
     return ($m.Groups[1].Value -replace '\\(.)', '$1')
 }
 function Hide-TomlSecrets([string]$Toml, $Removed) {
-    if (Get-TomlString $Toml 'api_token') { [void]$Removed.Add('api_token in config.toml') }
+    if ([regex]::Match($Toml, $TomlTokenPattern).Success -and [regex]::Replace($Toml, $TomlTokenPattern, '$1""') -cne $Toml) { [void]$Removed.Add('api_token in config.toml') }
     return [regex]::Replace($Toml, $TomlTokenPattern, '$1""')
 }
 
@@ -72,6 +73,24 @@ function Test-TranscoderRunning([string]$Data) {
     $owner = 0
     if (-not [int]::TryParse((Read-Utf8 $lock).Trim(), [ref]$owner)) { return $false }
     return [bool](Get-Process -Id $owner -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -eq 'PlayoutTranscode' })
+}
+
+function Get-TemplatesFolder([string]$ConfigText, [string]$ConfigFolder) {
+    $m = [regex]::Match($ConfigText, '<template-path>([^<]+)</template-path>')
+    $rel = 'template'; if ($m.Success) { $rel = $m.Groups[1].Value }
+    if (-not [IO.Path]::IsPathRooted($rel)) { $rel = Join-Path $ConfigFolder $rel }
+    return [IO.Path]::GetFullPath($rel).TrimEnd('\')
+}
+# Name and text of every entry. PowerShell 7 would turn a text that looks like a date into a date.
+function Read-JsonTexts([string]$Json) {
+    $out = New-Object 'Collections.Generic.Dictionary[string,string]'
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        $doc = [Text.Json.JsonDocument]::Parse($Json)
+        try { foreach ($p in $doc.RootElement.EnumerateObject()) { $out[$p.Name] = $p.Value.GetString() } } finally { $doc.Dispose() }
+    } else {
+        foreach ($p in ($Json | ConvertFrom-Json).PSObject.Properties) { $out[$p.Name] = $p.Value }
+    }
+    return , $out
 }
 
 function Resolve-SuitePaths {
@@ -91,13 +110,11 @@ function Resolve-SuitePaths {
         }
     }
     if ($config -and (Test-Path -LiteralPath $config)) {
-        $m = [regex]::Match((Read-Utf8 $config), '<template-path>([^<]+)</template-path>')
-        $rel = 'template'; if ($m.Success) { $rel = $m.Groups[1].Value }
-        $templates = if ([IO.Path]::IsPathRooted($rel)) { $rel } else { Join-Path (Split-Path -Parent $config) $rel }
-        $templates = [IO.Path]::GetFullPath($templates).TrimEnd('\')
+        $templates = Get-TemplatesFolder (Read-Utf8 $config) (Split-Path -Parent $config)
     }
-    $data = $TranscoderData; if (-not $data) { $data = Join-Path $env:ProgramData 'PlayoutTranscode' }
-    if (-not $TranscoderData -and -not (Test-Path -LiteralPath $data)) {
+    $data = $TranscoderData; if (-not $data) { $data = $env:PLAYOUT_TRANSCODE_DATA }
+    $told = [bool]$data; if (-not $told) { $data = Join-Path $env:ProgramData 'PlayoutTranscode' }
+    if (-not $told -and -not (Test-Path -LiteralPath $data)) {
         # A portable build keeps its data beside its exe.
         $running = Get-Process -Name PlayoutTranscode -ErrorAction SilentlyContinue | Where-Object Path | Select-Object -First 1
         if ($running) { $data = Split-Path -Parent $running.Path }

@@ -53,7 +53,7 @@ $invariant = [Globalization.CultureInfo]::InvariantCulture
 $report = [ordered]@{ schema = 1; takenAt = (Get-Date).ToString('s'); notes = @() }
 
 function Write-Step([string]$Text) { Write-Host ''; Write-Host "== $Text" -ForegroundColor Cyan }
-function Add-Note([string]$Text) { $script:report.notes += $Text; Write-Host "   ! $Text" -ForegroundColor Yellow }
+function Add-Note([string]$Text) { $Text = Hide-Personal $Text; $script:report.notes += $Text; Write-Host "   ! $Text" -ForegroundColor Yellow }
 function Read-Go([string]$Text) {
     # Returns $false when the operator types "n": that part is skipped.
     if ($NonInteractive) { return $true }
@@ -283,6 +283,10 @@ function Get-InstalledPath([string]$Exe, [string]$Pattern) {
     }
     return $null
 }
+function Test-Secret([string]$Name, [string]$Value) {
+    # FFmpeg options carry stream keys in many spellings, so the whole value goes.
+    return ($Name -match '(?i)phrase|pass|token|secret|user|login|(^|-)key$|api' -or $Value -match '(?i)://|key|pass|token|secret|playpath|streamid|auth|header|cookie')
+}
 function Save-CasparConfig([string]$Path) {
     # Keeps structure and engine settings. Drops comments, and any value that can hold a secret.
     $xml = New-Object Xml.XmlDocument
@@ -293,7 +297,7 @@ function Save-CasparConfig([string]$Path) {
         $value = if ($isAttr) { $n.Value } else { $n.InnerText }
         if (-not $value) { continue }
         $new = Hide-Personal $value
-        if ($n.Name -match '(?i)phrase|pass|token|secret|user|login|(^|-)key$|api' -or $value -match '://' -or $value -match '(?i)(key|pass|token|secret)\s*=') { $new = '***' }
+        if (Test-Secret $n.Name $value) { $new = '***' }
         if ($new -cne $value) { if ($isAttr) { $n.Value = $new } else { $n.InnerText = $new } }
     }
     $sw = New-Object IO.StringWriter
@@ -404,6 +408,20 @@ function Get-LogTail([string]$Path, [int64]$From) {
     $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
     try { [void]$fs.Seek($From, [IO.SeekOrigin]::Begin); return (New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)).ReadToEnd() } finally { $fs.Dispose() }
 }
+# When the engine received the command that took this row: the last one that names exactly this
+# tag before it went on air. A row that was already waiting has older QUEUE lines with its tag.
+function Get-TakeMoment([string[]]$Lines, [string]$Tag, [double]$OnAirMs) {
+    $epoch = New-Object DateTime 1970, 1, 1, 0, 0, 0, ([DateTimeKind]::Utc)
+    $command = " (PLAY|LOAD|LOADBG) $Channel-$VideoLayer .*\bTAG ""?$([regex]::Escape($Tag))""?(\s|$)"
+    $moment = $null
+    foreach ($line in $Lines) {
+        if ($line -notmatch 'Received message' -or $line -notmatch $command) { continue }
+        if ($line -notmatch '\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3})\]') { continue }
+        $at = ([DateTime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss.fff', $invariant).ToUniversalTime() - $epoch).TotalMilliseconds
+        if ($at -le $OnAirMs + 1) { $moment = $at }
+    }
+    return $moment
+}
 function Invoke-Take {
     $first = Get-Events
     if (-not $first) { Add-Note 'Η απόκριση Take θέλει το δικό μας fork ανοιχτό.'; return }
@@ -423,16 +441,11 @@ function Invoke-Take {
     }
     if (-not $takes.Count) { Add-Note 'Δεν έγινε κανένα Take.'; return }
     Start-Sleep -Milliseconds 500
-    # The moment the engine received the first command that names this row, from its own log.
     $lines = (Get-LogTail $log $from) -split "`n"
-    $epoch = New-Object DateTime 1970, 1, 1, 0, 0, 0, ([DateTimeKind]::Utc)
     $ms = @()
     foreach ($t in $takes) {
-        $line = $lines | Where-Object { $_ -match 'Received message' -and $_ -match " (PLAY|LOAD|LOADBG|QUEUE) $Channel-$VideoLayer " -and $_.Contains([string]$t.tag) } | Select-Object -First 1
-        if ($line -and $line -match '\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3})\]') {
-            $at = [DateTime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss.fff', $invariant).ToUniversalTime()
-            $ms += [double]$t.time - ($at - $epoch).TotalMilliseconds
-        }
+        $at = Get-TakeMoment $lines ([string]$t.tag) ([double]$t.time)
+        if ($null -ne $at) { $ms += [double]$t.time - $at }
     }
     $script:report['take'] = [ordered]@{ takes = $takes.Count; measured = $ms.Count; command_to_air_ms = Get-Stat ([double[]]$ms); each_ms = @($ms | ForEach-Object { [Math]::Round($_) }) }
     if ($ms.Count -lt $takes.Count) { Add-Note "Από τα $($takes.Count) Take μετρήθηκαν τα $($ms.Count)." }

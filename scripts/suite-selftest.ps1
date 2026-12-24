@@ -69,20 +69,68 @@ try {
     $after = (Get-Snapshot) -split "`n" | Where-Object { $_ -notlike '*.failed.before-restore-*' }
     Test-That 'a restore that fails half way puts everything back' ($stopped -and ($after -join "`n") -ceq $before)
 
+    # The same, and one restored file is held too, so the way back meets an error of its own.
     Start-Sleep -Seconds 1
-    & "$PSScriptRoot\suite-restore.ps1" -Backup $copy @common 6>$null 3>$null
+    $hold = [IO.File]::Open("$root\media\sidecars\a.uuid.json", 'Open', 'Read', 'Read')
+    $job = [PowerShell]::Create().AddScript({
+        param($file) $end = (Get-Date).AddSeconds(30)
+        while ((Get-Date) -lt $end) {
+            try { if ([IO.File]::ReadAllText($file).Contains('4353')) { $h = [IO.File]::Open($file, 'Open', 'Read', 'Read'); Start-Sleep -Seconds 8; $h.Dispose(); return } } catch { }
+        }
+    }).AddArgument("$root\tc\config.toml")
+    $running = $job.BeginInvoke()
+    $said = & { try { & "$PSScriptRoot\suite-restore.ps1" -Backup $copy @common 3>$null } catch { } } 6>&1 | Out-String
+    $hold.Dispose(); [void]$job.EndInvoke($running); $job.Dispose()
+    Test-That 'a way back that meets an error still does the rest, and says what is left' (
+        $said.Contains("$root\tc\config.toml.before-restore-") -and $said.Contains('NOT be put back') -and
+        (Read-Utf8 "$root\tc\media_assets.db") -eq 'new db' -and (Test-Path -LiteralPath "$root\roaming\new-in-4.db"))
+    # By hand, as the message says.
+    $kept = Get-ChildItem -LiteralPath "$root\tc" -Filter 'config.toml.before-restore-*' | Select-Object -First 1
+    if ($kept) { Remove-Item -LiteralPath "$root\tc\config.toml"; Move-Item -LiteralPath $kept.FullName -Destination "$root\tc\config.toml" }
+
+    # CasparCG was reinstalled with another templates folder, and the transcoder is a portable
+    # build that is stopped: only the copy knows where its data is.
+    Write-Utf8 "$root\cg\casparcg.config" '<configuration><paths><template-path>template-new/</template-path></paths></configuration>'
+    Write-Utf8 "$root\cg\template-new\playout\advisory.html" 'newest template'
+    $less = @{ AetherRoaming = $common.AetherRoaming; AetherLocal = $common.AetherLocal }
+
+    Start-Sleep -Seconds 1
+    & "$PSScriptRoot\suite-restore.ps1" -Backup $copy @less 6>$null 3>$null
     $now = [Aether.WebViewStorage]::Read($web, $AetherOrigin)
     Test-That 'rundown is back, letter by letter' ($now['rundown'] -ceq $rundown)
     Test-That 'settings are back with the keys of this PC' ($now['settings'] -ceq (New-Settings 'dark' 'NEW-token$1' 'sk-NEW'))
     $rc = Read-Utf8 "$root\roaming\runtime_config.json"
     Test-That 'runtime_config.json has the keys of this PC' ($rc.Contains('NEW-token$1') -and $rc.Contains('sk-NEW') -and ($rc | ConvertFrom-Json).casparcgConfigFilename -eq 'casparcg.config')
     Test-That 'files of the newer version are out of the way' (-not (Test-Path -LiteralPath "$root\roaming\new-in-4.db"))
-    Test-That 'template is back' ((Read-Utf8 "$root\cg\template\playout\advisory.html") -eq 'old template')
+    Test-That 'template is back, where the restored config looks for it' ((Read-Utf8 "$root\cg\template\playout\advisory.html") -eq 'old template' -and (Read-Utf8 "$root\cg\template-new\playout\advisory.html") -eq 'newest template')
     $toml = Read-Utf8 "$root\tc\config.toml"
     Test-That 'transcoder config is back with the token of this PC' ($toml.Contains('api_token = "NEW-server$1"') -and $toml.Contains('4353'))
     Test-That 'transcoder database is back, without the newer journal' ((Read-Utf8 "$root\tc\media_assets.db") -eq 'old db' -and -not (Test-Path -LiteralPath "$root\tc\media_assets.db-wal"))
     Test-That 'sidecars: old one back, later one kept' ((Read-Utf8 "$root\media\sidecars\a.uuid.json") -eq '{"trim":1}' -and (Test-Path -LiteralPath "$root\media\sidecars\b.uuid.json"))
+    Remove-Item -LiteralPath "$root\cg\casparcg.config"; Write-Utf8 "$root\cg\template\playout\advisory.html" 'broken'
+    Start-Sleep -Seconds 1
+    & "$PSScriptRoot\suite-restore.ps1" -Backup $copy -Only caspar @less 6>$null 3>$null
+    Test-That 'templates come back also when casparcg.config is gone' ((Read-Utf8 "$root\cg\template\playout\advisory.html") -eq 'old template')
+    Remove-Item -LiteralPath "$root\tc\media_assets.db"
+    $refused = ''; try { $env:PLAYOUT_TRANSCODE_DATA = "$root\nowhere"; & "$PSScriptRoot\suite-restore.ps1" -Backup $copy -Only transcoder @less 6>$null 3>$null } catch { $refused = $_.Exception.Message } finally { $env:PLAYOUT_TRANSCODE_DATA = $null }
+    Test-That 'a transcoder that cannot be found is not made up' ($refused -like '*-TranscoderData*' -and -not (Test-Path -LiteralPath "$root\nowhere"))
+    Test-That 'a text that looks like a date stays a text' ((Read-JsonTexts '{"a":"2026-12-24T10:00:00Z"}')['a'] -ceq '2026-12-24T10:00:00Z')
+    Test-That 'a commented-out token is removed' (-not (Hide-TomlSecrets '# api_token = "SECRET"' (New-Object Collections.ArrayList)).Contains('SECRET'))
     Test-That 'the data from before is still there' (@(Get-ChildItem -LiteralPath $root -Recurse -Filter 'new-in-4.db').Count -ge 1)
+
+    # The parts of measure.ps1 that decide what is written down, without running it.
+    $ast = [Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot\measure.ps1", [ref]$null, [ref]$null)
+    foreach ($f in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Get-TakeMoment', 'Test-Secret', 'Hide-Personal' }, $true)) { . ([scriptblock]::Create($f.Extent.Text)) }
+    $Channel = 1; $VideoLayer = 10; $invariant = [Globalization.CultureInfo]::InvariantCulture
+    $start = [DateTime]::new(2026, 12, 24, 12, 0, 0, [DateTimeKind]::Local)
+    $say = { param($s, $text) "[$($start.AddSeconds($s).ToString('yyyy-MM-dd HH:mm:ss.fff'))] [info]    Received message from 127.0.0.1: $text\r\n" }
+    $lines = @((& $say 0 'LOADBG 1-10 "a" TAG row-1'), (& $say 0.2 'QUEUE 1-10 "b" TAG row-2'), (& $say 0.3 'QUEUE 1-10 "c" TAG row-3 EXPECT row-1'),
+        (& $say 5 'LOADBG 1-10 "b" TAG row-2'), (& $say 5.2 'CLEAR 1-10 AFTER row-2'), (& $say 9 'LOADBG 1-10 "b" TAG row-2:t5'), (& $say 12 'LOADBG 1-10 "b" TAG row-2'))
+    $onAir = ($start.AddSeconds(5.08).ToUniversalTime() - [DateTime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)).TotalMilliseconds
+    Test-That 'Take: counts from the command that took the row' ([Math]::Round($onAir - (Get-TakeMoment $lines 'row-2' $onAir)) -eq 80)
+    Test-That 'Take: a row that was only queued has no answer' ($null -eq (Get-TakeMoment $lines 'row-3' $onAir))
+    Test-That 'stream keys are masked in every spelling' ((Test-Secret 'args' '-codec:v libx264 -passphrase X') -and (Test-Secret 'args' '-rtmp_playpath X -f flv') -and (Test-Secret 'path' 'rtmp://a/b') -and -not (Test-Secret 'video-mode' '1080i5000'))
+    Test-That 'user names are masked' ((Hide-Personal 'C:\Users\Someone\AppData\x') -notlike '*Someone*')
 } finally {
     # Only ever this script's own temporary folder, named after its process id.
     if ($root -like '*aether-suite-selftest-*' -and (Test-Path -LiteralPath $root)) { Remove-Item -LiteralPath $root -Recurse -Force }

@@ -35,7 +35,7 @@ Write-Host "Copy of $($manifest.takenAt), $(@($manifest.files).Count) files, all
 
 $paths = Resolve-SuitePaths
 # Where Aether's present settings name no engine, the copy knows where it was.
-if (-not $paths.casparConfig) { $paths.casparConfig = $manifest.sources.casparConfig; $paths.casparTemplates = $manifest.sources.casparTemplates }
+if (-not $paths.casparConfig) { $paths.casparConfig = $manifest.sources.casparConfig }
 $has = @{
     aether = (Test-Path -LiteralPath (Join-Path $Backup 'aether\localstorage.json'))
     caspar = (Test-Path -LiteralPath (Join-Path $Backup 'caspar\casparcg.config'))
@@ -43,6 +43,16 @@ $has = @{
 }
 $do = @($Only | Where-Object { $has[$_] })
 foreach ($o in $Only) { if (-not $has[$o]) { Write-Warning "The copy has nothing for '$o'." } }
+if ($do -contains 'caspar') {
+    # Where the restored config will look for them, not where the present one does.
+    $paths.casparTemplates = Get-TemplatesFolder (Read-Utf8 (Join-Path $Backup 'caspar\casparcg.config')) (Split-Path -Parent $paths.casparConfig)
+}
+if (($do -contains 'transcoder') -and -not $TranscoderData) {
+    # The folder the copy came from wins: a portable build that is stopped cannot be found otherwise.
+    $found = @($manifest.sources.transcoderData, $paths.transcoderData | Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $_ 'media_assets.db')) })
+    if (-not $found.Count) { throw "The transcoder's data was not found in $($manifest.sources.transcoderData) or $($paths.transcoderData). Use -TranscoderData <folder>, or -Only aether,caspar." }
+    $paths.transcoderData = $found[0]
+}
 if ($do -contains 'aether') { Write-Host "  aether      -> $($paths.aetherRoaming) and $($paths.webStorage)" }
 if ($do -contains 'caspar') { Write-Host "  caspar      -> $($paths.casparConfig) and $($paths.casparTemplates)" }
 if ($do -contains 'transcoder') { Write-Host "  transcoder  -> $($paths.transcoderData) and sidecars in $($manifest.sources.mediaTarget)" }
@@ -87,9 +97,9 @@ try {
 
         # The whole WebView folder goes aside: a newer Aether or WebView2 may have changed the rest of it.
         Move-Aside (Join-Path $paths.aetherLocal 'EBWebView')
-        $json = Read-Utf8 (Join-Path $Backup 'aether\localstorage.json') | ConvertFrom-Json
+        $json = Read-JsonTexts (Read-Utf8 (Join-Path $Backup 'aether\localstorage.json'))
         $items = New-Object 'Collections.Generic.Dictionary[string,string]'
-        foreach ($p in $json.PSObject.Properties) { $items[$p.Name] = Restore-Secrets $p.Value }
+        foreach ($k in $json.Keys) { $items[$k] = Restore-Secrets $json[$k] }
         [Aether.WebViewStorage]::Write($paths.webStorage, $AetherOrigin, $items)
         $check = [Aether.WebViewStorage]::Read($paths.webStorage, $AetherOrigin)
         foreach ($k in $items.Keys) { if ($check[$k] -cne $items[$k]) { throw "Aether's '$k' did not come back intact." } }
@@ -99,7 +109,7 @@ try {
         Move-Aside $paths.casparConfig
         Copy-One (Join-Path $Backup 'caspar\casparcg.config') $paths.casparConfig
         $src = Join-Path $Backup 'caspar\template'
-        if ((Test-Path -LiteralPath $src) -and $paths.casparTemplates) { Move-Aside $paths.casparTemplates; Copy-Tree $src $paths.casparTemplates }
+        if (Test-Path -LiteralPath $src) { Move-Aside $paths.casparTemplates; Copy-Tree $src $paths.casparTemplates }
     }
     if ($do -contains 'transcoder') {
         $data = $paths.transcoderData; $src = Join-Path $Backup 'transcoder\data'
@@ -130,11 +140,24 @@ try {
 } catch {
     Write-Host "FAILED: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host 'Putting everything back as it was...' -ForegroundColor Yellow
+    $stuck = @()
     while ($undo.Count) {
         $p = $undo.Pop()
-        if (Test-Path -LiteralPath $p) { Move-Item -LiteralPath $p -Destination "$p.failed$suffix" }
-        if (Test-Path -LiteralPath "$p$suffix") { Move-Item -LiteralPath "$p$suffix" -Destination $p }
+        # One file that cannot move must not leave the rest behind. An antivirus lets go after a moment.
+        for ($try = 1; $try -le 5; $try++) {
+            try {
+                if ((Test-Path -LiteralPath $p) -and -not (Test-Path -LiteralPath "$p.failed$suffix")) { Move-Item -LiteralPath $p -Destination "$p.failed$suffix" }
+                if (Test-Path -LiteralPath "$p$suffix") { Move-Item -LiteralPath "$p$suffix" -Destination $p }
+                break
+            } catch {
+                if ($try -eq 5) { $stuck += $p } else { Start-Sleep -Milliseconds 400 }
+            }
+        }
     }
+    if ($stuck.Count) {
+        Write-Host 'These could NOT be put back. Close the program that uses them and rename them by hand:' -ForegroundColor Red
+        foreach ($p in $stuck) { Write-Host "  $p$suffix  ->  $p" -ForegroundColor Red }
+    } else { Write-Host 'Everything is as it was before.' -ForegroundColor Yellow }
     throw
 }
 Write-Host ''

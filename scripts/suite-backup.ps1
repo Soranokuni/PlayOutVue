@@ -69,7 +69,11 @@ try {
             $extra = Join-Path $data 'toolchain-hashes.json'
             if (Test-Path -LiteralPath $extra) { Copy-One $extra (Join-Path $out 'toolchain-hashes.json') }
 
-            if (Test-TranscoderRunning $data) {
+            $isRunning = Test-TranscoderRunning $data
+            if (-not $isRunning -and -not $TranscoderData -and (Get-Process -Name PlayoutTranscode -ErrorAction SilentlyContinue)) {
+                Add-Warning "The transcoder that runs now does not use $data. If this is not its data, run this again with -TranscoderData <folder>."
+            }
+            if ($isRunning) {
                 # A running service writes to the file, so ask it for a consistent snapshot.
                 $port = 4353; if ($tomlText -match '(?m)^\s*web_port\s*=\s*(\d+)') { $port = [int]$Matches[1] }
                 $headers = @{}; $token = Get-TomlString $tomlText 'api_token'; if ($token) { $headers['X-Api-Token'] = $token }
