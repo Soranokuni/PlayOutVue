@@ -41,6 +41,7 @@ if (-not $Aether) { $Aether = Join-Path $PSScriptRoot '..\src-tauri\target\x86_6
 . "$PSScriptRoot\webview-storage.ps1"
 $profileName = 'rig'
 $identifier = "com.playout.client.$profileName"
+$Root = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Root)
 $state = Join-Path $Root 'running.json'
 $utf8 = New-Object Text.UTF8Encoding $false
 function Write-Text([string]$Path, [string]$Text) { [IO.File]::WriteAllText($Path, $Text, $utf8) }
@@ -56,8 +57,11 @@ function Stop-Rig {
         $live = Get-Process -Id $p.id -ErrorAction SilentlyContinue
         if ($live -and [Math]::Abs(($live.StartTime.ToUniversalTime() - ([DateTime]$p.started).ToUniversalTime()).TotalSeconds) -lt 2) {
             # Not through a pipe: in 5.1 anything taskkill says on stderr would end this script here.
-            $kill = Start-Process taskkill.exe -ArgumentList '/PID', $p.id, '/T', '/F' -WindowStyle Hidden -PassThru -Wait
-            if ($kill.ExitCode -and (Get-Process -Id $p.id -ErrorAction SilentlyContinue)) { Write-Warning "Could not stop $($p.name) (pid $($p.id))."; $left += $p; continue }
+            Start-Process taskkill.exe -ArgumentList '/PID', $p.id, '/T', '/F' -WindowStyle Hidden -Wait
+            # It answers before Windows has let go of the process.
+            $end = (Get-Date).AddSeconds(5)
+            while ((Get-Process -Id $p.id -ErrorAction SilentlyContinue) -and (Get-Date) -lt $end) { Start-Sleep -Milliseconds 100 }
+            if (Get-Process -Id $p.id -ErrorAction SilentlyContinue) { Write-Warning "Could not stop $($p.name) (pid $($p.id))."; $left += $p; continue }
             Write-Host "  stopped $($p.name)"
         }
     }
@@ -94,7 +98,7 @@ if (-not [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path 
 
 # The rig mirrors into $Root\engine, so $Root has to be a folder of its own.
 $Root = [IO.Path]::GetFullPath($Root).TrimEnd('\')
-$Engine = (Resolve-Path -LiteralPath $Engine).Path.TrimEnd('\')
+$Engine = (Resolve-Path -LiteralPath $Engine).ProviderPath.TrimEnd('\')
 $marker = Join-Path $Root '.aether-rig'
 if ($Root.Length -le 3) { throw "-Root must be a folder of its own, not a drive: $Root" }
 if ("$Root\".StartsWith("$Engine\", 'OrdinalIgnoreCase') -or "$Engine\".StartsWith("$Root\", 'OrdinalIgnoreCase')) { throw "-Root and -Engine must not be inside one another: $Root, $Engine" }
