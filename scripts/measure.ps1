@@ -412,7 +412,7 @@ function Get-LogTail([string]$Path, [int64]$From) {
 # tag before it went on air. A row that was already waiting has older QUEUE lines with its tag.
 function Get-TakeMoment([string[]]$Lines, [string]$Tag, [double]$OnAirMs) {
     $epoch = New-Object DateTime 1970, 1, 1, 0, 0, 0, ([DateTimeKind]::Utc)
-    $command = " (PLAY|LOAD|LOADBG) $Channel-$VideoLayer .*\bTAG ""?$([regex]::Escape($Tag))""?(\s|$)"
+    $command = " (PLAY|LOAD|LOADBG) $Channel-$VideoLayer .*\bTAG ""?$([regex]::Escape($Tag))""?(\s|\\r|$)"
     $moment = $null
     foreach ($line in $Lines) {
         if ($line -notmatch 'Received message' -or $line -notmatch $command) { continue }
