@@ -1,0 +1,91 @@
+﻿#requires -Version 5.1
+# Backs up and restores a made-up suite in a temporary folder. Touches nothing else. Run by CI.
+$ErrorActionPreference = 'Stop'
+$AetherProfile = ''; $AetherRoaming = ''; $AetherLocal = ''; $CasparConfig = ''; $TranscoderData = ''
+. "$PSScriptRoot\suite-common.ps1"
+$root = Join-Path ([IO.Path]::GetTempPath()) "aether-suite-selftest-$PID"
+if (Test-Path -LiteralPath $root) { throw "Already exists: $root" }
+$web = "$root\local\EBWebView\Default\Local Storage\leveldb"
+$common = @{ AetherRoaming = "$root\roaming"; AetherLocal = "$root\local"; TranscoderData = "$root\tc" }
+$script:failed = 0
+function Test-That([string]$Name, [bool]$Ok) { if ($Ok) { Write-Host "ok    $Name" } else { Write-Host "FAIL  $Name" -ForegroundColor Red; $script:failed++ } }
+function New-Settings([string]$Theme, [string]$Token, [string]$Ai) { return '{"theme":"' + $Theme + '","ingestorApiToken":"' + $Token + '","aiApiKey":"' + $Ai + '","tags":["ΤΠ"],"n":1.50}' }
+function Write-Storage([string]$Settings, [string]$Rundown) {
+    if (Test-Path -LiteralPath $web) { Remove-Item -LiteralPath $web -Recurse -Force }
+    $d = New-Object 'Collections.Generic.Dictionary[string,string]'; $d['settings'] = $Settings; $d['rundown'] = $Rundown; $d['layout.leftWidth'] = '320'
+    [Aether.WebViewStorage]::Write($web, $AetherOrigin, $d)
+}
+function Get-Snapshot {
+    # Everything live, without what earlier restores moved aside.
+    $lines = foreach ($f in Get-ChildItem -LiteralPath $root -Recurse -File -Force | Where-Object { $_.FullName -notlike "$root\copies*" -and $_.FullName -notlike '*.before-restore-*' }) {
+        '{0} {1}' -f $f.FullName, (Get-FileHash -LiteralPath $f.FullName).Hash
+    }
+    return (($lines | Sort-Object) -join "`n")
+}
+$rundown = '{"playlists":[{"name":"Βραδινή ζώνη \"Α\"","items":[]}],"pad":"' + ('ω' * 60000) + '"}'
+
+try {
+    # The suite as it is on the day of the copy.
+    $old = New-Settings 'dark' 'OLD-tok\"en' 'sk-OLD'
+    Write-Storage $old $rundown
+    Write-Utf8 "$root\roaming\runtime_config.json" ('{ "ingestorApiToken": "OLD-tok\"en", "aiApiKey": "sk-OLD", "casparcgExecutablePath": "' + "$root\cg\casparcg.exe".Replace('\', '\\') + '", "casparcgConfigFilename": "casparcg.config" }')
+    Write-Utf8 "$root\roaming\recovery\checkpoint.json" '{"a":1}'
+    Write-Utf8 "$root\roaming\caspar-playout.log" 'log sk-OLD'
+    Write-Utf8 "$root\cg\casparcg.config" '<configuration><paths><template-path>template/</template-path></paths></configuration>'
+    Write-Utf8 "$root\cg\template\playout\advisory.html" 'old template'
+    Write-Utf8 "$root\tc\config.toml" ("[paths]`ntarget_folder = '$root\media'`n[server]`nweb_port = 4353`napi_token = `"OLD-server-token`"`n")
+    Write-Utf8 "$root\tc\media_assets.db" 'old db'
+    Write-Utf8 "$root\media\sidecars\a.uuid.json" '{"trim":1}'
+    Write-Utf8 "$root\media\videos\a.mp4" 'video'
+
+    & "$PSScriptRoot\suite-backup.ps1" -Destination "$root\copies" @common 6>$null
+    $copy = (Get-ChildItem -LiteralPath "$root\copies" -Directory | Select-Object -First 1).FullName
+    $all = (Get-ChildItem -LiteralPath $copy -Recurse -File | ForEach-Object { [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($_.FullName)) }) -join "`n"
+    Test-That 'no key or token in the copy' ($all -notmatch 'OLD-tok|sk-OLD|OLD-server')
+    Test-That 'no video in the copy' (-not (Get-ChildItem -LiteralPath $copy -Recurse -Filter '*.mp4'))
+
+    # Later: a newer version changed everything, and the keys were replaced.
+    Write-Storage (New-Settings 'light' 'NEW-token$1' 'sk-NEW') '{"playlists":[]}'
+    Write-Utf8 "$root\roaming\runtime_config.json" ((Read-Utf8 "$root\roaming\runtime_config.json").Replace('OLD-tok\"en', 'NEW-token$1').Replace('sk-OLD', 'sk-NEW'))
+    Write-Utf8 "$root\roaming\new-in-4.db" 'x'
+    Write-Utf8 "$root\cg\template\playout\advisory.html" 'new template'
+    Write-Utf8 "$root\tc\config.toml" ((Read-Utf8 "$root\tc\config.toml").Replace('OLD-server-token', 'NEW-server$1').Replace('4353', '9999'))
+    Write-Utf8 "$root\tc\media_assets.db" 'new db'; Write-Utf8 "$root\tc\media_assets.db-wal" 'new wal'
+    Write-Utf8 "$root\media\sidecars\a.uuid.json" '{"trim":2}'; Write-Utf8 "$root\media\sidecars\b.uuid.json" '{"trim":9}'
+    $before = Get-Snapshot
+
+    & "$PSScriptRoot\suite-restore.ps1" -Backup $copy -Plan @common 6>$null
+    Test-That '-Plan changes nothing' ((Get-Snapshot) -ceq $before)
+
+    $sidecar = Join-Path $copy 'transcoder\target\sidecars\a.uuid.json'
+    Write-Utf8 $sidecar '{"trim":7}'
+    $refused = $false; try { & "$PSScriptRoot\suite-restore.ps1" -Backup $copy @common 6>$null } catch { $refused = $true }
+    Test-That 'a damaged copy is refused and nothing changes' ($refused -and (Get-Snapshot) -ceq $before)
+    Write-Utf8 $sidecar '{"trim":1}'
+
+    # A file held open by another program, met near the end of the restore.
+    $hold = [IO.File]::Open("$root\media\sidecars\a.uuid.json", 'Open', 'Read', 'Read')
+    $stopped = $false; try { & "$PSScriptRoot\suite-restore.ps1" -Backup $copy @common 6>$null 3>$null } catch { $stopped = $true } finally { $hold.Dispose() }
+    $after = (Get-Snapshot) -split "`n" | Where-Object { $_ -notlike '*.failed.before-restore-*' }
+    Test-That 'a restore that fails half way puts everything back' ($stopped -and ($after -join "`n") -ceq $before)
+
+    Start-Sleep -Seconds 1
+    & "$PSScriptRoot\suite-restore.ps1" -Backup $copy @common 6>$null 3>$null
+    $now = [Aether.WebViewStorage]::Read($web, $AetherOrigin)
+    Test-That 'rundown is back, letter by letter' ($now['rundown'] -ceq $rundown)
+    Test-That 'settings are back with the keys of this PC' ($now['settings'] -ceq (New-Settings 'dark' 'NEW-token$1' 'sk-NEW'))
+    $rc = Read-Utf8 "$root\roaming\runtime_config.json"
+    Test-That 'runtime_config.json has the keys of this PC' ($rc.Contains('NEW-token$1') -and $rc.Contains('sk-NEW') -and ($rc | ConvertFrom-Json).casparcgConfigFilename -eq 'casparcg.config')
+    Test-That 'files of the newer version are out of the way' (-not (Test-Path -LiteralPath "$root\roaming\new-in-4.db"))
+    Test-That 'template is back' ((Read-Utf8 "$root\cg\template\playout\advisory.html") -eq 'old template')
+    $toml = Read-Utf8 "$root\tc\config.toml"
+    Test-That 'transcoder config is back with the token of this PC' ($toml.Contains('api_token = "NEW-server$1"') -and $toml.Contains('4353'))
+    Test-That 'transcoder database is back, without the newer journal' ((Read-Utf8 "$root\tc\media_assets.db") -eq 'old db' -and -not (Test-Path -LiteralPath "$root\tc\media_assets.db-wal"))
+    Test-That 'sidecars: old one back, later one kept' ((Read-Utf8 "$root\media\sidecars\a.uuid.json") -eq '{"trim":1}' -and (Test-Path -LiteralPath "$root\media\sidecars\b.uuid.json"))
+    Test-That 'the data from before is still there' (@(Get-ChildItem -LiteralPath $root -Recurse -Filter 'new-in-4.db').Count -ge 1)
+} finally {
+    # Only ever this script's own temporary folder, named after its process id.
+    if ($root -like '*aether-suite-selftest-*' -and (Test-Path -LiteralPath $root)) { Remove-Item -LiteralPath $root -Recurse -Force }
+}
+if ($script:failed) { Write-Host "$script:failed failed" -ForegroundColor Red; exit 1 }
+Write-Host 'All passed.' -ForegroundColor Green

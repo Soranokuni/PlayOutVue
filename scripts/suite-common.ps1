@@ -1,0 +1,110 @@
+﻿# Shared by suite-backup.ps1 and suite-restore.ps1. Uses the caller's parameters.
+Set-StrictMode -Version 2
+$ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\webview-storage.ps1"
+
+$AetherOrigin = 'http://tauri.localhost'
+$SecretJsonKeys = 'ingestorApiToken', 'aiApiKey'
+$Utf8 = New-Object Text.UTF8Encoding $false
+
+function Read-Utf8([string]$Path) { return [IO.File]::ReadAllText($Path, $Utf8) }
+function New-ParentFolder([string]$Path) { $p = Split-Path -Parent $Path; if (-not (Test-Path -LiteralPath $p)) { New-Item -ItemType Directory -Force -Path $p | Out-Null } }
+function Write-Utf8([string]$Path, [string]$Text) { New-ParentFolder $Path; [IO.File]::WriteAllText($Path, $Text, $Utf8) }
+function Copy-One([string]$From, [string]$To) { New-ParentFolder $To; Copy-Item -LiteralPath $From -Destination $To -Force }
+function Copy-Tree([string]$From, [string]$To, [string]$Include = '*', [string[]]$ExcludeNames = @(), [string[]]$ExcludePatterns = @(), [string[]]$ExcludeDirs = @()) {
+    $root = (Resolve-Path -LiteralPath $From).Path.TrimEnd('\')
+    foreach ($f in Get-ChildItem -LiteralPath $root -Recurse -File -Force) {
+        $rel = $f.FullName.Substring($root.Length + 1)
+        if ($f.Name -notlike $Include -or $ExcludeNames -contains $f.Name -or $ExcludeDirs -contains ($rel -split '\\')[0]) { continue }
+        if (@($ExcludePatterns | Where-Object { $f.Name -like $_ }).Count) { continue }
+        Copy-One $f.FullName (Join-Path $To $rel)
+    }
+}
+
+# Text edits on purpose: ConvertFrom-Json and back would reshape the operator's data.
+function Get-JsonSecretPattern([string]$Key) { return '("' + [regex]::Escape($Key) + '"\s*:\s*)"((?:[^"\\]|\\.)*)"' }
+function Get-JsonString([string]$Json, [string]$Key) {
+    $m = [regex]::Match($Json, (Get-JsonSecretPattern $Key))
+    if ($m.Success) { return $m.Groups[2].Value }
+    return ''
+}
+function Set-JsonString([string]$Json, [string]$Key, [string]$RawValue) {
+    return [regex]::Replace($Json, (Get-JsonSecretPattern $Key), { param($m) $m.Groups[1].Value + '"' + $RawValue + '"' }.GetNewClosure())
+}
+function Hide-JsonSecrets([string]$Json, [string]$Where, $Removed) {
+    foreach ($k in $SecretJsonKeys) {
+        if (Get-JsonString $Json $k) { [void]$Removed.Add("$k in $Where") }
+        $Json = Set-JsonString $Json $k ''
+    }
+    return $Json
+}
+function ConvertTo-JsonString([string]$Text) {
+    $sb = New-Object Text.StringBuilder; [void]$sb.Append('"')
+    foreach ($c in $Text.ToCharArray()) {
+        $n = [int]$c
+        if ($c -eq '"' -or $c -eq '\') { [void]$sb.Append('\').Append($c) }
+        elseif ($n -lt 32 -or $n -gt 126) { [void]$sb.AppendFormat('\u{0:x4}', $n) }
+        else { [void]$sb.Append($c) }
+    }
+    return $sb.Append('"').ToString()
+}
+
+$TomlTokenPattern = '(?m)^(\s*api_token\s*=\s*)(?:"((?:[^"\\]|\\.)*)"|''([^'']*)'')'
+function Get-TomlString([string]$Toml, [string]$Key) {
+    $m = [regex]::Match($Toml, "(?m)^\s*$Key\s*=\s*(?:""((?:[^""\\]|\\.)*)""|'([^']*)')")
+    if (-not $m.Success) { return '' }
+    if ($m.Groups[2].Success) { return $m.Groups[2].Value }
+    return ($m.Groups[1].Value -replace '\\(.)', '$1')
+}
+function Hide-TomlSecrets([string]$Toml, $Removed) {
+    if (Get-TomlString $Toml 'api_token') { [void]$Removed.Add('api_token in config.toml') }
+    return [regex]::Replace($Toml, $TomlTokenPattern, '$1""')
+}
+
+function Assert-AetherClosed {
+    # The profile's own instance is the one that matters; any Aether is refused, to be safe.
+    if (Get-Process -Name 'playout_app', 'Aether' -ErrorAction SilentlyContinue) { throw 'Close Aether first: it writes its rundown and settings while it runs.' }
+}
+function Test-TranscoderRunning([string]$Data) {
+    $lock = Join-Path $Data 'playout-transcode.lock'
+    if (-not (Test-Path -LiteralPath $lock)) { return $false }
+    # The file holds the owner's process id, and stays behind after a crash.
+    $owner = 0
+    if (-not [int]::TryParse((Read-Utf8 $lock).Trim(), [ref]$owner)) { return $false }
+    return [bool](Get-Process -Id $owner -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -eq 'PlayoutTranscode' })
+}
+
+function Resolve-SuitePaths {
+    # Order: parameter, what Aether is set to use, the usual install place.
+    $id = 'com.playout.client'; if ($AetherProfile) { $id = "$id.$($AetherProfile.ToLowerInvariant())" }
+    $roaming = $AetherRoaming; if (-not $roaming) { $roaming = Join-Path $env:APPDATA $id }
+    $local = $AetherLocal; if (-not $local) { $local = Join-Path $env:LOCALAPPDATA $id }
+    $config = $CasparConfig; $templates = $null
+    $rc = Join-Path $roaming 'runtime_config.json'
+    if (-not $config -and (Test-Path -LiteralPath $rc)) {
+        $s = Read-Utf8 $rc | ConvertFrom-Json
+        $names = $s.PSObject.Properties.Name
+        if ($names -contains 'casparcgExecutablePath' -and $s.casparcgExecutablePath) {
+            $folder = $s.casparcgExecutablePath; if ($folder -match '(?i)\.exe$') { $folder = Split-Path -Parent $folder }
+            $file = 'casparcg.config'; if ($names -contains 'casparcgConfigFilename' -and $s.casparcgConfigFilename) { $file = $s.casparcgConfigFilename }
+            $config = if ([IO.Path]::IsPathRooted($file)) { $file } else { Join-Path $folder $file }
+        }
+    }
+    if ($config -and (Test-Path -LiteralPath $config)) {
+        $m = [regex]::Match((Read-Utf8 $config), '<template-path>([^<]+)</template-path>')
+        $rel = 'template'; if ($m.Success) { $rel = $m.Groups[1].Value }
+        $templates = if ([IO.Path]::IsPathRooted($rel)) { $rel } else { Join-Path (Split-Path -Parent $config) $rel }
+        $templates = [IO.Path]::GetFullPath($templates).TrimEnd('\')
+    }
+    $data = $TranscoderData; if (-not $data) { $data = Join-Path $env:ProgramData 'PlayoutTranscode' }
+    if (-not $TranscoderData -and -not (Test-Path -LiteralPath $data)) {
+        # A portable build keeps its data beside its exe.
+        $running = Get-Process -Name PlayoutTranscode -ErrorAction SilentlyContinue | Where-Object Path | Select-Object -First 1
+        if ($running) { $data = Split-Path -Parent $running.Path }
+    }
+    return [ordered]@{
+        aetherRoaming = $roaming; aetherLocal = $local
+        webStorage = (Join-Path $local 'EBWebView\Default\Local Storage\leveldb')
+        casparConfig = $config; casparTemplates = $templates; transcoderData = $data; mediaTarget = $null
+    }
+}
