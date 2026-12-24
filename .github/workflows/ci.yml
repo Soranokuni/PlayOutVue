@@ -31,6 +31,9 @@ jobs:
       - run: npm run type-check
       - run: npm test -- --run
       - run: npm run build-only
+      # Backs up and restores a made-up suite, in the PowerShell the station PCs have.
+      - run: ./scripts/suite-selftest.ps1
+        shell: powershell
 
   backend:
     name: Backend (clippy, tests)
