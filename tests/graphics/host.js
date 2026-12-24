@@ -22,25 +22,13 @@ async function load(name, urls) {
       const { gsap } = win
       gsap?.ticker.lagSmoothing(0)
       gsap?.ticker.remove(gsap.updateRoot)
-      const layer = { win, doc, gsap, started: new WeakMap(), timers: [], added: false }
-      watchTimers(layer)
+      const layer = { win, doc, gsap, started: new WeakMap(), timers: win.__timers, added: false }
       return layer
     }),
   )
   const now = Math.ceil(Math.max(0, ...layers.map((l) => l.gsap?.globalTimeline.time() ?? 0))) + 1
   sides[name] = { box, layers, now, zero: now }
   move(sides[name], now)
-}
-
-/** Time moves by hand here, so anything a template leaves to the wall clock would go unseen. */
-function watchTimers(layer) {
-  for (const name of ['setTimeout', 'setInterval', 'requestAnimationFrame']) {
-    const original = layer.win[name].bind(layer.win)
-    layer.win[name] = (...args) => {
-      if (!/gsap/.test(new Error().stack.split('\n')[2] ?? '')) layer.timers.push(name)
-      return original(...args)
-    }
-  }
 }
 
 function move(side, now) {
@@ -92,8 +80,9 @@ const CLEAR = 'rgba(0, 0, 0, 0)'
 const DEFINITIONS = ['defs', 'title', 'desc', 'clipPath', 'mask', 'filter', 'linearGradient', 'radialGradient']
 
 /** What a box that cuts its content leaves of `rect`, for the line of the thing it cuts. */
-function cut(rect, clip) {
-  if (!clip) return ''
+function cut(rect, clip, spreads) {
+  // A shadow or a glow reaches outside the box of the thing itself.
+  if (spreads) rect = { left: rect.left - 100, top: rect.top - 100, right: rect.right + 100, bottom: rect.bottom + 100 }
   const left = Math.max(rect.left, clip.left)
   const top = Math.max(rect.top, clip.top)
   const right = Math.min(rect.right, clip.right)
@@ -104,7 +93,6 @@ function cut(rect, clip) {
 }
 function inside(outer, el, css) {
   const r = el.getBoundingClientRect()
-  if (!outer) return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, radius: css.borderRadius }
   return {
     left: Math.max(outer.left, r.left), top: Math.max(outer.top, r.top),
     right: Math.min(outer.right, r.right), bottom: Math.min(outer.bottom, r.bottom),
@@ -120,8 +108,8 @@ function inside(outer, el, css) {
 function painted(side) {
   const lines = []
   for (const { win, doc } of side.layers) {
-    const add = (rect, clip, text) => {
-      const left = cut(rect, clip)
+    const add = (rect, clip, text, spreads) => {
+      const left = cut(rect, clip, spreads)
       if (left !== null) lines.push(text + left)
     }
     const visit = (el, alpha, clip, effects) => {
@@ -139,7 +127,7 @@ function painted(side) {
       if (seen && svg && el.tagName !== 'svg' && el.tagName !== 'g') {
         add(rect, clip,
           `${el.tagName} ${place(rect)} ${a} fill ${plain(css.fill)} ${css.fillOpacity} ` +
-            `stroke ${plain(css.stroke)} ${css.strokeWidth}${effects} ${el.getAttribute('d') ?? el.textContent.trim()}`)
+            `stroke ${plain(css.stroke)} ${css.strokeWidth}${effects} ${el.getAttribute('d') ?? el.textContent.trim()}`, effects)
       } else if (
         seen && !svg &&
         (css.backgroundColor !== CLEAR || css.backgroundImage !== 'none' || css.boxShadow !== 'none' ||
@@ -147,7 +135,7 @@ function painted(side) {
       ) {
         add(rect, clip,
           `box ${place(rect)} ${a} ${css.backgroundColor} ${plain(css.backgroundImage)} r${css.borderRadius} ` +
-            `b${css.borderTopWidth} ${css.borderTopColor} s${css.boxShadow} ${css.backdropFilter}${effects}`)
+            `b${css.borderTopWidth} ${css.borderTopColor} s${css.boxShadow} ${css.backdropFilter}${effects}`, effects || css.boxShadow !== 'none')
       }
       if (css.overflowX !== 'visible') clip = inside(clip, el, css)
       for (const node of el.childNodes) {
@@ -158,11 +146,11 @@ function painted(side) {
           const r = range.getBoundingClientRect()
           add(r, clip,
             `text "${node.data.trim()}" ${place(r)} ${a} ${css.color} ${css.fontSize} ${css.fontWeight} ${css.letterSpacing} ` +
-              `${css.fontFamily} ${css.textTransform} ${css.textShadow} ${css.webkitTextStroke}${effects}`)
+              `${css.fontFamily} ${css.textTransform} ${css.textShadow} ${css.webkitTextStroke}${effects}`, effects || css.textShadow !== 'none')
         }
       }
     }
-    visit(doc.body, 1, null, '')
+    visit(doc.body, 1, { left: 0, top: 0, right: 1920, bottom: 1080, radius: '0px' }, '')
   }
   return lines
 }

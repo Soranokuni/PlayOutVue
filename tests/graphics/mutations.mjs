@@ -20,6 +20,7 @@ export const templateFaults = [
   ['LIVE has lost its dot', "iconHtml = '<span class=\"station-live-dot\"></span>';", "iconHtml = '';"],
   // Seen only when a row is cut before its end.
   ['the text box is not reset', "gsap.set(textSlotMask, { width: 0, height: 44, opacity: 1 });\n      gsap.set(accentLine, { scaleX: 0 });", ''],
+  ['a box cuts the glow of the logo', '</head>', '<style>#station-logo-container{overflow:hidden!important}</style></head>'],
   // Seen only after CG ADD, which is update() and then play().
   ['play() hides the logo', "endDeferredRender();\n      }\n      if (window.__cgDebug) window.__cgDebug.updates++;\n      window.play();",
     "endDeferredRender();\n      }\n      if (masterTL) masterTL.play(0);",

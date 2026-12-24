@@ -352,7 +352,10 @@ describe('a deliberate fault is noticed', () => {
     change('fault-timer', "beginDeferredRender();\r\n      try {", "beginDeferredRender(); setTimeout(function() {}, 60000);\r\n      try {")
     const page = stage.pages[0]
     await open(page, 'fault-timer')
-    await expect(page.run((p: any) => (update('candidate', p), null), forLayers(livePayload(rows[0]!, styling)))).rejects.toThrow('setTimeout')
+    const send = () => page.run((p: any) => (update('candidate', p), null), forLayers(livePayload(rows[0]!, styling)))
+    await expect(send()).rejects.toThrow('setTimeout')
+    change('fault-timer-at-load', '</head>', '<script>setTimeout(function gsapLater() {}, 60000)</script></head>')
+    await expect(open(page, 'fault-timer-at-load')).rejects.toThrow('setTimeout')
   })
 
   it('in the pixels alone', async () => {

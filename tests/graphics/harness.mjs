@@ -23,7 +23,8 @@ function readApproved(name) {
       file = show()
     } catch {
       // A shallow clone, as CI makes, does not have the commit yet.
-      execFileSync('git', ['fetch', '--quiet', '--depth=1', 'origin', APPROVED], { cwd: here })
+      const shallow = execFileSync('git', ['rev-parse', '--is-shallow-repository'], { cwd: here, encoding: 'utf8' }).trim() === 'true'
+      execFileSync('git', ['fetch', '--quiet', ...(shallow ? ['--depth=1'] : []), 'origin', APPROVED], { cwd: here })
       file = show()
     }
     approved.set(name, file)
@@ -41,9 +42,24 @@ html,body{margin:0;background:transparent;overflow:hidden}
 const changes = new Map()
 export const change = (key, ...pairs) => changes.set(key, pairs)
 
+/** The tests move time by hand, so what a template leaves to the wall clock would go unseen. First in <head>. */
+const WATCH = `<script>
+window.__timers = []
+for (const name of ['setTimeout', 'setInterval', 'requestAnimationFrame']) {
+  const original = window[name].bind(window)
+  window[name] = (...args) => {
+    if (!/\\/gsap[^/]*\\.js[:?]/.test(new Error().stack.split('\\n')[2] ?? '')) window.__timers.push(name)
+    return original(...args)
+  }
+}
+</script>`
+
 function answer(request, response) {
   const url = decodeURIComponent(new URL(request.url, 'http://x').pathname)
-  const send = (type, body) => response.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' }).end(body)
+  const send = (type, body) => {
+    if (type === TYPES['.html'] && url !== '/host.html') body = String(body).replace(/<head[^>]*>/, (head) => head + WATCH)
+    response.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' }).end(body)
+  }
   if (url === '/host.html') return send(TYPES['.html'], HOST)
   if (url === '/host.js') return send(TYPES['.js'], readFileSync(path.join(here, 'host.js')))
   const [, root, ...rest] = url.split('/')
