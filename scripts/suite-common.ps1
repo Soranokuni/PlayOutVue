@@ -49,8 +49,9 @@ function ConvertTo-JsonString([string]$Text) {
     return $sb.Append('"').ToString()
 }
 
-# A token that was only commented out is still a token.
-$TomlTokenPattern = '(?m)^(\s*#?\s*api_token\s*=\s*)(?:"((?:[^"\\]|\\.)*)"|''([^'']*)'')'
+$TomlTokenPattern = '(?m)^([ \t]*api_token\s*=\s*)(?:"((?:[^"\\]|\\.)*)"|''([^'']*)'')'
+# A token that was only commented out must not enter a copy either. Only for removing.
+$TomlAnyTokenPattern = $TomlTokenPattern.Replace('^([ \t]*api_token', '^([ \t]*#?[ \t]*api_token')
 function Get-TomlString([string]$Toml, [string]$Key) {
     $m = [regex]::Match($Toml, "(?m)^\s*$Key\s*=\s*(?:""((?:[^""\\]|\\.)*)""|'([^']*)')")
     if (-not $m.Success) { return '' }
@@ -58,8 +59,9 @@ function Get-TomlString([string]$Toml, [string]$Key) {
     return ($m.Groups[1].Value -replace '\\(.)', '$1')
 }
 function Hide-TomlSecrets([string]$Toml, $Removed) {
-    if ([regex]::Match($Toml, $TomlTokenPattern).Success -and [regex]::Replace($Toml, $TomlTokenPattern, '$1""') -cne $Toml) { [void]$Removed.Add('api_token in config.toml') }
-    return [regex]::Replace($Toml, $TomlTokenPattern, '$1""')
+    $clean = [regex]::Replace($Toml, $TomlAnyTokenPattern, '$1""')
+    if ($clean -cne $Toml) { [void]$Removed.Add('api_token in config.toml') }
+    return $clean
 }
 
 function Assert-AetherClosed {
@@ -73,6 +75,38 @@ function Test-TranscoderRunning([string]$Data) {
     $owner = 0
     if (-not [int]::TryParse((Read-Utf8 $lock).Trim(), [ref]$owner)) { return $false }
     return [bool](Get-Process -Id $owner -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -eq 'PlayoutTranscode' })
+}
+
+function Assert-TranscoderStopped([string]$Data) {
+    $stop = 'Stop the transcoder first (service "PlayoutTranscode").'
+    if (Test-TranscoderRunning $Data) { throw $stop }
+    # One that runs on this folder without its lock, or that does not say where its data is.
+    foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='PlayoutTranscode.exe'")) {
+        $folders = @(Join-Path $env:ProgramData 'PlayoutTranscode'; if ($p.ExecutablePath) { Split-Path -Parent $p.ExecutablePath })
+        if ("$($p.CommandLine)" -match '--data-dir[ =]+(?:"([^"]+)"|(\S+))') { $folders = @("$($Matches[1])$($Matches[2])") }
+        elseif (-not $p.CommandLine) { throw $stop }
+        if (@($folders | ForEach-Object { $_.TrimEnd('\', '/').Replace('/', '\') }) -contains $Data.TrimEnd('\')) { throw $stop }
+    }
+}
+# Join-Path fails on a drive that is not there any more.
+function Test-HasDatabase([string]$Folder) { return [bool]($Folder -and [IO.File]::Exists([IO.Path]::Combine($Folder, 'media_assets.db'))) }
+
+# Takes the restored files away and puts the previous ones back, last one first. Returns what
+# could not be put back. One file that cannot move must not leave the rest behind.
+function Undo-Restore([Collections.Stack]$Undo, [string]$Suffix, [int]$Tries = 5) {
+    while ($Undo.Count) {
+        $p = $Undo.Pop()
+        for ($try = 1; $try -le $Tries; $try++) {
+            try {
+                if ((Test-Path -LiteralPath $p) -and -not (Test-Path -LiteralPath "$p.failed$Suffix")) { Move-Item -LiteralPath $p -Destination "$p.failed$Suffix" }
+                if (Test-Path -LiteralPath "$p$Suffix") { Move-Item -LiteralPath "$p$Suffix" -Destination $p }
+                break
+            } catch {
+                # An antivirus lets go after a moment.
+                if ($try -eq $Tries) { $p } else { Start-Sleep -Milliseconds 400 }
+            }
+        }
+    }
 }
 
 function Get-TemplatesFolder([string]$ConfigText, [string]$ConfigFolder) {

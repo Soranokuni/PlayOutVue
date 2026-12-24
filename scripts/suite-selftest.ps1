@@ -69,29 +69,24 @@ try {
     $after = (Get-Snapshot) -split "`n" | Where-Object { $_ -notlike '*.failed.before-restore-*' }
     Test-That 'a restore that fails half way puts everything back' ($stopped -and ($after -join "`n") -ceq $before)
 
-    # The same, and one restored file is held too, so the way back meets an error of its own.
-    Start-Sleep -Seconds 1
-    $hold = [IO.File]::Open("$root\media\sidecars\a.uuid.json", 'Open', 'Read', 'Read')
-    $job = [PowerShell]::Create().AddScript({
-        param($file) $end = (Get-Date).AddSeconds(30)
-        while ((Get-Date) -lt $end) {
-            try { if ([IO.File]::ReadAllText($file).Contains('4353')) { $h = [IO.File]::Open($file, 'Open', 'Read', 'Read'); Start-Sleep -Seconds 8; $h.Dispose(); return } } catch { }
-        }
-    }).AddArgument("$root\tc\config.toml")
-    $running = $job.BeginInvoke()
-    $said = & { try { & "$PSScriptRoot\suite-restore.ps1" -Backup $copy @common 3>$null } catch { } } 6>&1 | Out-String
-    $hold.Dispose(); [void]$job.EndInvoke($running); $job.Dispose()
+    # The way back meets an error of its own: the middle one of three cannot move.
+    $way = "$root\way"; $undo = New-Object Collections.Stack
+    foreach ($n in 'one', 'two', 'three') { Write-Utf8 "$way\$n.txt" 'restored'; Write-Utf8 "$way\$n.txt.aside" 'before'; $undo.Push("$way\$n.txt") }
+    Write-Utf8 "$way\new.txt" 'restored'; $undo.Push("$way\new.txt")
+    $hold = [IO.File]::Open("$way\two.txt", 'Open', 'Read', 'Read')
+    $stuck = @(Undo-Restore $undo '.aside' 2); $hold.Dispose()
     Test-That 'a way back that meets an error still does the rest, and says what is left' (
-        $said.Contains("$root\tc\config.toml.before-restore-") -and $said.Contains('NOT be put back') -and
-        (Read-Utf8 "$root\tc\media_assets.db") -eq 'new db' -and (Test-Path -LiteralPath "$root\roaming\new-in-4.db"))
-    # By hand, as the message says.
-    $kept = Get-ChildItem -LiteralPath "$root\tc" -Filter 'config.toml.before-restore-*' | Select-Object -First 1
-    if ($kept) { Remove-Item -LiteralPath "$root\tc\config.toml"; Move-Item -LiteralPath $kept.FullName -Destination "$root\tc\config.toml" }
+        "$stuck" -eq "$way\two.txt" -and (Read-Utf8 "$way\one.txt") -eq 'before' -and (Read-Utf8 "$way\three.txt") -eq 'before' -and
+        (Read-Utf8 "$way\two.txt.aside") -eq 'before' -and -not (Test-Path -LiteralPath "$way\new.txt"))
+    Remove-Item -LiteralPath $way -Recurse
 
     # CasparCG was reinstalled with another templates folder, and the transcoder is a portable
     # build that is stopped: only the copy knows where its data is.
     Write-Utf8 "$root\cg\casparcg.config" '<configuration><paths><template-path>template-new/</template-path></paths></configuration>'
     Write-Utf8 "$root\cg\template-new\playout\advisory.html" 'newest template'
+    # And Aether was pointed to another engine since.
+    Write-Utf8 "$root\cg2\casparcg.config" '<configuration/>'
+    Write-Utf8 "$root\roaming\runtime_config.json" ((Read-Utf8 "$root\roaming\runtime_config.json").Replace('\\cg\\', '\\cg2\\'))
     $less = @{ AetherRoaming = $common.AetherRoaming; AetherLocal = $common.AetherLocal }
 
     Start-Sleep -Seconds 1
@@ -103,6 +98,7 @@ try {
     Test-That 'runtime_config.json has the keys of this PC' ($rc.Contains('NEW-token$1') -and $rc.Contains('sk-NEW') -and ($rc | ConvertFrom-Json).casparcgConfigFilename -eq 'casparcg.config')
     Test-That 'files of the newer version are out of the way' (-not (Test-Path -LiteralPath "$root\roaming\new-in-4.db"))
     Test-That 'template is back, where the restored config looks for it' ((Read-Utf8 "$root\cg\template\playout\advisory.html") -eq 'old template' -and (Read-Utf8 "$root\cg\template-new\playout\advisory.html") -eq 'newest template')
+    Test-That 'the engine config goes where the restored Aether looks' ((Read-Utf8 "$root\cg\casparcg.config").Contains('>template/<') -and (Read-Utf8 "$root\cg2\casparcg.config") -eq '<configuration/>')
     $toml = Read-Utf8 "$root\tc\config.toml"
     Test-That 'transcoder config is back with the token of this PC' ($toml.Contains('api_token = "NEW-server$1"') -and $toml.Contains('4353'))
     Test-That 'transcoder database is back, without the newer journal' ((Read-Utf8 "$root\tc\media_assets.db") -eq 'old db' -and -not (Test-Path -LiteralPath "$root\tc\media_assets.db-wal"))
@@ -114,7 +110,12 @@ try {
     Remove-Item -LiteralPath "$root\tc\media_assets.db"
     $refused = ''; try { $env:PLAYOUT_TRANSCODE_DATA = "$root\nowhere"; & "$PSScriptRoot\suite-restore.ps1" -Backup $copy -Only transcoder @less 6>$null 3>$null } catch { $refused = $_.Exception.Message } finally { $env:PLAYOUT_TRANSCODE_DATA = $null }
     Test-That 'a transcoder that cannot be found is not made up' ($refused -like '*-TranscoderData*' -and -not (Test-Path -LiteralPath "$root\nowhere"))
+    Write-Utf8 "$root\tc\media_assets.db" 'a'; Write-Utf8 "$root\tc2\media_assets.db" 'b'
+    $refused = ''; try { $env:PLAYOUT_TRANSCODE_DATA = "$root\tc2"; & "$PSScriptRoot\suite-restore.ps1" -Backup $copy -Only transcoder @less 6>$null 3>$null } catch { $refused = $_.Exception.Message } finally { $env:PLAYOUT_TRANSCODE_DATA = $null }
+    Test-That 'of two transcoders the operator chooses' ($refused -like 'Two folders*' -and (Read-Utf8 "$root\tc\media_assets.db") -eq 'a' -and (Read-Utf8 "$root\tc2\media_assets.db") -eq 'b')
     Test-That 'a text that looks like a date stays a text' ((Read-JsonTexts '{"a":"2026-12-24T10:00:00Z"}')['a'] -ceq '2026-12-24T10:00:00Z')
+    $toml = "# api_token = `"OLD`"`napi_token = `"REAL`"`n"
+    Test-That 'a commented-out token is not taken for the real one' ([regex]::Match($toml, $TomlTokenPattern).Value -eq 'api_token = "REAL"' -and (Get-TomlString $toml 'api_token') -eq 'REAL')
     Test-That 'a commented-out token is removed' (-not (Hide-TomlSecrets '# api_token = "SECRET"' (New-Object Collections.ArrayList)).Contains('SECRET'))
     Test-That 'the data from before is still there' (@(Get-ChildItem -LiteralPath $root -Recurse -Filter 'new-in-4.db').Count -ge 1)
 

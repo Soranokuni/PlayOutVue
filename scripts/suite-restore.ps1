@@ -34,8 +34,7 @@ foreach ($f in $manifest.files) {
 Write-Host "Copy of $($manifest.takenAt), $(@($manifest.files).Count) files, all intact."
 
 $paths = Resolve-SuitePaths
-# Where Aether's present settings name no engine, the copy knows where it was.
-if (-not $paths.casparConfig) { $paths.casparConfig = $manifest.sources.casparConfig }
+$presentEngine = $null; if ($paths.casparConfig) { $presentEngine = Split-Path -Parent $paths.casparConfig }
 $has = @{
     aether = (Test-Path -LiteralPath (Join-Path $Backup 'aether\localstorage.json'))
     caspar = (Test-Path -LiteralPath (Join-Path $Backup 'caspar\casparcg.config'))
@@ -44,14 +43,23 @@ $has = @{
 $do = @($Only | Where-Object { $has[$_] })
 foreach ($o in $Only) { if (-not $has[$o]) { Write-Warning "The copy has nothing for '$o'." } }
 if ($do -contains 'caspar') {
-    # Where the restored config will look for them, not where the present one does.
+    # The restored Aether looks for the engine where the copy says, so its config goes there. On
+    # its own the config goes where Aether looks now.
+    if (-not $CasparConfig -and ($do -contains 'aether' -or -not $paths.casparConfig)) { $paths.casparConfig = $manifest.sources.casparConfig }
+    if (-not [IO.File]::Exists([IO.Path]::Combine((Split-Path -Parent $paths.casparConfig), 'casparcg.exe'))) { Write-Warning "CasparCG itself is not in $(Split-Path -Parent $paths.casparConfig). Its programs are not in the copy: put them back there too." }
+    # Templates go where the restored config will look for them, not where the present one does.
     $paths.casparTemplates = Get-TemplatesFolder (Read-Utf8 (Join-Path $Backup 'caspar\casparcg.config')) (Split-Path -Parent $paths.casparConfig)
 }
 if (($do -contains 'transcoder') -and -not $TranscoderData) {
-    # The folder the copy came from wins: a portable build that is stopped cannot be found otherwise.
-    $found = @($manifest.sources.transcoderData, $paths.transcoderData | Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $_ 'media_assets.db')) })
-    if (-not $found.Count) { throw "The transcoder's data was not found in $($manifest.sources.transcoderData) or $($paths.transcoderData). Use -TranscoderData <folder>, or -Only aether,caspar." }
-    $paths.transcoderData = $found[0]
+    # A portable build that is stopped can only be found through the copy.
+    $found = @(@($manifest.sources.transcoderData, $paths.transcoderData) | Where-Object { Test-HasDatabase $_ } | Select-Object -Unique)
+    if ($found.Count -eq 1) { $paths.transcoderData = $found[0] }
+    else {
+        $why = if ($found.Count) { "Two folders hold a transcoder database: $($found -join ' and ')." } else { "The transcoder's data was not found in $($manifest.sources.transcoderData) or $($paths.transcoderData)." }
+        $why += ' Say which one with -TranscoderData <folder>, or leave it out with -Only aether,caspar.'
+        if (-not $Plan) { throw $why }
+        Write-Warning $why; $paths.transcoderData = '???'
+    }
 }
 if ($do -contains 'aether') { Write-Host "  aether      -> $($paths.aetherRoaming) and $($paths.webStorage)" }
 if ($do -contains 'caspar') { Write-Host "  caspar      -> $($paths.casparConfig) and $($paths.casparTemplates)" }
@@ -61,9 +69,9 @@ if ($Plan) { Write-Host 'Plan only, nothing was changed.'; return }
 if ($do -contains 'aether') { Assert-AetherClosed }
 if ($do -contains 'caspar') {
     $exeDir = Split-Path -Parent $paths.casparConfig
-    if (Get-Process -Name casparcg -ErrorAction SilentlyContinue | Where-Object { -not $_.Path -or (Split-Path -Parent $_.Path) -eq $exeDir }) { throw 'Close CasparCG first.' }
+    if (Get-Process -Name casparcg -ErrorAction SilentlyContinue | Where-Object { -not $_.Path -or (Split-Path -Parent $_.Path) -in $exeDir, $presentEngine }) { throw 'Close CasparCG first.' }
 }
-if (($do -contains 'transcoder') -and (Test-TranscoderRunning $paths.transcoderData)) { throw 'Stop the transcoder first (service "PlayoutTranscode").' }
+if ($do -contains 'transcoder') { Assert-TranscoderStopped $paths.transcoderData }
 
 $suffix = '.before-restore-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
 $undo = New-Object Collections.Stack
@@ -114,7 +122,7 @@ try {
     if ($do -contains 'transcoder') {
         $data = $paths.transcoderData; $src = Join-Path $Backup 'transcoder\data'
         $toml = Join-Path $data 'config.toml'; $token = ''
-        if (Test-Path -LiteralPath $toml) { $token = [regex]::Match((Read-Utf8 $toml), $TomlTokenPattern).Value -replace '^\s*api_token\s*=\s*', '' }
+        if (Test-Path -LiteralPath $toml) { $token = [regex]::Match((Read-Utf8 $toml), $TomlTokenPattern).Value -replace '^[ \t]*api_token\s*=\s*', '' }
         # File by file: logs, daily snapshots and the downloaded tools in this folder stay.
         foreach ($n in 'media_assets.db', 'media_assets.db-wal', 'media_assets.db-shm', 'config.toml', 'toolchain-hashes.json') {
             $from = Join-Path $src $n
@@ -140,23 +148,13 @@ try {
 } catch {
     Write-Host "FAILED: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host 'Putting everything back as it was...' -ForegroundColor Yellow
-    $stuck = @()
-    while ($undo.Count) {
-        $p = $undo.Pop()
-        # One file that cannot move must not leave the rest behind. An antivirus lets go after a moment.
-        for ($try = 1; $try -le 5; $try++) {
-            try {
-                if ((Test-Path -LiteralPath $p) -and -not (Test-Path -LiteralPath "$p.failed$suffix")) { Move-Item -LiteralPath $p -Destination "$p.failed$suffix" }
-                if (Test-Path -LiteralPath "$p$suffix") { Move-Item -LiteralPath "$p$suffix" -Destination $p }
-                break
-            } catch {
-                if ($try -eq 5) { $stuck += $p } else { Start-Sleep -Milliseconds 400 }
-            }
-        }
-    }
+    $stuck = @(Undo-Restore $undo $suffix)
     if ($stuck.Count) {
-        Write-Host 'These could NOT be put back. Close the program that uses them and rename them by hand:' -ForegroundColor Red
-        foreach ($p in $stuck) { Write-Host "  $p$suffix  ->  $p" -ForegroundColor Red }
+        Write-Host 'These could NOT be put back. Close the program that uses them, then by hand:' -ForegroundColor Red
+        foreach ($p in $stuck) {
+            if (Test-Path -LiteralPath "$p$suffix") { Write-Host "  rename  $p$suffix  ->  $p" -ForegroundColor Red }
+            else { Write-Host "  delete  $p  (it came from the copy)" -ForegroundColor Red }
+        }
     } else { Write-Host 'Everything is as it was before.' -ForegroundColor Yellow }
     throw
 }
