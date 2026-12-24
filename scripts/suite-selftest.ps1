@@ -121,7 +121,7 @@ try {
 
     # The parts of measure.ps1 that decide what is written down, without running it.
     $ast = [Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot\measure.ps1", [ref]$null, [ref]$null)
-    foreach ($f in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Get-TakeMoment', 'Test-Secret', 'Hide-Personal' }, $true)) { . ([scriptblock]::Create($f.Extent.Text)) }
+    foreach ($f in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Get-TakeMoment', 'Test-Secret', 'Hide-Personal', 'Get-RatingLook', 'Get-BakedPreset' }, $true)) { . ([scriptblock]::Create($f.Extent.Text)) }
     $Channel = 1; $VideoLayer = 10; $invariant = [Globalization.CultureInfo]::InvariantCulture
     $start = [DateTime]::new(2026, 12, 24, 12, 0, 0, [DateTimeKind]::Local)
     $say = { param($s, $text) "[$($start.AddSeconds($s).ToString('yyyy-MM-dd HH:mm:ss.fff'))] [info]    Received message from 127.0.0.1: $text\r\n" }
@@ -131,6 +131,9 @@ try {
     Test-That 'Take: counts from the command that took the row' ([Math]::Round($onAir - (Get-TakeMoment $lines 'row-2' $onAir)) -eq 80)
     Test-That 'Take: a row that was only queued has no answer' ($null -eq (Get-TakeMoment $lines 'row-3' $onAir))
     Test-That 'stream keys are masked in every spelling' ((Test-Secret 'args' '-codec:v libx264 -passphrase X') -and (Test-Secret 'args' '-rtmp_playpath X -f flv') -and (Test-Secret 'path' 'rtmp://a/b') -and -not (Test-Secret 'video-mode' '1080i5000'))
+    $baked = Get-BakedPreset ([IO.File]::ReadAllText("$PSScriptRoot\..\public\templates\playout\advisory.html"))
+    Test-That 'the settings inside a deployed template are read' ($baked -and $baked.wordmark -and $baked.displayMode)
+    Test-That 'a fixed text or a hidden badge is reported' ((Get-RatingLook 'x' ('{"displayMode":"combo","customText":"16"}' | ConvertFrom-Json)).risk -and (Get-RatingLook 'x' ('{"displayMode":"logo","customText":""}' | ConvertFrom-Json)).risk -and -not (Get-RatingLook 'x' ('{"displayMode":"combo","customText":""}' | ConvertFrom-Json)).risk)
     Test-That 'user names are masked' ((Hide-Personal 'C:\Users\Someone\AppData\x') -notlike '*Someone*')
 } finally {
     # Only ever this script's own temporary folder, named after its process id.

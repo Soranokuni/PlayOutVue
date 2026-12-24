@@ -4,7 +4,7 @@
   Measures a playout PC without installing or changing anything.
 .DESCRIPTION
   Read-only. Collects the PC's hardware, the versions of Aether, PlayoutTranscode and
-  CasparCG, a cleaned copy of casparcg.config, and the numbers the 4.0 work is held to:
+  CasparCG, a cleaned copy of casparcg.config, how the age badge is set, and the numbers the 4.0 work is held to:
   start-up time, CPU idle and on air, memory, Take response and missed channel ticks.
 
   To CasparCG it sends only VERSION, INFO, QUEUE <layer> INFO and EVENTS (see Invoke-Amcp).
@@ -307,6 +307,48 @@ function Save-CasparConfig([string]$Path) {
     return $xml
 }
 
+# Two settings of the CG Studio decide what the age badge says and whether it shows at all.
+function Get-RatingLook([string]$Where, $Preset) {
+    if (-not $Preset) { return }
+    $names = $Preset.PSObject.Properties.Name
+    $mode = if ($names -contains 'displayMode') { [string]$Preset.displayMode } else { '' }
+    $text = if ($names -contains 'customText') { ([string]$Preset.customText).Trim() } else { '' }
+    [ordered]@{ where = $Where; displayMode = $mode; customText = $text; risk = [bool](($mode -and $mode -ne 'combo') -or $text) }
+}
+function Get-BakedPreset([string]$Html) {
+    # Written into the template when it is deployed: one JSON value on one statement.
+    $m = [regex]::Match($Html, '(?s)let BAKED_DEFAULT_PRESET = (\{.*?\});\s*(?://[^\n]*\s*)*const MASTER_STANDARD_PRESETS')
+    if ($m.Success) { return ($m.Groups[1].Value | ConvertFrom-Json) }
+}
+function Get-TemplateFiles {
+    $folders = @()
+    if ($script:engineDir) {
+        $set = $null; if ($script:configXml) { $set = $script:configXml.SelectSingleNode('/configuration/paths/template-path') }
+        if ($set -and $set.InnerText -and $set.InnerText -notmatch '\*\*\*') { $folders += [IO.Path]::Combine($script:engineDir, $set.InnerText) }
+        $folders += (Join-Path $script:engineDir 'template'), (Join-Path $script:engineDir 'templates')
+    }
+    $folders | ForEach-Object { [IO.Path]::GetFullPath([IO.Path]::Combine($_, 'playout\advisory.html')) } | Select-Object -Unique | Where-Object { [IO.File]::Exists($_) }
+}
+function Invoke-RatingLook {
+    $found = @()
+    # What Aether sends with every row. Read from its storage as it lies on the disk; only these two values are kept.
+    $id = Split-Path -Leaf (Split-Path -Parent $RuntimeConfig)
+    try {
+        . (Join-Path $PSScriptRoot 'webview-storage.ps1')
+        $items = [Aether.WebViewStorage]::Read((Join-Path $env:LOCALAPPDATA "$id\EBWebView\Default\Local Storage\leveldb"), 'http://tauri.localhost')
+        $found += Get-RatingLook 'ρυθμίσεις του Aether' ($items['settings'] | ConvertFrom-Json).cgAdvisoryConfig
+        $items = $null
+    } catch { Add-Note 'Οι ρυθμίσεις γραφικών του Aether δεν διαβάστηκαν. Κλείσε τον Aether και ξανατρέξε με -Phases facts.' }
+    $file = Join-Path (Split-Path -Parent $RuntimeConfig) 'advisory_default_preset.json'
+    if (Test-Path -LiteralPath $file) { $found += Get-RatingLook 'αποθηκευμένο preset' (Get-Safe { Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json }) }
+    foreach ($t in @(Get-TemplateFiles)) { $found += Get-RatingLook "template $(Hide-Personal $t)" (Get-Safe { Get-BakedPreset ([IO.File]::ReadAllText($t)) }) }
+    $script:report['rating_look'] = @($found)
+    foreach ($f in $found) {
+        if ($f.customText) { Add-Note "ΣΗΜΑ ΚΑΤΑΛΛΗΛΟΤΗΤΑΣ ($($f.where)): σταθερό κείμενο «$($f.customText)». Μπορεί να βγαίνει δίπλα σε κάθε σήμα, όποια ηλικία κι αν έχει η γραμμή." }
+        if ($f.displayMode -and $f.displayMode -ne 'combo') { Add-Note "ΣΗΜΑ ΚΑΤΑΛΛΗΛΟΤΗΤΑΣ ($($f.where)): displayMode «$($f.displayMode)» αντί για «combo». Το σήμα ή το λογότυπο μπορεί να μη βγαίνει." }
+    }
+}
+
 function Invoke-Facts {
     Write-Step 'Χαρακτηριστικά του PC και εκδόσεις'
     $os = Get-CimInstance Win32_OperatingSystem
@@ -363,6 +405,7 @@ function Invoke-Facts {
         $script:engineDir = Split-Path -Parent $cfg
         try { $script:configXml = Save-CasparConfig $cfg } catch { Add-Note "Το casparcg.config δεν διαβάστηκε: $($_.Exception.Message)" }
     } else { Add-Note 'Δεν βρέθηκε casparcg.config. Ξανατρέξε με -CasparConfig <διαδρομή>.' }
+    Invoke-RatingLook
 }
 
 function Invoke-Startup {
@@ -478,6 +521,11 @@ function Write-Report {
         & $add "Κάρτα γραφικών $(@($report.pc.gpu | ForEach-Object { $_.name }) -join '; ')"
         & $add "DeckLink       $($report.pc.decklink -join '; ')"
         foreach ($k in 'aether', 'transcoder', 'casparcg') { $v = $report.versions[$k]; & $add ('{0,-14} {1}' -f $k, $(if ($v) { $v.version } else { 'δεν βρέθηκε' })) }
+        & $add ''
+    }
+    if ($report.Contains('rating_look')) {
+        foreach ($f in $report.rating_look) { & $add "Σήμα, $($f.where): displayMode $(if ($f.displayMode) { "«$($f.displayMode)»" } else { 'δεν ορίζεται' }), σταθερό κείμενο $(if ($f.customText) { "«$($f.customText)»" } else { 'κενό' })  $(if ($f.risk) { '<-- ΠΡΟΣΟΧΗ' } else { 'εντάξει' })" }
+        if (-not @($report.rating_look).Count) { & $add 'Σήμα: δεν βρέθηκαν ρυθμίσεις γραφικών.' }
         & $add ''
     }
     if ($report.Contains('startup')) { & $add "Εκκίνηση: παράθυρο σε $($report.startup.window_s) δευτ., σύνδεση με CasparCG σε $($report.startup.engine_connected_s) δευτ."; & $add '' }
