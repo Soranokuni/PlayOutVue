@@ -49,7 +49,7 @@ static INSTALL_SALT: OnceLock<String> = OnceLock::new();
 pub fn get_or_init_install_salt() -> &'static str {
     INSTALL_SALT.get_or_init(|| {
         if let Some(mut path) = dirs_next::data_dir() {
-            path.push("com.playout.client");
+            path.push(crate::app_identity::identifier());
             let _ = std::fs::create_dir_all(&path);
             path.push("install.salt");
             if let Ok(salt) = std::fs::read_to_string(&path) {
@@ -94,7 +94,7 @@ pub fn init_background_logger() {
 
     tauri::async_runtime::spawn(async move {
         let Some(mut path) = dirs_next::data_dir() else { return };
-        path.push("com.playout.client");
+        path.push(crate::app_identity::identifier());
         let _ = tokio::fs::create_dir_all(&path).await;
         path.push("caspar-playout.log");
 

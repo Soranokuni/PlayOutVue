@@ -246,7 +246,7 @@ pub fn get_ingestor_api_token<R: Runtime>(app: &AppHandle<R>) -> String {
 fn config_path() -> PathBuf {
     dirs_next::data_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("com.playout.client")
+        .join(crate::app_identity::identifier())
         .join("runtime_config.json")
 }
 

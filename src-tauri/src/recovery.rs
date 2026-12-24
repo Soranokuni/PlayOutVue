@@ -60,7 +60,7 @@ static EXITING_FOR_RECOVERY: AtomicBool = AtomicBool::new(false);
 pub fn recovery_dir() -> PathBuf {
     dirs_next::data_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("com.playout.client")
+        .join(crate::app_identity::identifier())
         .join("recovery")
 }
 

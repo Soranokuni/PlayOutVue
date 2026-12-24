@@ -1,3 +1,4 @@
+mod app_identity;
 mod atomic_fs;
 mod proc_util;
 mod scanner;
@@ -136,7 +137,7 @@ fn install_panic_hook() {
             recovery::spawn_replacement("fatal panic on the main thread");
         }
         if let Some(mut dir) = dirs_next::data_dir() {
-            dir.push("com.playout.client");
+            dir.push(crate::app_identity::identifier());
             dir.push("crash-reports");
             let _ = std::fs::create_dir_all(&dir);
             let stamp = std::time::SystemTime::now()
@@ -207,6 +208,15 @@ pub fn run() {
     let amcp_client = AmcpClient::new();
     if !supervisor.is_primary() {
         amcp_client.set_read_only(true);
+    }
+
+    let mut context = tauri::generate_context!();
+    if app_identity::identifier() != app_identity::DEFAULT_IDENTIFIER {
+        context.config_mut().identifier = app_identity::identifier().to_string();
+        // A test instance must not be mistaken for the one on air.
+        for window in &mut context.config_mut().app.windows {
+            window.title = format!("{} [{}]", window.title, app_identity::identifier());
+        }
     }
 
     let app = match tauri::Builder::default()
@@ -409,7 +419,7 @@ pub fn run() {
 
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
     {
         Ok(app) => app,
         Err(error) => {

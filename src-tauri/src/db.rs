@@ -405,7 +405,7 @@ pub fn default_db_path() -> PathBuf {
     let base = dirs_next::data_dir()
         .or_else(dirs_next::home_dir)
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("com.playout.client").join("media_cache.db")
+    base.join(crate::app_identity::identifier()).join("media_cache.db")
 }
 
 #[cfg(test)]
