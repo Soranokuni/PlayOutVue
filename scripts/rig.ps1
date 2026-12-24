@@ -58,8 +58,8 @@ function Stop-Rig {
         if ($live -and [Math]::Abs(($live.StartTime.ToUniversalTime() - ([DateTime]$p.started).ToUniversalTime()).TotalSeconds) -lt 2) {
             # Not through a pipe: in 5.1 anything taskkill says on stderr would end this script here.
             Start-Process taskkill.exe -ArgumentList '/PID', $p.id, '/T', '/F' -WindowStyle Hidden -Wait
-            # It answers before Windows has let go of the process.
-            $end = (Get-Date).AddSeconds(5)
+            # It answers before Windows has let go of the process: an engine that played for an hour took over 5 s.
+            $end = (Get-Date).AddSeconds(20)
             while ((Get-Process -Id $p.id -ErrorAction SilentlyContinue) -and (Get-Date) -lt $end) { Start-Sleep -Milliseconds 100 }
             if (Get-Process -Id $p.id -ErrorAction SilentlyContinue) { Write-Warning "Could not stop $($p.name) (pid $($p.id))."; $left += $p; continue }
             Write-Host "  stopped $($p.name)"
