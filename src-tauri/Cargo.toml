@@ -61,6 +61,16 @@ windows-sys = { version = "0.61", features = [
 
 # src-tauri/Cargo.toml
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 2
+
+[profile.dev.build-override]
+opt-level = 2
+
 [profile.release]
 # Audit T1-6: this is an on-air master-control process. `panic = "abort"`
 # turned any panic into an instant, silent process exit with no report and no
