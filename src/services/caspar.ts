@@ -1096,8 +1096,10 @@ const describeForkItem = (item: PlayoutItem) => item.filename || item.id;
 
 /** The newest take that is being prepared, by its `playToken`. Until `PLAY` the queue is its own: a
  *  sync that took one of the row on air for the clip before it would put its own rows in the place
- *  of the take. One that hangs holds nothing back after the next order or a reconnect. */
+ *  of the take. One that hangs holds nothing back for long, nor after the next order. */
 let forkTakeInWork: { token: number } | null = null;
+/** Longer than a take waits for its artwork. */
+const TAKE_HOLDS_QUEUE_MS = 3_000;
 let isSyncHeldBack = false;
 function holdsBackSync(): boolean {
     if (forkTakeInWork?.token !== playToken) return false;
@@ -1106,16 +1108,19 @@ function holdsBackSync(): boolean {
 }
 async function whileTaking<T>(token: number, take: () => Promise<T>): Promise<T> {
     const mine = forkTakeInWork = { token };
+    const letGo = () => {
+        clearTimeout(timer);
+        if (forkTakeInWork !== mine) return;
+        forkTakeInWork = null;
+        if (!isSyncHeldBack) return;
+        isSyncHeldBack = false;
+        scheduleForkSync();
+    };
+    const timer = setTimeout(letGo, TAKE_HOLDS_QUEUE_MS);
     try {
         return await take();
     } finally {
-        if (forkTakeInWork === mine) {
-            forkTakeInWork = null;
-            if (isSyncHeldBack) {
-                isSyncHeldBack = false;
-                scheduleForkSync();
-            }
-        }
+        letGo();
     }
 }
 
@@ -2778,8 +2783,6 @@ const channelTicksPerSecond = () => (getSettingsSnapshot().playoutProfile === 'P
  * adoption, the engine recovery or the relaunch plan then decide.
  */
 async function adoptForkOnAir(): Promise<boolean> {
-    // A take from before the connect that still hangs must not keep this row without a queue.
-    forkTakeInWork = null;
     let info: ForkQueueInfo | null = null;
     try {
         info = await invoke<ForkQueueInfo | null>('caspar_fork_probe', {
