@@ -150,6 +150,9 @@ pub struct RuntimeSettingsState {
     writing: Mutex<u64>,
     /// The file could not be read. `Unsaved` until a copy of it is safe.
     unreadable: Mutex<Option<Unreadable>>,
+    /// Keys that have a newer home since Aether opened: what a file that was locked until now
+    /// still says about them is old.
+    moved: Mutex<Vec<Secret>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,6 +178,7 @@ impl RuntimeSettings {
 
 impl RuntimeSettingsState {
     pub(crate) fn open(path: PathBuf) -> Self {
+        remove_half_written(&path);
         let (values, unreadable) = match read_settings(&path) {
             Ok(settings) => (settings.unwrap_or_default(), None),
             Err(reason) => {
@@ -184,7 +188,7 @@ impl RuntimeSettingsState {
                 (settings, Some(kept))
             }
         };
-        Self { values: Mutex::new(values), path, writing: Mutex::new(0), unreadable: Mutex::new(unreadable) }
+        Self { values: Mutex::new(values), path, writing: Mutex::new(0), unreadable: Mutex::new(unreadable), moved: Mutex::default() }
     }
 
     pub fn snapshot(&self) -> RuntimeSettings {
@@ -202,13 +206,13 @@ impl RuntimeSettingsState {
 
     /// Only for a key that is safe somewhere else.
     pub(crate) fn forget_key_in_the_file(&self, secret: Secret) -> Result<(), String> {
-        if self.snapshot().key_in_the_file(secret).is_none() {
-            return Ok(());
+        if self.snapshot().key_in_the_file(secret).is_some() {
+            self.change(|settings| {
+                *settings.key_in_the_file(secret) = None;
+                Ok(())
+            })?;
         }
-        self.change(|settings| {
-            *settings.key_in_the_file(secret) = None;
-            Ok(())
-        })?;
+        self.moved.lock().push(secret);
         Ok(())
     }
 
@@ -252,6 +256,9 @@ impl RuntimeSettingsState {
         let mut unreadable = self.unreadable.lock();
         let Some(Unreadable::Unsaved { reason }) = unreadable.clone() else { return Ok(()) };
         let kept = keep_a_copy(&self.path, reason, next);
+        for secret in self.moved.lock().iter() {
+            *next.key_in_the_file(*secret) = None;
+        }
         let failed = matches!(kept, Unreadable::Unsaved { .. });
         *unreadable = Some(kept);
         if failed {
@@ -307,8 +314,12 @@ pub async fn apply_runtime_settings<R: Runtime>(
 ) -> Result<(), String> {
     let sequence = APPLY_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let written = tauri::async_runtime::spawn_blocking(move || {
-        app.state::<RuntimeSettingsState>()
-            .change_in_order(sequence, |current| merge_window_settings(current, &settings))
+        let state = app.state::<RuntimeSettingsState>();
+        let written = state.change_in_order(sequence, |current| merge_window_settings(current, &settings));
+        if let (Ok(_), Some(secrets)) = (&written, app.try_state::<crate::secrets::SecretsState>()) {
+            secrets.move_out_of_the_file(&state);
+        }
+        written
     })
         .await
         .map_err(|e| format!("settings save task failed: {}", e))?;
@@ -449,12 +460,38 @@ fn read_settings(path: &Path) -> Result<Option<RuntimeSettings>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("The settings file could not be read ({}).", e)),
     };
-    // Notepad may put a byte order mark in front.
-    let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-    serde_json::from_slice(json)
+    serde_json::from_slice(&as_utf8(bytes))
         .map(Some)
         // Only where and what kind: the text of the error could quote a key.
         .map_err(|e| format!("The settings file is damaged ({:?} error in line {}).", e.classify(), e.line()))
+}
+
+/// Notepad may put a byte order mark in front, and `>` in Windows PowerShell writes UTF-16.
+fn as_utf8(bytes: Vec<u8>) -> Vec<u8> {
+    let wide = |of: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|pair| of([pair[0], pair[1]])).collect();
+        String::from_utf16_lossy(&units).into_bytes()
+    };
+    match bytes.as_slice() {
+        [0xEF, 0xBB, 0xBF, text @ ..] => text.to_vec(),
+        [0xFF, 0xFE, ..] => wide(u16::from_le_bytes),
+        [0xFE, 0xFF, ..] => wide(u16::from_be_bytes),
+        _ => bytes,
+    }
+}
+
+/// `write_atomic` leaves `<name>.<pid>.<n>.tmp` behind when the power goes before the rename. One
+/// from 3.x holds the keys, and nobody reads it. A new one may belong to an Aether that is writing.
+fn remove_half_written(path: &Path) {
+    let Some(prefix) = path.file_name().map(|name| format!("{}.", name.to_string_lossy())) else { return };
+    let Some(files) = path.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else { return };
+    for file in files.flatten() {
+        let name = file.file_name().to_string_lossy().into_owned();
+        let old = || file.metadata().and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age.as_secs() > 60);
+        if name.starts_with(&prefix) && name.ends_with(".tmp") && old() {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
 }
 
 /// Copy the unreadable file aside. The keys do not go into the copy, but into `settings`, from
@@ -463,7 +500,7 @@ fn keep_a_copy(path: &Path, reason: String, settings: &mut RuntimeSettings) -> U
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S%3f");
     let copy = path.with_file_name(format!("runtime_config.unreadable-{}.json", stamp));
     let kept = std::fs::read(path).and_then(|bytes| {
-        let (without_keys, keys) = take_keys_out(&bytes);
+        let (without_keys, keys) = take_keys_out(&as_utf8(bytes));
         crate::atomic_fs::write_atomic(&copy, &without_keys)?;
         Ok(keys)
     });
@@ -605,7 +642,7 @@ mod tests {
             values: Mutex::new(RuntimeSettings::default()),
             path: path.clone(),
             writing: Mutex::new(0),
-            unreadable: Mutex::new(None),
+            unreadable: Mutex::new(None), moved: Mutex::default(),
         };
         let set = |s: &mut RuntimeSettings| { s.debug_enabled = true; Ok(()) };
         assert!(state.change_in_order(2, set).is_err());
@@ -684,7 +721,7 @@ mod tests {
             // The file is gone by now, so a copy cannot be made.
             path: path.clone(),
             writing: Mutex::new(0),
-            unreadable: Mutex::new(Some(Unreadable::Unsaved { reason: "locked".into() })),
+            unreadable: Mutex::new(Some(Unreadable::Unsaved { reason: "locked".into() })), moved: Mutex::default(),
         };
         assert!(state.change(|_| Ok(())).is_err());
         assert!(!path.exists());

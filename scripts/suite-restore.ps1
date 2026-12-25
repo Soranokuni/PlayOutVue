@@ -102,7 +102,16 @@ try {
         Move-Aside $paths.aetherRoaming
         Copy-Tree (Join-Path $Backup 'aether\roaming') $paths.aetherRoaming -ExcludeNames 'runtime_config.json'
         $src = Join-Path $Backup 'aether\roaming\runtime_config.json'
-        if (Test-Path -LiteralPath $src) { Write-Utf8 $rc (Restore-Secrets (Read-Utf8 $src)) }
+        $text = if (Test-Path -LiteralPath $src) { Restore-Secrets (Read-Utf8 $src) } else { '{}' }
+        # A copy of Aether 4 has no place for a key that 3.x kept in its files. Put it there: Aether 4
+        # moves it to Credential Manager at its next start.
+        foreach ($k in $SecretJsonKeys) {
+            if (-not $keep[$k] -or $text -match (Get-JsonSecretPattern $k)) { continue }
+            $comma = if ($text -match '^\s*\{\s*\}\s*$') { '' } else { ',' }
+            $at = $text.IndexOf('{') + 1
+            $text = $text.Insert($at, ' "' + $k + '": "' + $keep[$k] + '"' + $comma)
+        }
+        if ($text -ne '{}') { Write-Utf8 $rc $text }
 
         # The whole WebView folder goes aside: a newer Aether or WebView2 may have changed the rest of it.
         Move-Aside (Join-Path $paths.aetherLocal 'EBWebView')

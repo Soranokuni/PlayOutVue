@@ -124,6 +124,7 @@ try {
     Test-That 'a key in Windows Credential Manager is seen' ((Test-SavedKey "com.playout.client.$AetherProfile" 'aiApiKey') -and -not (Test-SavedKey "com.playout.client.$AetherProfile" 'other'))
     Write-Storage '{"theme":"dark"}' $rundown
     Write-Utf8 "$root\roaming\runtime_config.json" ('{ "modules": { "studio": true }, "casparcgExecutablePath": "' + "$root\cg\casparcg.exe".Replace('\', '\\') + '" }')
+    Write-Utf8 "$root\roaming\runtime_config.json.77.0.tmp" '{ "aiApiKey": "vault-left-by-a-power-cut" }'
     & "$PSScriptRoot\suite-backup.ps1" -Destination "$root\copies-4" -SkipTranscoder -SkipCaspar @common 6>$null 3>$null
     $copy4 = (Get-ChildItem -LiteralPath "$root\copies-4" -Directory | Select-Object -First 1).FullName
     $all = (Get-ChildItem -LiteralPath $copy4 -Recurse -File | ForEach-Object { [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($_.FullName)) }) -join "`n"
@@ -139,6 +140,10 @@ try {
     Write-Storage '{"theme":"dark"}' $rundown; Write-Utf8 "$root\roaming\runtime_config.json" '{ "modules": {} }'
     $said = (& "$PSScriptRoot\suite-restore.ps1" -Backup $copy4 -Only aether @less 6>$null 3>&1) -join ' '
     Test-That 'a key that is nowhere any more is asked for' ($said -match 'Type this key again.*aiApiKey' -and $said -notmatch 'ingestorApiToken')
+    Start-Sleep -Seconds 1
+    Write-Storage (New-Settings 'dark' 'typed-in-3$1' '') $rundown; Write-Utf8 "$root\roaming\runtime_config.json" '{ "ingestorApiToken": "typed-in-3$1", "aiApiKey": "" }'
+    $said = (& "$PSScriptRoot\suite-restore.ps1" -Backup $copy4 -Only aether @less 6>$null 3>&1) -join ' '
+    Test-That 'back to 4 from 3.x: a key typed in 3.x waits in the settings file' ((Read-Utf8 "$root\roaming\runtime_config.json" | ConvertFrom-Json).ingestorApiToken -ceq 'typed-in-3$1' -and $said -match 'Type this key again.*aiApiKey')
     Test-That 'the data from before is still there' (@(Get-ChildItem -LiteralPath $root -Recurse -Filter 'new-in-4.db').Count -ge 1)
 
     # The parts of measure.ps1 that decide what is written down, without running it.

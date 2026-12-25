@@ -104,16 +104,30 @@ impl SecretsState {
                 }
             }
         }
+        state.move_out_of_the_file(settings);
+        state
+    }
+
+    /// Also after a save of the settings: a file that was locked at start-up gives its keys then.
+    pub(crate) fn move_out_of_the_file(&self, settings: &RuntimeSettingsState) {
         for (secret, value) in settings.keys_in_the_file() {
             // The file only holds a key when 3.x wrote it, so it is the newer of the two.
-            if state.adopt(secret, &value).is_ok() {
-                if let Err(error) = settings.forget_key_in_the_file(secret) {
-                    log::error!("[Secrets] {:?} is still in the settings file: {}", secret, error);
-                    state.held.lock()[secret as usize].problem = Some(error);
-                }
-            }
+            let _ = self.take_over(secret, &value, settings);
         }
-        state
+    }
+
+    /// Keep a key from an old place, then remove the copy of it in the settings file. `Err`: an
+    /// old copy is still there, and the status says so.
+    fn take_over(&self, secret: Secret, value: &str, settings: &RuntimeSettingsState) -> Result<(), String> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Ok(());
+        }
+        self.adopt(secret, value)?;
+        settings.forget_key_in_the_file(secret).inspect_err(|error| {
+            log::error!("[Secrets] {:?} is still in the settings file: {}", secret, error);
+            self.held.lock()[secret as usize].problem = Some(error.clone());
+        })
     }
 
     fn hold(&self, secret: Secret, held: Held) {
@@ -136,17 +150,21 @@ impl SecretsState {
         saved
     }
 
-    /// A new key from the operator. If it cannot be saved, the previous one stays in use.
-    fn set(&self, secret: Secret, value: &str) -> Result<(), String> {
+    /// A new key from the operator. The copy 3.x left in the settings file goes too, or the next
+    /// start would bring the old key back. If any of it fails, the previous key stays in use.
+    fn set(&self, secret: Secret, value: &str, settings: &RuntimeSettingsState) -> Result<(), String> {
         let value = value.trim();
         check(value)?;
-        let before = self.get(secret);
-        if let Err(error) = write_and_verify(&*self.vault, &secret.target(), value) {
-            // The write may have gone through and only the check failed.
-            let _ = if before.is_empty() {
-                self.vault.delete(&secret.target())
-            } else {
-                self.vault.write(&secret.target(), &before)
+        let before = self.vault.read(&secret.target());
+        let saved = write_and_verify(&*self.vault, &secret.target(), value)
+            .and_then(|()| settings.forget_key_in_the_file(secret));
+        if let Err(error) = saved {
+            // The write may have gone through and only a later step failed.
+            let _ = match before {
+                Ok(Some(key)) => self.vault.write(&secret.target(), &key),
+                Ok(None) => self.vault.delete(&secret.target()),
+                // There may be a good key behind it: do not touch it.
+                Err(_) => Ok(()),
             };
             return Err(error);
         }
@@ -186,8 +204,7 @@ pub fn secrets_status(state: State<'_, SecretsState>) -> SecretsStatus {
     state.status()
 }
 
-/// A key the operator typed. The copy 3.x left in the settings file goes too, or the next start
-/// would bring the old key back.
+/// A key the operator typed.
 #[tauri::command]
 pub fn secret_set(
     secret: Secret,
@@ -195,8 +212,7 @@ pub fn secret_set(
     state: State<'_, SecretsState>,
     settings: State<'_, RuntimeSettingsState>,
 ) -> Result<SecretsStatus, String> {
-    state.set(secret, &value)?;
-    settings.forget_key_in_the_file(secret)?;
+    state.set(secret, &value, &settings)?;
     Ok(state.status())
 }
 
@@ -220,8 +236,7 @@ pub fn secret_adopt(
     state: State<'_, SecretsState>,
     settings: State<'_, RuntimeSettingsState>,
 ) -> Result<SecretsStatus, String> {
-    state.adopt(secret, &value)?;
-    settings.forget_key_in_the_file(secret)?;
+    state.take_over(secret, &value, &settings)?;
     Ok(state.status())
 }
 
@@ -401,6 +416,19 @@ mod tests {
         fn kept(&self, secret: Secret) -> Option<String> {
             self.shelf.kept.lock().get(&secret.target()).cloned()
         }
+        /// While the answer lives, nobody can replace the settings file.
+        #[cfg(windows)]
+        fn hold_the_file(&self) -> std::fs::File {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 1;
+            std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&self.file).unwrap()
+        }
+        /// While the answer lives, nobody can even read it.
+        #[cfg(windows)]
+        fn lock_the_file(&self) -> std::fs::File {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(&self.file).unwrap()
+        }
         /// Everything on disk, for "no key in plain text".
         fn disk(&self) -> String {
             fn all(dir: &Path) -> String {
@@ -509,15 +537,15 @@ mod tests {
     #[test]
     fn a_new_key_replaces_the_old_one_only_when_it_was_saved() {
         let pc = Pc::new("set");
-        let (secrets, _) = pc.start();
-        secrets.set(AI, "  key-1 ").unwrap();
+        let (secrets, settings) = pc.start();
+        secrets.set(AI, "  key-1 ", &settings).unwrap();
         assert_eq!((secrets.get(AI), pc.kept(AI)), ("key-1".into(), Some("key-1".into())));
         *pc.shelf.refuses.lock() = true;
-        assert!(secrets.set(AI, "key-2").is_err());
+        assert!(secrets.set(AI, "key-2", &settings).is_err());
         assert_eq!((secrets.get(AI), pc.kept(AI)), ("key-1".into(), Some("key-1".into())));
         *pc.shelf.refuses.lock() = false;
         for bad in ["", "   ", "two words", "κλειδί", "a\nb", &"x".repeat(2000)] {
-            assert!(secrets.set(AI, bad).is_err());
+            assert!(secrets.set(AI, bad, &settings).is_err());
         }
         assert_eq!(secrets.get(AI), "key-1");
         secrets.delete(AI).unwrap();
@@ -528,18 +556,100 @@ mod tests {
     #[test]
     fn a_store_that_cannot_be_read_is_told_and_does_not_stop_aether() {
         let pc = Pc::new("blind");
+        pc.shelf.kept.lock().insert(AI.target(), "key-1".into());
         *pc.shelf.blind.lock() = true;
-        let (secrets, _) = pc.start();
+        let (secrets, settings) = pc.start();
         let status = secrets.status().ai_api_key;
         assert!(!status.exists && status.problem.is_some());
+
+        // A new key that cannot be saved either does not cost the one that is there.
+        *pc.shelf.refuses.lock() = true;
+        assert!(secrets.set(AI, "key-2", &settings).is_err());
+        assert_eq!(pc.kept(AI), Some("key-1".into()));
+    }
+
+    /// 3.x keeps every key in two places, so the window hands over the same key after the file did.
+    #[cfg(windows)]
+    #[test]
+    fn a_settings_file_that_cannot_be_replaced_is_told_until_the_key_is_out_of_it() {
+        let pc = Pc::new("held");
+        pc.run_3x("token-1", "");
+        let hold = pc.hold_the_file();
+        let (secrets, settings) = pc.start();
+        assert_eq!(secrets.get(TOKEN), "token-1");
+        assert!(secrets.status().ingestor_api_token.problem.is_some());
+        assert!(secrets.take_over(TOKEN, "token-1", &settings).is_err());
+        assert!(secrets.status().ingestor_api_token.problem.is_some());
+
+        // Were it accepted now, the next start would put the old key back over it.
+        assert!(secrets.set(TOKEN, "token-2", &settings).is_err());
+        assert_eq!((secrets.get(TOKEN), pc.kept(TOKEN)), ("token-1".into(), Some("token-1".into())));
+
+        drop(hold);
+        secrets.move_out_of_the_file(&settings);
+        assert_eq!(secrets.status().ingestor_api_token, SecretStatus { exists: true, problem: None });
+        assert!(!pc.disk().contains("token-1"));
+        secrets.set(TOKEN, "token-2", &settings).unwrap();
+        let (secrets, _) = pc.start();
+        assert_eq!(secrets.get(TOKEN), "token-2");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_was_locked_at_the_start_gives_its_keys_later_but_not_over_a_new_one() {
+        let pc = Pc::new("locked");
+        pc.run_3x("token-1", "key-1");
+        let lock = pc.lock_the_file();
+        let (secrets, settings) = pc.start();
+        assert_eq!((secrets.get(TOKEN), secrets.get(AI)), (String::new(), String::new()));
+        secrets.set(TOKEN, "token-2", &settings).unwrap();
+        // The window had no copy of the other key: that says nothing about the file.
+        secrets.take_over(AI, "", &settings).unwrap();
+
+        drop(lock);
+        settings.apply_from_window_for_test(&serde_json::json!({ "aiEffort": "low" }));
+        secrets.move_out_of_the_file(&settings);
+        assert_eq!((secrets.get(TOKEN), secrets.get(AI)), ("token-2".into(), "key-1".into()));
+        assert!(!pc.disk().contains("token-1") && !pc.disk().contains("key-1"), "{}", pc.disk());
+        let (secrets, _) = pc.start();
+        assert_eq!((secrets.get(TOKEN), secrets.get(AI)), ("token-2".into(), "key-1".into()));
+    }
+
+    #[test]
+    fn a_file_in_utf_16_is_read_and_a_damaged_one_leaves_no_key_behind() {
+        for (name, text) in [("utf16", r#"{"ingestorApiToken":"token-1","aiEffort":"low"}"#), ("utf16_damaged", r#"{"ingestorApiToken":"token-1","aiEffort":"#)] {
+            let pc = Pc::new(name);
+            let mut bytes = vec![0xFF, 0xFE];
+            bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+            std::fs::write(&pc.file, bytes).unwrap();
+            let (secrets, settings) = pc.start();
+            assert_eq!(secrets.get(TOKEN), "token-1", "{name}");
+            assert_eq!(settings.snapshot().ai_effort == "low", name == "utf16");
+            assert!(!pc.disk().contains("token-1"), "{}", pc.disk());
+        }
+    }
+
+    #[test]
+    fn a_half_written_file_from_a_power_cut_is_removed() {
+        let pc = Pc::new("leftover");
+        pc.run_3x("token-1", "");
+        let (old, fresh) = (pc.file.with_file_name("runtime_config.json.77.0.tmp"), pc.file.with_file_name("runtime_config.json.78.0.tmp"));
+        for leftover in [&old, &fresh] {
+            std::fs::write(leftover, r#"{"ingestorApiToken":"token-1""#).unwrap();
+        }
+        let hour = std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(std::time::SystemTime::now() - hour).unwrap();
+        pc.start();
+        assert!(!old.exists());
+        assert!(fresh.exists(), "another Aether may be writing it now");
     }
 
     /// What the window gets never holds the key.
     #[test]
     fn the_status_does_not_hold_the_key() {
         let pc = Pc::new("status");
-        let (secrets, _) = pc.start();
-        secrets.set(TOKEN, "token-1").unwrap();
+        let (secrets, settings) = pc.start();
+        secrets.set(TOKEN, "token-1", &settings).unwrap();
         let json = serde_json::to_string(&secrets.status()).unwrap();
         assert_eq!(json, r#"{"ingestorApiToken":{"exists":true,"problem":null},"aiApiKey":{"exists":false,"problem":null}}"#);
     }
