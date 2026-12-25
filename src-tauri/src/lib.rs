@@ -71,7 +71,11 @@ async fn get_media_url<R: tauri::Runtime>(app: tauri::AppHandle<R>, path: String
     let asked = path.clone();
     let look = tauri::async_runtime::spawn_blocking(move || {
         let roots = media_root::playback_roots(&app);
-        let found = media_server::resolve_in_roots(std::path::Path::new(asked.trim()), &roots).map(|_| ());
+        let look = |path: &str| media_server::resolve_in_roots(std::path::Path::new(path.trim()), &roots).map(|_| path.trim().to_string());
+        // The transcoder may call the same folder by another name than this PC.
+        let found = look(&asked).or_else(|status| {
+            media_root::path_on_this_pc(&app, &asked).and_then(|path| look(&path).ok()).ok_or(status)
+        });
         (roots, found)
     });
     let (roots, found) = tokio::time::timeout(std::time::Duration::from_secs(5), look)
@@ -81,7 +85,7 @@ async fn get_media_url<R: tauri::Runtime>(app: tauri::AppHandle<R>, path: String
     let folders = roots.join(", ");
     media_server::set_roots(roots);
     match found {
-        Ok(()) => Ok(media_server::url_for(path.trim())),
+        Ok(path) => Ok(media_server::url_for(&path)),
         Err(404) => Err(format!("File not found on disk: {}", path)),
         Err(_) if folders.is_empty() => Err("Set the local media path in Settings to preview clips.".to_string()),
         Err(_) => Err(format!("No preview: the file is not a media file inside {}.", folders)),

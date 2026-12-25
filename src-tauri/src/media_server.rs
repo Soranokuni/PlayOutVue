@@ -279,25 +279,46 @@ fn has_media_extension(path: &Path) -> bool {
     ALLOWED_EXTENSIONS.contains(&ext.as_str())
 }
 
+fn is_network_path(path: &str) -> bool {
+    path.trim().replace('\\', "/").starts_with("//")
+}
+
+/// Even looking at `\\host\share` sends this PC's sign-in to that host, so a
+/// network path has to be under a root before anything opens it: under its own
+/// spelling, or under the share behind a mapped drive (`real_root`).
+fn may_be_opened(asked: &str, roots: &[String], real_root: impl Fn(&str) -> Option<String>) -> bool {
+    use crate::media_root::strip_root;
+
+    // `\??\` is the kernel's own prefix: it can name a host too, and no path of ours has it.
+    if asked.trim().replace('\\', "/").starts_with("/??/") {
+        return false;
+    }
+    !is_network_path(asked)
+        || roots.iter().any(|root| strip_root(asked, root).is_some())
+        || roots
+            .iter()
+            .filter(|root| !is_network_path(root))
+            .filter_map(|root| real_root(root))
+            .any(|root| strip_root(asked, &root).is_some())
+}
+
 /// The real file behind `path`, if it is a media file inside one of `roots`.
 /// The answer is what must be opened, so that nothing can be swapped between
 /// the check and the read. Touches the disk: call it off the async threads.
 pub fn resolve_in_roots(path: &Path, roots: &[String]) -> Result<PathBuf, u16> {
     use crate::media_root::strip_root;
 
-    let asked = path.to_string_lossy();
-    // Even looking at `\\host\share` sends this PC's sign-in to that host, so
-    // a network path has to be under a root before anything opens it.
-    if asked.replace('\\', "/").starts_with("//") && !roots.iter().any(|root| strip_root(&asked, root).is_some()) {
+    let real_root = |root: &str| {
+        let root = root.trim();
+        let real = Path::new(root).is_absolute().then(|| std::fs::canonicalize(root).ok()).flatten()?;
+        Some(real.to_string_lossy().into_owned())
+    };
+    if !may_be_opened(&path.to_string_lossy(), roots, real_root) {
         return Err(403);
     }
     let real = std::fs::canonicalize(path).map_err(|_| 404u16)?;
     let real_text = real.to_string_lossy();
-    let inside = roots
-        .iter()
-        .filter(|root| Path::new(root.trim()).is_absolute())
-        .filter_map(|root| std::fs::canonicalize(root.trim()).ok())
-        .any(|root| strip_root(&real_text, &root.to_string_lossy()).is_some());
+    let inside = roots.iter().filter_map(|root| real_root(root)).any(|root| strip_root(&real_text, &root).is_some());
     if inside && has_media_extension(&real) {
         Ok(real)
     } else {
@@ -515,6 +536,18 @@ mod tests {
         assert!(resolve_in_roots(&link.join("private.mp4"), &[secret]).is_ok());
     }
 
+    #[test]
+    fn a_share_is_known_by_the_drive_it_is_mapped_to() {
+        let mapped = |root: &str| (root == r"Z:\").then(|| r"\\?\UNC\nas\media".to_string());
+        let roots = [r"Z:\".to_string(), r"\\other\share".to_string()];
+        assert!(may_be_opened(r"\\nas\media\clip.mp4", &roots, mapped));
+        assert!(may_be_opened(r"Z:\clip.mp4", &roots, mapped));
+        assert!(!may_be_opened(r"\\nas\media2\clip.mp4", &roots, mapped));
+        assert!(!may_be_opened(r"\\nas\clip.mp4", &roots, mapped));
+        // A root that is itself on the network is not looked up for a stranger's path.
+        assert!(!may_be_opened(r"\\nas\media\clip.mp4", &roots[1..], |_| panic!("looked up")));
+    }
+
     /// Refused on its spelling. Opening it would already talk to that host,
     /// and here take seconds.
     #[test]
@@ -524,7 +557,8 @@ mod tests {
         roots.push(r"\\nas\media".into());
         let begin = std::time::Instant::now();
         for path in [r"\\192.0.2.1\share\clip.mp4", "//192.0.2.1/share/clip.mp4", r"\\?\UNC\192.0.2.1\share\clip.mp4",
-                     r"\\nas\media2\clip.mp4", r"\\nas\media\..\other\clip.mp4", r"\\.\C:\clip.mp4"] {
+                     r"\\nas\media2\clip.mp4", r"\\nas\media\..\other\clip.mp4", r"\\.\C:\clip.mp4",
+                     r"\??\UNC\192.0.2.1\share\clip.mp4", r"\??\C:\clip.mp4"] {
             assert_eq!(resolve_in_roots(Path::new(path), &roots), Err(403), "{path}");
         }
         assert!(begin.elapsed() < std::time::Duration::from_millis(500));
