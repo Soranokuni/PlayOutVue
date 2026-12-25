@@ -136,7 +136,7 @@ impl Drawing {
         let at = self.elements.len();
         let mut element = Element { name, parent, keys: vec![Key::Name(name.into()), Key::Any], ..Default::default() };
         for (key, value) in attributes {
-            self.has_css_points |= has_points(value);
+            self.has_css_points |= !matches!(key.as_str(), "id" | "class") && has_points(value);
             self.takes_from_parent |= takes_from_parent(key, value);
             self.see_dash(key, value);
             match key.as_str() {
@@ -168,7 +168,11 @@ impl Drawing {
     }
 
     pub(super) fn add_text(&mut self, parent: usize, text: &str) {
-        self.elements[parent].letters += text.chars().count() as u64;
+        // What an editor keeps in <metadata> or <title> is not drawn, and can be long.
+        let element = &mut self.elements[parent];
+        if ["text", "tspan", "textPath"].contains(&element.name) {
+            element.letters += text.chars().count() as u64;
+        }
     }
 
     /// Whether its dashes are so short that a line of them takes the page forever.

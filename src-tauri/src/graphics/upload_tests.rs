@@ -471,6 +471,8 @@ fn an_svg_with_endless_dashes_is_refused() {
 fn a_big_drawing_that_repeats_nothing_is_accepted() {
     // As much as fits in the file: one traced outline, and one of many parts.
     let desk = Desk::new();
+    assert_eq!(desk.code(svg(&format!("<metadata>{}</metadata><rect/>", "a".repeat(280_000))).as_bytes()), "accepted");
+    assert_eq!(desk.code(svg(&r#"<path id="path(1)" class="shape(2)" d="M0 0h9"/>"#.repeat(9)).as_bytes()), "accepted");
     assert_eq!(desk.code(svg(&format!(r#"<path d="M0 0{}"/>"#, " 1 1".repeat(127_000))).as_bytes()), "accepted");
     assert_eq!(desk.code(svg(&format!(r#"<path d="M0 0{}"/>"#, " 12 34".repeat(20)).repeat(3000)).as_bytes()), "accepted");
 }
