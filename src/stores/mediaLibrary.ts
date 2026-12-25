@@ -9,6 +9,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { message } from '@tauri-apps/plugin-dialog';
 import { normalizePurgeOutcome, type PurgeOutcome } from '../lib/ingestorFeedback';
 import { releaseAssetsBeforeDelete } from '../lib/assetRelease';
+import { describeErrorMessage } from '../lib/describeError';
+import { showToast } from '../lib/toasts';
 
 export interface QcFinding {
     severity: 'info' | 'warning' | 'error' | string;
@@ -909,7 +911,13 @@ export const useMediaLibraryStore = defineStore('mediaLibrary',
             // 3. Update backend database
             if (!uuid.startsWith('local:')) {
                 try {
-                    if (updates.complianceRating !== undefined || updates.complianceText !== undefined || updates.complianceDescriptors !== undefined) {
+                    // The rating string carries the content type and the texts too.
+                    // A change of type alone was never sent, and the next poll undid it.
+                    if (
+                        updates.complianceRating !== undefined || updates.complianceText !== undefined ||
+                        updates.complianceDescriptors !== undefined || updates.content_type !== undefined ||
+                        updates.timeline !== undefined
+                    ) {
                         await invoke('update_ingestor_rating', {
                             uuid,
                             rating: serialized,
@@ -925,6 +933,7 @@ export const useMediaLibraryStore = defineStore('mediaLibrary',
                     }
                 } catch (error) {
                     console.error('[LibraryStore] Failed to update backend metadata:', error);
+                    showToast(describeErrorMessage(error, 'The change was not saved to the Ingestor.'), 'error');
                 }
             }
         }
