@@ -17,8 +17,8 @@ use std::borrow::Cow;
 use std::io::{Cursor, Read};
 use std::path::Path;
 
-const MAX_RASTER_BYTES: usize = 10 * 1024 * 1024;
-const MAX_SVG_BYTES: usize = 512 * 1024;
+pub(super) const MAX_RASTER_BYTES: usize = 10 * 1024 * 1024;
+pub(super) const MAX_SVG_BYTES: usize = 512 * 1024;
 const MIN_SIDE: u32 = 16;
 const MAX_SIDE: u32 = 4096;
 /// The largest picture we take, at 16 bits a channel, and what a decoder needs besides.
@@ -28,7 +28,7 @@ const MAX_SVG_ELEMENTS: usize = 5000;
 const MAX_SOURCE_CHARS: usize = 200;
 
 pub const SVG_MIME: &str = "image/svg+xml";
-const PNG_MIME: &str = "image/png";
+pub(super) const PNG_MIME: &str = "image/png";
 const WEBP_MIME: &str = "image/webp";
 
 /// `code` is stable: the screen translates it. `detail` is plain English, for the log and as a
@@ -39,19 +39,22 @@ pub struct Refusal {
     pub detail: String,
 }
 
-type Result<T> = std::result::Result<T, Refusal>;
+pub(super) type Result<T> = std::result::Result<T, Refusal>;
 
 pub(super) fn refusal(code: &'static str, detail: impl Into<String>) -> Refusal {
     Refusal { code, detail: detail.into() }
 }
 
-fn refuse<T>(code: &'static str, detail: impl Into<String>) -> Result<T> {
+pub(super) fn refuse<T>(code: &'static str, detail: impl Into<String>) -> Result<T> {
     Err(refusal(code, detail))
 }
 
 impl From<BankError> for Refusal {
     fn from(error: BankError) -> Self {
-        refusal("bank_unavailable", error.to_string())
+        match error {
+            BankError::Coded(code, detail) => refusal(code, detail),
+            other => refusal("bank_unavailable", other.to_string()),
+        }
     }
 }
 
@@ -93,20 +96,22 @@ pub fn import_base64(bank: &Bank, name: &str, base64: &str) -> Result<Imported> 
 fn import(bank: &Bank, bytes: &[u8], name: &str) -> Result<Imported> {
     // Before the check: what is stored is what was checked.
     let bytes = &*without_plain_doctype(bytes);
+    let (meta, warnings) = check_picture(bytes, name, false)?;
+    Ok(Imported { asset: bank.put_asset(bytes, &meta)?, warnings })
+}
+
+/// Every picture that comes from outside passes here before the bank sees it.
+pub(super) fn check_picture(bytes: &[u8], name: &str, official: bool) -> Result<(AssetMeta, Vec<&'static str>)> {
     let checked = check(bytes)?;
-    let source: String = name.chars().filter(|c| !c.is_control()).take(MAX_SOURCE_CHARS).collect();
-    let asset = bank.put_asset(
-        bytes,
-        &AssetMeta {
-            mime: checked.mime.into(),
-            width: checked.width,
-            height: checked.height,
-            has_alpha: checked.has_alpha,
-            source,
-            official: false,
-        },
-    )?;
-    Ok(Imported { asset, warnings: checked.warning.into_iter().collect() })
+    let meta = AssetMeta {
+        mime: checked.mime.into(),
+        width: checked.width,
+        height: checked.height,
+        has_alpha: checked.has_alpha,
+        source: name.chars().filter(|c| !c.is_control()).take(MAX_SOURCE_CHARS).collect(),
+        official,
+    };
+    Ok((meta, checked.warning.into_iter().collect()))
 }
 
 /// What the page and the deploy call this picture, if the page can load it as a file.
@@ -187,12 +192,15 @@ fn too_large<T>(limit: usize) -> Result<T> {
     refuse("file_too_large", format!("The file is larger than {} KB.", limit / 1024))
 }
 
-fn read_file(path: &Path) -> Result<Vec<u8>> {
+/// `\\.\` names pipes and devices. Looking at one can already do something.
+pub(super) fn is_device(path: &Path) -> bool {
     use std::path::{Component, Prefix};
+    matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::DeviceNS(_)))
+}
+
+pub(super) fn read_file(path: &Path) -> Result<Vec<u8>> {
     let unreadable = |e: std::io::Error| refusal("file_unreadable", format!("The file cannot be read: {e}"));
-    // `\\.\` names pipes and devices. Looking at one can already do something.
-    let device = matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::DeviceNS(_)));
-    if device || !path.is_absolute() || !std::fs::symlink_metadata(path).map_err(unreadable)?.is_file() {
+    if is_device(path) || !path.is_absolute() || !std::fs::symlink_metadata(path).map_err(unreadable)?.is_file() {
         return refuse("file_not_plain", "This is not a plain file.");
     }
     read_limited(std::fs::File::open(path).map_err(unreadable)?).map_err(unreadable)
@@ -350,7 +358,7 @@ fn broken_svg(why: impl std::fmt::Display) -> Refusal {
 
 /// Illustrator writes `<!DOCTYPE svg PUBLIC "…" "…">`, which says nothing a page needs. That much is
 /// taken out. One that declares something of its own stays, and `check_svg` refuses it.
-fn without_plain_doctype(bytes: &[u8]) -> Cow<'_, [u8]> {
+pub(super) fn without_plain_doctype(bytes: &[u8]) -> Cow<'_, [u8]> {
     // Too large as it came, and perhaps cut off.
     if bytes.len() > MAX_SVG_BYTES {
         return bytes.into();
