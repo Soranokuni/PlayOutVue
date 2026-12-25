@@ -3443,28 +3443,35 @@ async function clearBadge(): Promise<void> {
 }
 
 /** The two `CLEAR` of a STOP. They go out once, whoever asks first. */
-interface StopClears { sent: Promise<unknown> | null; send: () => Promise<unknown>; isOver: Promise<void>; end: () => void }
+interface StopClears { sent: Promise<void> | null; send: () => Promise<void>; isOver: Promise<void> }
 const stopsUnderWay = new Set<StopClears>();
 /** Longer than a STOP waits for the logo, which is the only file that it waits for. */
 const TAKE_WAITS_FOR_STOP_MS = 1_000;
 
 function expectStopClears(): StopClears {
-    let resolve = () => {};
-    const isOver = new Promise<void>((done) => { resolve = done; });
+    let end = () => {};
     const mine: StopClears = {
         sent: null,
-        isOver,
-        // Both at once: with one after the other, a take that no longer waits could come between them.
-        send: () => mine.sent ??= Promise.all(isCasparConnected.value
-            ? [CASPAR_LAYERS.video, CASPAR_LAYERS.live].map((layer) => sendRawCommand(`CLEAR ${PROGRAM_CHANNEL}-${layer}`))
-            : []).finally(mine.end),
-        end: () => {
+        isOver: new Promise((resolve) => { end = resolve; }),
+        send: () => mine.sent ??= clearVideoAndLive().finally(() => {
             stopsUnderWay.delete(mine);
-            resolve();
-        },
+            end();
+        }),
     };
     stopsUnderWay.add(mine);
     return mine;
+}
+
+/** Both at once: with one after the other, a take that no longer waits could come between them. */
+async function clearVideoAndLive(): Promise<void> {
+    if (!isCasparConnected.value) return;
+    const commands = [CASPAR_LAYERS.video, CASPAR_LAYERS.live].map((layer) => `CLEAR ${PROGRAM_CHANNEL}-${layer}`);
+    const replies = await Promise.allSettled(commands.map(sendRawCommandCore));
+    // Only what failed counts: the second can go through on a new connection, and the
+    // reconnect that the first one asks for has to run all the same.
+    await Promise.all(replies.map((reply, at) => reply.status === 'rejected'
+        ? followReply(commands[at]!, Promise.reject(reply.reason))
+        : null));
 }
 
 /**
@@ -3885,8 +3892,13 @@ function scheduleReconnect() {
 }
 
 async function sendRawCommand(cmd: string): Promise<string> {
+    return followReply(cmd, sendRawCommandCore(cmd));
+}
+
+/** What the answer to a command says about the connection. */
+async function followReply(cmd: string, reply: Promise<string>): Promise<string> {
     try {
-        const response = await sendRawCommandCore(cmd);
+        const response = await reply;
         if (!isCasparConnected.value) {
             isCasparConnected.value = true;
             reconnectAttempt = 0;
@@ -4951,7 +4963,8 @@ export const casparPlayoutService: PlayoutService = {
             if (lowerGraphics) lowerBarGraphics();
             await this.clearOverlays?.();
         } catch (error) {
-            clears.end();
+            // The video goes off all the same.
+            await clears.send().catch(() => {});
             throw error;
         }
         try {

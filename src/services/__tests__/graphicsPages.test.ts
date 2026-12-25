@@ -53,6 +53,11 @@ const engine = {
     /** How long each call takes. */
     delay: 0,
     slowCall: {} as Record<string, number>,
+    /** The worker in Rust: one command at a time, each this long. */
+    worker: 0,
+    line: Promise.resolve() as Promise<unknown>,
+    /** The connection is lost at this command, once, before the engine has it. */
+    lost: null as null | RegExp,
     /** Commands that the engine refuses for as long as this is set. */
     refuse: null as null | RegExp,
     bootInfo: null as any,
@@ -236,6 +241,10 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
                 if (info?.[1] === '30') return wholeChannel().split('<layer_30>')[0];
                 throw new Error('Error (code 500)');
             }
+            if (engine.lost?.test(args.cmd)) {
+                engine.lost = null;
+                throw new Error('AMCP command timed out');
+            }
             if (info) {
                 return wholeChannel();
             }
@@ -246,6 +255,8 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
                 engine.foreground = engine.waiting.shift() ?? '';
                 if (!engine.slow) firstFrame(engine.foreground);
             }
+            const clip = /^PLAY 1-10 "(.+?)\.mp4"/.exec(args.cmd);
+            if (clip) engine.foreground = clip[1]!;
             if (args.cmd === 'CLEAR 1-10') {
                 // The whole layer, with what is loaded behind it.
                 engine.foreground = '';
@@ -288,6 +299,10 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (cmd: string, args?
     if (cmd === 'caspar_graphics_templates' && engine.hang) await engine.hang;
     if (cmd === 'read_svg_file') await engine.disk;
     if (cmd === 'prepare_caspar_media_path' && engine.hangFile === args.path) await new Promise(() => {});
+    if (engine.worker && /^caspar_(send|cg|clear_layer|fork)_?/.test(cmd)) {
+        engine.line = engine.line.then(() => new Promise((done) => setTimeout(done, engine.worker)));
+        await engine.line;
+    }
     if (engine.delay) await new Promise((done) => setTimeout(done, engine.delay));
     const slow = engine.slowCall[`${cmd} ${args?.path ?? ''}`.trim()];
     if (slow) await new Promise((done) => setTimeout(done, slow));
@@ -361,7 +376,7 @@ beforeEach(async () => {
     setActivePinia(createPinia());
     vi.spyOn(console, 'info').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    Object.assign(engine, { refuse: null, noPicture: false, noSvg: false, slowRead: {}, failRead: '', hangFile: '', delay: 0, slowCall: {},
+    Object.assign(engine, { refuse: null, noPicture: false, noSvg: false, slowRead: {}, failRead: '', hangFile: '', delay: 0, slowCall: {}, worker: 0, line: Promise.resolve(), live: false, lost: null,
         mode: 'fork', files: 'new', layers: new Map(), foreground: '', waiting: [], lines: new Map(), log: [], screens: [], fail: [], slow: false, missed: [], down: false, hang: null, disk: null, picture: null, late: null, hook: null, bootInfo: null, checkpoint: null, bar: [], seen: 0,
     });
 });
@@ -2236,8 +2251,7 @@ describe('a take right behind a STOP', () => {
         await start();
         await take('a');
         engine.slowRead = { 'logo.svg': disk };
-        // Each command takes its time on the way, so two orders at once can pass each other.
-        engine.delay = 5;
+        engine.worker = 20;
         settings.updateSettings({ cgAdvisoryConfig: { ...settings.cgAdvisoryConfig, customLogoSvgPath: 'logo.svg' } });
         clean();
     };
@@ -2257,10 +2271,8 @@ describe('a take right behind a STOP', () => {
     const isOnAir = (id = 'b') => {
         const [tag, rating] = id === 'b' ? ['news', '12'] : ['', '18'];
         expect(screen()).toEqual({ logos: 1, tag, rating });
-        if (engine.mode === 'fork') {
-            expect(engine.foreground).toBe(id);
-            expect(engine.waiting).toEqual(id === 'b' ? ['c', 'd'] : []);
-        }
+        expect(engine.foreground).toBe(id);
+        if (engine.mode === 'fork') expect(engine.waiting).toEqual(id === 'b' ? ['c', 'd'] : []);
         const clears = engine.log.lastIndexOf('CLEAR 1-20');
         const loads = engine.log.findIndex((line, at) => at > engine.log.indexOf('CLEAR 1-10') && /^(LOADBG|PLAY)/.test(line));
         expect(clears).toBeGreaterThan(engine.log.indexOf('CLEAR 1-10'));
@@ -2302,17 +2314,47 @@ describe('a take right behind a STOP', () => {
         isOnAir();
     });
 
-    it.each(['new', 'old'] as const)('STOP and a live row: the clear of layer 20 comes before it (%s files)', async (files) => {
-        await onAir(50, { files });
-        settings.updateSettings({ liveInputType: 'route', liveRoute: '2-1' });
+    it.each((['new', 'old'] as const).flatMap((files) => (['fork', 'stock'] as const).map((mode) => [files, mode] as const)))('STOP and a live row: the clear of layer 20 comes before it (%s files, %s)', async (files, mode) => {
+        await onAir(50, { files, mode });
         const items = [row('live', '12', 'news', { type: 'live', path: 'route://2-1' })];
         void stop();
-        await pass(10);
         store.playlists[0].items = items;
         void aether.casparPlayoutService.play(items, 0);
         await settle();
         expect(engine.live).toBe(true);
+        expect(engine.foreground).toBe('');
         expect(screen()).toEqual({ logos: 1, tag: 'live', rating: '12' });
+    });
+
+    it.each(cases)('STOP and a take that is tried again, the drawing takes %i ms (%s files, %s)', async (disk, files, mode) => {
+        await onAir(disk, { files, mode });
+        void stop();
+        store.selectedItemId = 'b';
+        void aether.casparPlayoutService.take!();
+        await settle();
+        isOnAir();
+    });
+
+    it.each(['fork', 'stock'] as const)('the connection is lost at the first clear and the second goes through: the reconnect still runs (%s)', async (mode) => {
+        await onAir(0, { mode });
+        await pass(500);
+        const { invoke } = await import('@tauri-apps/api/core');
+        const handshakes = () => vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'caspar_engine_detect').length;
+        const before = handshakes();
+        engine.lost = /^CLEAR 1-10$/;
+        void stop().catch(() => {});
+        await pass(5000);
+        expect(engine.log).toContain('CLEAR 1-20');
+        expect(handshakes()).toBeGreaterThan(before);
+    });
+
+    it('a STOP whose graphics fail takes the video off all the same', async () => {
+        await onAir(0);
+        await pass(500);
+        const service = aether.casparPlayoutService;
+        vi.spyOn(service, 'clearOverlays').mockRejectedValueOnce(new Error('no'));
+        await expect(Promise.all([service.stop(), pass(1000)])).rejects.toThrow('no');
+        expect(engine.foreground).toBe('');
     });
 
     it('STOP itself does not wait for the take', async () => {
