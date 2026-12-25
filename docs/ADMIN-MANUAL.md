@@ -229,7 +229,7 @@ CasparCG config. Rundowns live in WebView storage, so also export them before re
 | *Wrong media root* / takes fail with `[media-root]` | Local media path vs the transcoder's media root; **Verify**, then **Fix CasparCG media path** |
 | Rows grey after restart | Media deleted or moved in PlayoutTranscode; re-add from the library |
 | *Fallback broken / not local* | Fallback clip or filler folder missing, or on a network share |
-| Preview shows *File not found on disk* | Path not reachable from this PC; check the media root |
+| Preview shows *File not found on disk* | Path not reachable from this PC; check the media root. A file outside the media folders has no preview, but plays on air |
 | Waveform *Audio scan failed* | ffmpeg not found — see [ffmpeg and ffprobe](#ffmpeg-and-ffprobe) |
 | AI designer *No AI API key configured* | Settings › Media & ingest › AI designer |
 
@@ -247,5 +247,14 @@ After any engine, config or Aether change, run the test in
 1. Stop playout at a safe point (or run the upgrade on a standby machine).
 2. Save every playlist to `.plx`.
 3. Run the new installer; settings and rundowns are kept.
-4. **Settings › Graphics (CG) › Deploy templates** to update the graphics.
+4. **Settings › Graphics (CG) › Deploy templates** to update the graphics. What is on air keeps the old ones until it is
+   loaded again (STOP and a new take).
 5. Run the reliability verification.
+
+### From 3.x to 4
+
+- The engine keeps starting with Aether, as before: **Start the server when Aether launches** turns on by itself once.
+  Turn it off if something else starts the engine.
+- A file outside the media folders still plays on air, but has no preview.
+- The rating and its explanation come only from the row. A fixed text or badge in a CG Studio design is for its preview.
+- The monthly AI cap now stops new generations.
