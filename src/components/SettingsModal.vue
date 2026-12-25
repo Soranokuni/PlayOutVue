@@ -25,7 +25,7 @@ import { isAbsoluteClipPath } from '../lib/fallbackHealth';
 import { applyForkFallbackSettings, engineMode } from '../services/caspar';
 import { describeError, describeErrorMessage } from '../lib/describeError';
 import { showToast } from '../lib/toasts';
-import { SECRET_IDS, isKey, setSecret, type SecretId } from '../services/secrets';
+import { SECRET_IDS, isKey, refreshSecrets, setSecret, type SecretId } from '../services/secrets';
 import { appProfile, saveAppProfile, type AppModules, type ProfileId } from '../services/appProfile';
 import BaseModal from './ui/BaseModal.vue';
 import BaseButton from './ui/BaseButton.vue';
@@ -609,6 +609,7 @@ watch(
 onMounted(async () => {
     mapLocalState();
     savedSnapshot.value = snapshotOf(localState.value);
+    refreshSecrets().catch((err) => console.warn('[Secrets] Could not ask for the keys:', err));
     await refreshStudioPresetState();
 
     try {

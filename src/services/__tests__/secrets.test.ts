@@ -164,6 +164,15 @@ describe('a key in Settings', () => {
     wrapper.unmount();
   });
 
+  it('shows a key that Rust found after the start', async () => {
+    (await open()).unmount();
+    kept.ingestorApiToken = 'saved';
+    const wrapper = mount(SettingsModal, { props: { isOpen: true, initialSection: 'media' }, attachTo: document.body });
+    await flushPromises();
+    expect(button('Delete')).toBeDefined();
+    wrapper.unmount();
+  });
+
   it('is deleted only after a question', async () => {
     kept.ingestorApiToken = 'saved';
     const wrapper = await open();

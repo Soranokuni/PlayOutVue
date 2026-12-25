@@ -41,6 +41,11 @@ export async function startSecrets(): Promise<void> {
       console.warn(`[Secrets] ${id} stays in its old place:`, error);
     }
   }
+  await refreshSecrets();
+}
+
+/** Rust also moves a key when a settings file that was locked at start-up can be read again. */
+export async function refreshSecrets(): Promise<void> {
   show(await invoke<Record<SecretId, SecretStatus> | null>('secrets_status'));
 }
 
