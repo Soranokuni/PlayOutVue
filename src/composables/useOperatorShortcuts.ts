@@ -109,7 +109,14 @@ export function classifyActiveScope(): ShortcutScope {
     return 'command-palette';
   }
 
-  if (active?.closest('[data-command-scope="trimmer"]') || activeModalName.value === 'trimmer') {
+  // The open trim panel covers the window, so it owns the keys wherever focus
+  // is. Its own frame lies outside the `trimmer` element, and with focus there
+  // the scope used to fall back to the rundown: Delete removed the row behind.
+  if (
+    active?.closest('[data-command-scope="trimmer"]') ||
+    activeModalName.value === 'trimmer' ||
+    (activeTrimmerContext.value && !activeModalName.value)
+  ) {
     return 'trimmer';
   }
 
@@ -204,8 +211,9 @@ export function useOperatorShortcuts() {
       requireTakeConfirmation: requireTakeConfirmation.value
     };
 
-    // 2. Global Escape cascade
+    // 2. Global Escape cascade. The trim panel closes itself on Escape.
     if (event.key === 'Escape') {
+      if (scope === 'trimmer' && ctx.trimmer) return;
       event.preventDefault();
       event.stopPropagation();
       if (activeModalName.value === 'command-palette') {
@@ -279,11 +287,12 @@ export function useOperatorShortcuts() {
     }
 
     // Explicit Action Key Guard for Playback Take: Enter and Space are ignored (no playback)
-    if (
+    const savesTrim = scope === 'trimmer' && event.ctrlKey && event.key === 'Enter';
+    if (!savesTrim && (
       event.key === 'Enter' ||
       event.key === ' ' ||
       event.code === 'Space'
-    ) {
+    )) {
       return;
     }
 
