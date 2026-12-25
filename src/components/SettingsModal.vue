@@ -22,7 +22,7 @@ import { getActivePlayoutService, isPlayoutPlaying } from '../services/playout';
 import { useMediaRootSettings } from '../composables/useMediaRootSettings';
 import { afterTemplatesDeployed, fallbackSettingsChanged } from '../services/fallbackMonitor';
 import { isAbsoluteClipPath } from '../lib/fallbackHealth';
-import { applyForkFallbackSettings, engineMode } from '../services/caspar';
+import { applyForkFallbackSettings, engineMode, forkGraphicsChanged } from '../services/caspar';
 import { describeError, describeErrorMessage } from '../lib/describeError';
 import { showToast } from '../lib/toasts';
 import BaseModal from './ui/BaseModal.vue';
@@ -556,6 +556,7 @@ const refreshStudioPresetState = async () => {
                 ...DEFAULT_CG_ADVISORY_CONFIG,
                 ...(settings.cgAdvisoryConfig || {}),
             };
+            forkGraphicsChanged();
         }
     } catch (err) {
         console.warn('[Settings] Failed to fetch studio default preset:', err);
@@ -813,6 +814,7 @@ const saveSettings = async () => {
     } catch {}
     // Fork engine only; a no-op on a stock engine or while disconnected.
     await applyForkFallbackSettings().catch(() => {});
+    forkGraphicsChanged();
     fallbackSettingsChanged();
 
     // UI F-07: Save used to close the dialog silently, so there was no way to

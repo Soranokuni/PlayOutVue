@@ -28,6 +28,16 @@ export function advisoryTemplateName(settings: AdvisorySettings): string {
     return template === 'testdada' ? 'playout/advisory' : template;
 }
 
+/** Same text for the same design, whatever the order its keys were saved in. */
+export function advisoryStyleKey(settings: AdvisorySettings, svgs: AdvisorySvgs): string {
+    return JSON.stringify(
+        [advisoryTemplateName(settings), settings.cgAdvisoryConfig ?? null, svgs],
+        (_key, value) => (value && typeof value === 'object' && !Array.isArray(value)
+            ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+            : value),
+    );
+}
+
 /** The `CG ADD`/`CG UPDATE` data of the advisory template for one item. */
 export function buildAdvisoryCgData(item: PlayoutItem, settings: AdvisorySettings, svgs: AdvisorySvgs) {
     const rating = (item.complianceRating || 'none') as ComplianceRating;

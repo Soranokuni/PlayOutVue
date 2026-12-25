@@ -26,7 +26,7 @@ import {
     type ForkQueueInfo,
     type ForkReply
 } from '../lib/forkQueue';
-import { advisoryTemplateName, buildAdvisoryCgData, createAdvisorySvgCache } from '../lib/advisoryPayload';
+import { advisoryStyleKey, advisoryTemplateName, buildAdvisoryCgData, createAdvisorySvgCache } from '../lib/advisoryPayload';
 import { registerAssetReleaseHandler } from '../lib/assetRelease';
 import { initEndGuard, registerPlayStart, activeGuard, stopEndGuard } from '../lib/endGuard';
 import { clearPlaybackState, loadPlaybackState, savePlaybackState } from '../lib/playbackPersistence';
@@ -838,8 +838,8 @@ function resetForkState() {
     clearForkTimers();
 }
 
-/** Everything that ends up in a row's `QUEUE` and `ONAIR` lines. */
-function forkFingerprint(item: PlayoutItem): string {
+/** Everything that ends up in a row's `QUEUE` and `ONAIR` lines; `style` is `forkStyleKey()`. */
+function forkFingerprint(item: PlayoutItem, style = ''): string {
     const hydrated = hydratePlayoutItem(item);
     return JSON.stringify([
         item.path || item.shortPath || '',
@@ -850,7 +850,19 @@ function forkFingerprint(item: PlayoutItem): string {
         item.complianceDescriptors || [],
         !!item.tp_flag,
         item.content_type || 'none',
+        style,
     ]);
+}
+
+/** The design every row's graphics are drawn with. A waiting row carries the one it was queued with. */
+async function forkStyleKey(): Promise<string> {
+    const settings = getSettingsSnapshot() as any;
+    return advisoryStyleKey(settings, await advisorySvgCache.get(settings));
+}
+
+/** The design changed: queue the waiting rows again with it. The clip on air is not touched. */
+export function forkGraphicsChanged(): void {
+    scheduleForkSync();
 }
 
 function isAssetReleased(item: PlayoutItem): boolean {
@@ -1004,6 +1016,8 @@ async function runForkSync(): Promise<void> {
     const onAirTag = forkForegroundTag;
     const token = playToken;
     const isStale = () => token !== playToken || forkForegroundTag !== onAirTag || !isForkMode();
+    const style = await forkStyleKey();
+    if (isStale()) return;
 
     const currentIndex = queuedItems.findIndex((it) => queueKey(it) === currentKey);
     if (currentIndex < 0) return;
@@ -1023,7 +1037,7 @@ async function runForkSync(): Promise<void> {
         rows.push(item);
     }
 
-    const desired = rows.map((row) => ({ id: row.id, fingerprint: forkFingerprint(row) }));
+    const desired = rows.map((row) => ({ id: row.id, fingerprint: forkFingerprint(row, style) }));
     const known = new Map<string, string>([...forkClips].map(([tag, clip]) => [tag, clip.fingerprint]));
     const channel = PROGRAM_CHANNEL;
     const layer = CASPAR_LAYERS.video;
@@ -2505,6 +2519,7 @@ const ensureFeedbackListener = async () => {
                             } as any;
                         await casparPlayoutService.applyComplianceForItem?.(itemToAdd);
                     }
+                    forkGraphicsChanged();
                 }, 120);
             });
         }
@@ -4651,6 +4666,7 @@ export const casparPlayoutService: PlayoutService = {
                 complianceDescriptors: [],
             } as any;
         await casparPlayoutService.applyComplianceForItem?.(item);
+        forkGraphicsChanged();
     },
 
     /// Clears the on-demand crawl layer (33). (plan §B / §3.2)

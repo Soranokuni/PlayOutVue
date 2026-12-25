@@ -235,6 +235,43 @@ describe('fork mode playout', () => {
         expect(engine.waiting).toEqual(['b', 'c']);
     });
 
+    /** The styling in the graphics of a waiting row, as the engine will show it at the cut. */
+    const queuedAccent = (tag: string) => {
+        const call = vi.mocked(invoke).mock.calls.filter(([cmd, args]: any) => cmd === 'caspar_fork_onair' && args.tag === tag).at(-1) as any;
+        return call[1].actions.at(-1).data.styling?.accentColor;
+    };
+
+    it('a new design reaches the rows already in the queue', async () => {
+        const settings = useSettingsStore();
+        settings.updateCgAdvisoryFromDeployedPreset({ accentColor: '#111111' });
+        await startOn([item('a'), item('b'), item('c')]);
+        expect([queuedAccent('b'), queuedAccent('c')]).toEqual(['#111111', '#111111']);
+        engine.log = [];
+
+        settings.updateCgAdvisoryFromDeployedPreset({ accentColor: '#222222' });
+        await casparPlayoutService.reloadComplianceTemplate!();
+        await settle();
+
+        expect(engine.waiting).toEqual(['b', 'c']);
+        expect([queuedAccent('b'), queuedAccent('c')]).toEqual(['#222222', '#222222']);
+        expect(engine.foreground, 'the clip on air is left alone').toBe('a');
+        expect(engine.log.some((line) => line.startsWith('PLAY') || line === 'CLEAR 1-10')).toBe(false);
+    });
+
+    it('the same design leaves the queue alone, whatever the order of its keys', async () => {
+        const settings = useSettingsStore();
+        settings.cgAdvisoryConfig = { accentColor: '#111111', logoOffset: { x: 1, y: 2 } } as any;
+        const items = [item('a'), item('b'), item('c')];
+        await startOn(items);
+        engine.log = [];
+
+        settings.cgAdvisoryConfig = { logoOffset: { y: 2, x: 1 }, accentColor: '#111111' } as any;
+        await casparPlayoutService.refreshQueue!(items);
+        await settle();
+
+        expect(engine.log.filter((line) => /^(CLEAR|QUEUE)/.test(line))).toEqual([]);
+    });
+
     it('a cut during an edit is refused (409) and the queue is rebuilt behind the new item', async () => {
         const items = [item('a'), item('b'), item('c'), item('d'), item('e')];
         await startOn(items);
