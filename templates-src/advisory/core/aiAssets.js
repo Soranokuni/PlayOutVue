@@ -354,8 +354,41 @@
       applyAssetSvg(
         document.getElementById('rating-badge-container'),
         currentPresetAssets.badgeSvg,
-        'badge-svg'
+        'badge-svg',
+        prepareBadgeAsset
       );
+      writeBadgeAssetRating(normalizeRating(String(currentConfig.rating || '16')));
+    }
+
+    /**
+     * Makes a preset's badge show the row's rating instead of the numeral it
+     * was drawn with. Its ids are the built-in's too, so they are renamed: the
+     * mask would otherwise resolve to the hidden built-in. Artwork without a
+     * numeral to write into is refused, and the built-in shows.
+     */
+    function prepareBadgeAsset(svg) {
+      const numeral = svg.querySelector('#stencil-text');
+      if (!numeral) return false;
+      const known = Object.keys(DEFAULT_RATING_TEXTS).map(normalizeRating);
+      svg.querySelectorAll('text').forEach(function (text) {
+        if (text === numeral || known.indexOf(normalizeRating(text.textContent.trim())) !== -1) {
+          text.setAttribute('data-rating-numeral', '');
+        }
+      });
+      const renamed = {};
+      svg.querySelectorAll('[id]').forEach(function (el) {
+        const id = el.getAttribute('id');
+        renamed[id] = 'preset-' + id;
+        el.setAttribute('id', renamed[id]);
+      });
+      rewriteAssetReferences(svg, renamed);
+      return true;
+    }
+
+    function writeBadgeAssetRating(displayRating) {
+      document.querySelectorAll('#rating-badge-container [data-rating-numeral]').forEach(function (text) {
+        text.textContent = displayRating;
+      });
     }
 
     /**
@@ -366,14 +399,18 @@
      * rebuilding it from scratch to undo an asset would be a second renderer
      * to keep in step with the first.
      */
-    function applyAssetSvg(host, markup, builtInId) {
+    function applyAssetSvg(host, markup, builtInId, prepare) {
       if (!host) return;
       const builtIn = host.querySelector('#' + builtInId);
       const existing = host.querySelector('[data-preset-asset]');
 
-      if (!markup) {
+      function showBuiltIn() {
         if (existing) existing.remove();
         if (builtIn) builtIn.style.removeProperty('display');
+      }
+
+      if (!markup) {
+        showBuiltIn();
         return;
       }
       if (existing && existing.getAttribute('data-preset-asset') === hashAssetMarkup(markup)) {
@@ -381,8 +418,9 @@
       }
 
       const safe = sanitizeSvgMarkup(markup);
-      if (!safe) {
-        console.warn('[advisory] preset asset for ' + builtInId + ' rejected by the sanitiser');
+      if (!safe || (prepare && !prepare(safe))) {
+        console.warn('[advisory] preset asset for ' + builtInId + ' rejected');
+        showBuiltIn();
         return;
       }
       if (existing) existing.remove();

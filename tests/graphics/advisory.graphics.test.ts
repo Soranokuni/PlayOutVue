@@ -370,6 +370,27 @@ describe('the settings of the Studio leave the badge alone', () => {
       expect(found).toEqual([])
     },
   )
+
+  it('writes the number of the row in a badge that the preset draws', async () => {
+    const drawnFor = (rating: string) => '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 52 52">'
+      + '<defs><mask id="badge-stencil-mask" maskUnits="userSpaceOnUse"><rect width="52" height="52" fill="#ffffff"/>'
+      + `<text id="stencil-text" x="26" y="35" font-size="26" font-weight="800" text-anchor="middle" fill="#000000">${rating}</text></mask></defs>`
+      + '<rect width="52" height="52" rx="12" fill="#e0e0e0" mask="url(#badge-stencil-mask)"/></svg>'
+    const page = stage.pages[0]
+    // The badge alone, so that the number is all that can differ.
+    const picture = async (rating: string, drawn: string) => {
+      await open(page)
+      const { reference: a, candidate: b } = jobFor(row(rating, '', { badgeOnly: true }), { assets: { badgeSvg: drawnFor(drawn) } })
+      await page.run((x: any, y: any) => (update('reference', [x]), update('candidate', y), seek('reference', 5), seek('candidate', 5), null), a, b)
+      const png = await shoot(page, 'candidate')
+      if (process.env.GRAPHICS_FRAMES) keep(`drawn badge ${drawn}, row ${rating}`, png)
+      return png
+    }
+    const right = await picture('12', '12')
+    // The same picture can differ by one step of 255 between two shots.
+    expect(pixelDifference(right, await picture('12', '16')).most).toBeLessThanOrEqual(3)
+    expect(pixelDifference(right, await picture('18', '16')).pixels).toBeGreaterThan(20)
+  })
 })
 
 describe('a deliberate fault is noticed', () => {

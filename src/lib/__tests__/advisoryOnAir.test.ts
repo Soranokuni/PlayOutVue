@@ -325,6 +325,51 @@ describe('CG advisory: on-air runtime', () => {
                 }
             });
         }
+
+        // The AI designer draws a badge with a numeral in it, as an example.
+        const drawnFor = (rating: string, stencil = 'stencil-text') => '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 52 52">'
+            + '<defs><mask id="badge-stencil-mask"><rect width="52" height="52" fill="#ffffff"/>'
+            + `<text id="${stencil}" x="26" y="26">${rating}</text></mask></defs>`
+            + '<rect width="52" height="52" fill="#993300" mask="url(#badge-stencil-mask)"/>'
+            + `<text x="26" y="26" fill="none">${rating}</text></svg>`;
+        const drawn = () => document.querySelector('#rating-badge-container [data-preset-asset]');
+        const builtInShown = () => (document.querySelector('#badge-svg') as HTMLElement).style.display !== 'none';
+
+        it('shows in the badge a preset draws too', () => {
+            for (const rating of Object.keys(WORDS)) {
+                update(row(rating, { assets: { badgeSvg: drawnFor('16') } }));
+                const number = rating === 'k' ? 'Κ' : rating;
+                expect([...drawn()!.querySelectorAll('text')].map((t) => t.textContent)).toEqual([number, number]);
+                // Its mask is its own, not the one of the hidden built-in badge.
+                const mask = drawn()!.querySelector('mask')!.id;
+                expect(document.querySelectorAll(`#${mask}`)).toHaveLength(1);
+                expect(drawn()!.querySelector('rect[mask]')!.getAttribute('mask')).toBe(`url(#${mask})`);
+            }
+        });
+
+        it('takes the badge of one preset away with the next', () => {
+            update(row('12', { assets: { badgeSvg: drawnFor('16') } }));
+            update(row('12', {}));
+            expect(drawn()).toBeNull();
+            expect(builtInShown()).toBe(true);
+        });
+
+        it('shows the built-in badge when the drawn one has no place for the number', () => {
+            update(row('12', { assets: { badgeSvg: drawnFor('16') } }));
+            update(row('12', { assets: { badgeSvg: drawnFor('16', 'other') } }));
+            expect(drawn()).toBeNull();
+            expect(builtInShown()).toBe(true);
+        });
+
+        it('does not keep the badge of the row before when the artwork of this one is refused', () => {
+            const customLogos = { 12: drawnFor('12'), 16: '<svg><not closed' };
+            update({ rating: '12', customLogos });
+            expect(document.querySelector('[data-custom-rating-svg]')).not.toBeNull();
+            update({ rating: '16', customLogos });
+            expect(document.querySelector('[data-custom-rating-svg]')).toBeNull();
+            expect(builtInShown()).toBe(true);
+            update({ rating: '16', customLogos: {} });
+        });
     });
 
     it('keeps the on-air console silent', () => {
