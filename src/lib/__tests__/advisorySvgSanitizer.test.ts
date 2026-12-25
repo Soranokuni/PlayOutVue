@@ -115,6 +115,14 @@ describe('CG advisory: SVG asset validation', () => {
         expect(html).not.toContain('evil.example');
     });
 
+    it('gives a drawing its missing namespace, without which nothing is drawn', () => {
+        const node = h.sanitizeSvgMarkup('<svg viewBox="0 0 52 52"><rect width="52" height="52"/></svg>')!;
+        expect(node.namespaceURI).toBe('http://www.w3.org/2000/svg');
+        expect(node.querySelector('rect')!.namespaceURI).toBe('http://www.w3.org/2000/svg');
+        // Nothing to add it to: refused, not tried for ever.
+        expect(h.sanitizeSvgMarkup('<!-- <svg > --><svg><rect/></svg>')).toBeNull();
+    });
+
     it('enforces the viewBox each asset contract names', () => {
         // A glyph drawn at 24x24 lands at the wrong size on a 1080 frame and
         // there is nothing downstream that would notice.
@@ -122,6 +130,13 @@ describe('CG advisory: SVG asset validation', () => {
         const result = h.validateAiAsset(wrong, 'glyph', 'glyph-sex');
         expect(result.ok).toBe(false);
         expect(result.reasons.join(' ')).toContain('viewBox');
+    });
+
+    it('asks for a number that can be written, not one that is drawn as a shape', () => {
+        const badge = (numeral: string) => '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 52 52"><mask id="badge-stencil-mask">'
+            + `${numeral}</mask><rect width="52" height="52" mask="url(#badge-stencil-mask)"/></svg>`;
+        expect(h.validateAiAsset(badge('<text id="stencil-text">16</text>'), 'badge', 'badge').ok).toBe(true);
+        expect(h.validateAiAsset(badge('<path id="stencil-text" d="M0 0h4"/>'), 'badge', 'badge').ok).toBe(false);
     });
 
     it('enforces the filter budget CasparCG needs', () => {

@@ -9,6 +9,9 @@ pub struct RuntimeSettings {
     pub debug_enabled: bool,
     pub ffmpeg_bin_path: String,
     pub ingestor_api_base_url: String,
+    /// *Local media path*: the preview server reads only from the media folders.
+    #[serde(default)]
+    pub local_media_path: String,
     /// PlayoutTranscode `server.api_token`. Empty means the service runs
     /// unauthenticated (its default). Sent as `X-Api-Token` on every Ingestor
     /// call; never written to any log.
@@ -80,6 +83,7 @@ impl Default for RuntimeSettings {
             debug_enabled: false,
             ffmpeg_bin_path: String::new(),
             ingestor_api_base_url: "http://127.0.0.1:4353".to_string(),
+            local_media_path: String::new(),
             ingestor_api_token: String::new(),
             casparcg_executable_path: String::new(),
             casparcg_config_filename: default_casparcg_config_filename(),
@@ -104,6 +108,7 @@ impl std::fmt::Debug for RuntimeSettings {
             .field("debug_enabled", &self.debug_enabled)
             .field("ffmpeg_bin_path", &self.ffmpeg_bin_path)
             .field("ingestor_api_base_url", &self.ingestor_api_base_url)
+            .field("local_media_path", &self.local_media_path)
             .field(
                 "ingestor_api_token",
                 &if self.ingestor_api_token.is_empty() { "<unset>" } else { "<redacted>" },

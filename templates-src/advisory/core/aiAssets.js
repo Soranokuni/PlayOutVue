@@ -33,7 +33,7 @@
       badge: {
         viewBox: [0, 0, 52, 52],
         prefix: 'badge-',
-        requires: ['#badge-stencil-mask', '#stencil-text']
+        requires: ['#badge-stencil-mask', 'text#stencil-text']
       },
       glyph: { viewBox: [0, 0, 32, 32], prefix: 'glyph-' },
       tagIcon: { viewBox: [0, 0, 22, 22], prefix: 'tag-' }
@@ -155,21 +155,29 @@
       return { ok: reasons.length === 0, node: reasons.length === 0 ? node : null, reasons: reasons };
     }
 
-    /** Points every url(#old) and href="#old" at the renamed element. */
+    /**
+     * Points every url(#old) and href="#old" at the renamed element, also in
+     * the <style> of a drawing that was exported with its own CSS.
+     */
     function rewriteAssetReferences(node, renamed) {
+      const inUrl = function (text) {
+        return text.replace(/url\(\s*(['"]?)#([^'")]+)\1\s*\)/g, function (whole, quote, id) {
+          return renamed[id] ? 'url(' + quote + '#' + renamed[id] + quote + ')' : whole;
+        });
+      };
+      node.querySelectorAll('style').forEach(function (style) {
+        // `#id` as a selector. The colours are inside the braces.
+        style.textContent = inUrl(style.textContent).replace(/#([\w-]+)(?=[^{}]*\{)/g, function (whole, id) {
+          return renamed[id] ? '#' + renamed[id] : whole;
+        });
+      });
       const all = node.querySelectorAll('*');
       const els = [node].concat(Array.prototype.slice.call(all));
       els.forEach(function (el) {
         Array.prototype.slice.call(el.attributes).forEach(function (attr) {
-          let value = attr.value;
-          let changed = false;
-          Object.keys(renamed).forEach(function (oldId) {
-            const from = 'url(#' + oldId + ')';
-            const to = 'url(#' + renamed[oldId] + ')';
-            if (value.indexOf(from) !== -1) { value = value.split(from).join(to); changed = true; }
-            if (value === '#' + oldId) { value = '#' + renamed[oldId]; changed = true; }
-          });
-          if (changed) el.setAttribute(attr.name, value);
+          const id = attr.value.charAt(0) === '#' ? renamed[attr.value.slice(1)] : null;
+          const value = id ? '#' + id : inUrl(attr.value);
+          if (value !== attr.value) el.setAttribute(attr.name, value);
         });
       });
     }
@@ -354,8 +362,84 @@
       applyAssetSvg(
         document.getElementById('rating-badge-container'),
         currentPresetAssets.badgeSvg,
-        'badge-svg'
+        'badge-svg',
+        prepareBadgeAsset
       );
+      writeBadgeAssetRating(normalizeRating(String(currentConfig.rating || '16')));
+    }
+
+    /**
+     * Makes a preset's badge show the row's rating instead of the numeral it
+     * was drawn with. Its ids are the built-in's too, so they are renamed: the
+     * mask would otherwise resolve to the hidden built-in. Artwork without a
+     * numeral to write into is refused, and the built-in shows.
+     */
+    function prepareBadgeAsset(svg) {
+      const numeral = svg.querySelector('text#stencil-text');
+      if (!numeral) return false;
+      makeDrawingItsOwn(svg, 'preset-');
+      const known = ['K', '8', '12', '16', '18'].map(normalizeRating);
+      svg.querySelectorAll('text').forEach(function (text) {
+        const written = normalizeRating(text.textContent.replace(/[\s+]/g, ''));
+        if (text === numeral || known.indexOf(written) !== -1) numeralHolder(text).setAttribute('data-rating-numeral', '');
+      });
+      return true;
+    }
+
+    /**
+     * For a drawing that is about to go into the page. An id that the page has
+     * already (those of the built-in badge) is renamed: `url(#id)` finds the
+     * first one. The rest of the drawing stays as it was made. The marks that
+     * the badges on show carry go too, in case it was copied out of a page.
+     */
+    function makeDrawingItsOwn(svg, prefix) {
+      const renamed = {};
+      [svg].concat(Array.prototype.slice.call(svg.querySelectorAll('*'))).forEach(function (el) {
+        ['data-custom-rating-svg', 'data-preset-asset', 'data-rating-numeral'].forEach(function (mark) { el.removeAttribute(mark); });
+        const id = el.getAttribute('id');
+        if (!id || !document.getElementById(id)) return;
+        renamed[id] = prefix + id;
+        el.setAttribute('id', renamed[id]);
+      });
+      rewriteAssetReferences(svg, renamed);
+    }
+
+    /**
+     * Empties the <text> (or <tspan>) of a numeral and returns what to write the rating in:
+     * the <tspan> that had the numeral, for its position and size, or the
+     * <text> itself when the numeral was written straight into it.
+     */
+    function numeralHolder(text) {
+      const inside = Array.prototype.slice.call(text.childNodes).filter(function (node) {
+        return (node.nodeType === 1 || node.nodeType === 3) && /[0-9KΚ]/i.test(node.textContent);
+      })[0];
+      text.textContent = '';
+      if (!inside || inside.localName !== 'tspan') return text;
+      text.appendChild(inside);
+      return numeralHolder(inside);
+    }
+
+    /**
+     * One badge at a time: the station's own drawing for this rating, else the
+     * preset's, else the built-in. Three places put them there, so this is
+     * the only one that shows and hides them.
+     */
+    function showOneBadge() {
+      const host = document.getElementById('rating-badge-container');
+      if (!host) return;
+      const badges = ['[data-custom-rating-svg]', '[data-preset-asset]', '#badge-svg']
+        .map(function (selector) { return host.querySelector(selector); })
+        .filter(Boolean);
+      badges.forEach(function (badge, i) {
+        if (i === 0) badge.style.removeProperty('display');
+        else badge.style.setProperty('display', 'none');
+      });
+    }
+
+    function writeBadgeAssetRating(displayRating) {
+      document.querySelectorAll('#rating-badge-container [data-rating-numeral]').forEach(function (text) {
+        text.textContent = displayRating;
+      });
     }
 
     /**
@@ -366,14 +450,18 @@
      * rebuilding it from scratch to undo an asset would be a second renderer
      * to keep in step with the first.
      */
-    function applyAssetSvg(host, markup, builtInId) {
+    function applyAssetSvg(host, markup, builtInId, prepare) {
       if (!host) return;
       const builtIn = host.querySelector('#' + builtInId);
       const existing = host.querySelector('[data-preset-asset]');
 
-      if (!markup) {
+      function showBuiltIn() {
         if (existing) existing.remove();
         if (builtIn) builtIn.style.removeProperty('display');
+      }
+
+      if (!markup) {
+        showBuiltIn();
         return;
       }
       if (existing && existing.getAttribute('data-preset-asset') === hashAssetMarkup(markup)) {
@@ -381,8 +469,9 @@
       }
 
       const safe = sanitizeSvgMarkup(markup);
-      if (!safe) {
-        console.warn('[advisory] preset asset for ' + builtInId + ' rejected by the sanitiser');
+      if (!safe || (prepare && !prepare(safe))) {
+        console.warn('[advisory] preset asset for ' + builtInId + ' rejected');
+        showBuiltIn();
         return;
       }
       if (existing) existing.remove();
