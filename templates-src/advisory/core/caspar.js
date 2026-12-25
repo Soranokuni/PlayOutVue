@@ -2,9 +2,18 @@
     // CASPARCG AMCP RUNTIME CONTRACT (LAYER 32, AND 30 FOR THE LOGO)
     // =========================================================================
     window.play = function() {
-      showPage();
-      if (masterTL) masterTL.play(0);
+      if (isWaitingForData()) {
+        showLogoWithoutData();
+        return;
+      }
+      // CG ADD calls update(), which starts the timeline, and then this. The
+      // badge may have begun to come in by now: it does not begin again.
+      const isComingIn = startedByUpdate && !!masterTL && !masterTL.paused() && masterTL.time() < 1;
+      if (masterTL && !isComingIn) masterTL.play(0);
+      startedByUpdate = false;
     };
+
+    let startedByUpdate = false;
 
     window.stop = function() {
       if (masterTL) masterTL.pause();
@@ -20,15 +29,54 @@
       });
     };
 
-    /** In the engine nothing shows before the first row (onair/mode.js). */
+    /**
+     * In the engine nothing shows before the data of the first row
+     * (onair/mode.js): until then the page has the look of the last deploy and
+     * the rating of the Studio, which is nobody's row.
+     */
+    function isWaitingForData() {
+      return document.documentElement.classList.contains('waiting');
+    }
+
     function showPage() {
+      if (logoWithoutData) logoWithoutData.kill();
+      logoWithoutData = null;
       document.documentElement.classList.remove('waiting');
+    }
+
+    /** How long a page that was told to play waits for data it can read. */
+    const DATA_WAIT_SEC = 1;
+    let logoWithoutData = null;
+
+    /** Without data the logo comes with the look of the last deploy, and no badge and no tag. */
+    function showLogoWithoutData() {
+      if (logoWithoutData) return;
+      logoWithoutData = gsap.delayedCall(DATA_WAIT_SEC, function () {
+        const last = BAKED_DEFAULT_PRESET || {};
+        window.update({ rating: 'none', show_tag: 'none', logo_layer: logoIsElsewhere ? 30 : null, customLogoImage: last.customLogoImage });
+      });
+    }
+
+    /** The data of a row as an object, or null. */
+    function readRowData(data) {
+      let parsed = data;
+      if (typeof data === 'string') {
+        try { parsed = JSON.parse(data); } catch(e) { return null; }
+      }
+      return parsed && typeof parsed === 'object' && parsed.rating !== undefined ? parsed : null;
     }
 
     // Counters for the on-air guard test (advisoryOnAir.test.ts). Only ever
     // created by a harness that sets window.__cgDebug = { ... } before load;
     // nothing in the template turns it on.
     window.update = function(data) {
+      if (isWaitingForData() && !readRowData(data)) {
+        console.warn('[advisory] the first data cannot be read');
+        // Even so it may say who has the logo: never two of them.
+        logoIsElsewhere = /logo_layer\W+30\b/.test(String(data)) && !!document.getElementById('advisory-stage');
+        showLogoWithoutData();
+        return;
+      }
       let goesOn = false;
       beginDeferredRender();
       try {
@@ -40,7 +88,11 @@
         showPage();
       }
       if (window.__cgDebug) window.__cgDebug.updates++;
-      if (!goesOn) window.play();
+      if (!goesOn) {
+        startedByUpdate = false;
+        window.play();
+        startedByUpdate = true;
+      }
     };
 
     /** The data of the last update that had a `row`, without what only the tag needs. */

@@ -4,7 +4,6 @@ import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useSettingsStore } from '../stores/settings';
 import { afterTemplatesDeployed } from '../services/fallbackMonitor';
-import { splitSkippedTemplates } from '../lib/templateDeploy';
 import AppIcon from './ui/AppIcon.vue';
 
 const props = defineProps<{
@@ -31,6 +30,7 @@ interface TemplateDeployResult {
   templateDir?: string;
   deployed: string[];
   skipped: string[];
+  failed: string[];
 }
 
 const normalizePath = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '');
@@ -279,9 +279,8 @@ const deployTemplates = async (overwrite: boolean = true) => {
       overwrite,
     });
     templateDeployResult.value = res;
-    const { existing, failed } = splitSkippedTemplates(res.skipped);
-    statusMessage.value = `CG Templates deployed to ${res.template_dir}: ${res.deployed.length} installed, ${existing.length} existing.`;
-    if (failed.length) errorMessage.value = `The graphics are installed. Not written: ${failed.join(', ')}`;
+    statusMessage.value = `CG Templates deployed to ${res.template_dir}: ${res.deployed.length} installed, ${res.skipped.length} existing.`;
+    if (res.failed.length) errorMessage.value = `The graphics are installed. Not written: ${res.failed.join(', ')}`;
     // F4: the default slate exists only now; re-arm the fork's fallback.
     void afterTemplatesDeployed();
   } catch (error) {
@@ -362,6 +361,10 @@ const applyConfig = async () => {
     if (result.template_error) {
       // Stays open: closing after a moment would take the message with it.
       errorMessage.value = `Configuration applied (backup: ${backup}), but the CG templates were not installed: ${result.template_error}`;
+      return;
+    }
+    if (templates?.failed?.length) {
+      errorMessage.value = `Configuration applied (backup: ${backup}) and the graphics are installed. Not written: ${templates.failed.join(', ')}`;
       return;
     }
     statusMessage.value = `Configuration applied successfully! Backup saved to ${backup}.`;

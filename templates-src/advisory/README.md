@@ -70,8 +70,9 @@ The station's own logo comes as `customLogoSvg` (markup) or `customLogoImage`
 place of the logo that is there when it can be painted, and not before. Without
 either field the logo of the preset comes back with the same update.
 
-In the engine a page stays unpainted (`html.waiting`) until its first `update()`
-or `play()`.
+In the engine a page stays unpainted (`html.waiting`) until its first data. Told to
+play without data it can read, it shows after 1 s the logo of the last deploy and
+nothing else: a badge that nobody sent must not go on air.
 
 ## Before moving code
 

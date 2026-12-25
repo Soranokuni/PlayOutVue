@@ -25,7 +25,6 @@ import { isAbsoluteClipPath } from '../lib/fallbackHealth';
 import { applyForkFallbackSettings, engineMode, forkGraphicsChanged } from '../services/caspar';
 import { describeError, describeErrorMessage, rawErrorText } from '../lib/describeError';
 import { showToast } from '../lib/toasts';
-import { splitSkippedTemplates } from '../lib/templateDeploy';
 import { SECRET_IDS, isKey, refreshSecrets, setSecret, type SecretId } from '../services/secrets';
 import { appProfile, loadAppProfile, saveAppProfile, type AppModules, type ProfileId } from '../services/appProfile';
 import BaseModal from './ui/BaseModal.vue';
@@ -370,7 +369,7 @@ const deployTemplatesFromSettings = async () => {
         const baseDir = detectedCasparDir.value;
         const templatePath = baseDir ? `${baseDir}/template` : null;
 
-        const res = await invoke<{ template_dir: string; deployed: string[]; skipped: string[] }>('deploy_caspar_templates', {
+        const res = await invoke<{ template_dir: string; deployed: string[]; skipped: string[]; failed: string[] }>('deploy_caspar_templates', {
             templatePath,
             // The fork's fallback slate goes next to the clips.
             mediaPath: localState.value.localMediaPath || null,
@@ -398,8 +397,7 @@ const deployTemplatesFromSettings = async () => {
         // F4: the default slate exists only now; re-arm the fork's fallback.
         void afterTemplatesDeployed();
 
-        const { failed } = splitSkippedTemplates(res.skipped ?? []);
-        if (failed.length) showToast('The graphics are installed, but not every file was written.', 'error', failed.join('\n'));
+        if (res.failed?.length) showToast('The graphics are installed, but not every file was written.', 'error', res.failed.join('\n'));
 
         await message(`Broadcast CG Templates deployed successfully!\n\nTarget Directory:\n${res.template_dir}\n\nFiles Deployed:\n• ${res.deployed.join('\n• ')}\n\n(On-air graphics have been refreshed automatically without server restart)`, {
             title: 'Broadcast CG Studio',

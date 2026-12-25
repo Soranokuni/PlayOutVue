@@ -340,7 +340,10 @@ pub struct DeckLinkApplyResult {
 pub struct TemplateDeployResult {
     pub template_dir: String,
     pub deployed: Vec<String>,
+    /// Left as they were, on purpose.
     pub skipped: Vec<String>,
+    /// Not written, each with the reason. The graphics on air do not need them.
+    pub failed: Vec<String>,
 }
 
 pub const TEMPLATE_ADVISORY: &str = include_str!("../../public/templates/playout/advisory.html");
@@ -487,7 +490,7 @@ pub(crate) fn write_and_verify(path: &Path, bytes: &[u8]) -> Result<(), String> 
     Ok(())
 }
 
-/// Installs the templates in `target_dir`. Returns what was written and what was left alone.
+/// Installs the templates in `target_dir`.
 fn write_template_files(
     target_dir: &Path,
     on_air: &str,
@@ -495,7 +498,7 @@ fn write_template_files(
     studio: &str,
     preset: Option<&serde_json::Value>,
     overwrite: bool,
-) -> Result<(Vec<String>, Vec<String>), String> {
+) -> Result<TemplateDeployResult, String> {
     for (what, dir) in [
         ("template", target_dir.to_path_buf()),
         ("vendor", target_dir.join("vendor")),
@@ -517,6 +520,7 @@ fn write_template_files(
 
     let mut deployed = Vec::new();
     let mut skipped = Vec::new();
+    let mut failed = Vec::new();
     for (name, bytes) in files {
         let path = target_dir.join(&name);
         if path.exists() && !overwrite {
@@ -544,12 +548,12 @@ fn write_template_files(
             Ok(()) => deployed.push(format!("playout/{name}")),
             Err(why) => {
                 log::error!("{why}");
-                skipped.push(format!("playout/{name} ({why})"));
+                failed.push(format!("playout/{name} ({why})"));
             }
         }
     }
 
-    Ok((deployed, skipped))
+    Ok(TemplateDeployResult { template_dir: target_dir.to_string_lossy().into_owned(), deployed, skipped, failed })
 }
 
 /// Whether the running engine can show the logo on a layer of its own.
@@ -632,7 +636,7 @@ pub async fn deploy_caspar_templates<R: Runtime>(
 
     // Check if a saved custom default preset exists, and bake it directly into the pages
     let preset = crate::studio_server::load_saved_default_preset(&app);
-    let (mut deployed, mut skipped) = write_template_files(
+    let mut result = write_template_files(
         &target_dir,
         &ADVISORY_ON_AIR.with_preset(preset.as_ref()),
         &ADVISORY_LOGO.with_preset(preset.as_ref()),
@@ -645,10 +649,10 @@ pub async fn deploy_caspar_templates<R: Runtime>(
     // Aether does not name it, so a failure here is said, not returned.
     if let Some(image) = preset.as_ref().and_then(|p| p["customLogoImage"].as_str()).filter(|image| !image.is_empty()) {
         match crate::graphics::place_logo_image(&app, target_dir.clone(), image.to_string()).await {
-            Ok(()) => deployed.push(format!("playout/{image}")),
+            Ok(()) => result.deployed.push(format!("playout/{image}")),
             Err(why) => {
                 log::error!("the station logo was not deployed: {why}");
-                skipped.push(format!("playout/{image} ({why})"));
+                result.failed.push(format!("playout/{image} ({why})"));
             }
         }
     }
@@ -661,26 +665,22 @@ pub async fn deploy_caspar_templates<R: Runtime>(
             let slate_path = slate_dir.join(crate::caspar_fork::EMERGENCY_SLATE_FILE);
             let name = format!("media/playout/{}", crate::caspar_fork::EMERGENCY_SLATE_FILE);
             if slate_path.exists() && !overwrite_files {
-                skipped.push(name);
+                result.skipped.push(name);
             } else {
                 std::fs::create_dir_all(&slate_dir)
                     .map_err(|e| format!("Failed to create '{}': {}", slate_dir.display(), e))?;
                 let png = crate::caspar_fork::emergency_slate_png()?;
                 crate::atomic_fs::write_atomic(&slate_path, &png)
                     .map_err(|e| format!("Failed to write the fallback slate '{}': {}", slate_path.display(), e))?;
-                deployed.push(name);
+                result.deployed.push(name);
             }
         }
-        None => skipped.push("media/playout/emergency.png (no media folder configured)".into()),
+        None => result.skipped.push("media/playout/emergency.png (no media folder configured)".into()),
     }
 
     let _ = app.emit("caspar://template-deployed", preset.as_ref());
 
-    Ok(TemplateDeployResult {
-        template_dir: target_dir.to_string_lossy().into_owned(),
-        deployed,
-        skipped,
-    })
+    Ok(result)
 }
 
 pub(crate) fn strip_verbatim_prefix(path_str: &str) -> String {
@@ -1440,7 +1440,7 @@ mod tests {
         }
     }
 
-    fn deploy_to(dir: &Path, preset: &serde_json::Value, overwrite: bool) -> Result<(Vec<String>, Vec<String>), String> {
+    fn deploy_to(dir: &Path, preset: &serde_json::Value, overwrite: bool) -> Result<TemplateDeployResult, String> {
         let page = |page: &AdvisoryPage| page.find_in(&[], Some(preset));
         write_template_files(dir, &page(&ADVISORY_ON_AIR), &page(&ADVISORY_LOGO), &page(&ADVISORY_STUDIO), Some(preset), overwrite)
     }
@@ -1450,8 +1450,8 @@ mod tests {
         let dir = TempDir::new("both");
         let target = dir.0.join("playout");
         let preset = serde_json::json!({ "id": "default", "wordmark": "ΔΟΚΙΜΗ" });
-        let (deployed, skipped) = deploy_to(&target, &preset, false).unwrap();
-        assert!(skipped.is_empty(), "{skipped:?}");
+        let TemplateDeployResult { deployed, skipped, failed, .. } = deploy_to(&target, &preset, false).unwrap();
+        assert!(skipped.is_empty() && failed.is_empty(), "{skipped:?} {failed:?}");
         assert_eq!(deployed.len(), 7 + TEMPLATE_FONTS.len());
 
         for page in [&ADVISORY_ON_AIR, &ADVISORY_LOGO, &ADVISORY_STUDIO] {
@@ -1466,7 +1466,8 @@ mod tests {
 
         // Without overwrite, what is there stays.
         std::fs::write(target.join("advisory.html"), "mine").unwrap();
-        let (_, skipped) = deploy_to(&target, &preset, false).unwrap();
+        let TemplateDeployResult { skipped, failed, .. } = deploy_to(&target, &preset, false).unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
         assert!(skipped.contains(&"playout/advisory.html".to_string()));
         assert_eq!(std::fs::read_to_string(target.join("advisory.html")).unwrap(), "mine");
         deploy_to(&target, &preset, true).unwrap();
@@ -1555,10 +1556,11 @@ mod tests {
 
         // What CasparCG does not read is not worth a failed deploy, but it is said.
         for name in ["advisory_studio.html", "advisory_default_preset.json"] {
-            let (deployed, skipped) = deploy_to(&blocked(name), &preset, true).unwrap();
+            let TemplateDeployResult { deployed, skipped, failed, .. } = deploy_to(&blocked(name), &preset, true).unwrap();
             assert!(deployed.contains(&"playout/advisory.html".to_string()));
-            assert_eq!(skipped.len(), 1);
-            assert!(skipped[0].starts_with(&format!("playout/{name} (Failed to write")), "{skipped:?}");
+            assert!(skipped.is_empty(), "{skipped:?}");
+            assert_eq!(failed.len(), 1);
+            assert!(failed[0].starts_with(&format!("playout/{name} (Failed to write")), "{failed:?}");
         }
     }
 }
