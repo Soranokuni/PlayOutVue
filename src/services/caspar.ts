@@ -1093,19 +1093,27 @@ async function forkTake(
 
 const describeForkItem = (item: PlayoutItem) => item.filename || item.id;
 
-/** The newest take that is being prepared. Until `PLAY` the queue is its own: a sync that took one
- *  of the row on air for the clip before it would put its own rows in the place of the take. One
- *  that hangs holds nothing back any more when another take comes. */
-let forkTakeInWork: object | null = null;
+/** The newest take that is being prepared, by its `playToken`. Until `PLAY` the queue is its own: a
+ *  sync that took one of the row on air for the clip before it would put its own rows in the place
+ *  of the take. One that hangs holds nothing back after the next order or a reconnect. */
+let forkTakeInWork: { token: number } | null = null;
 let isSyncHeldBack = false;
-async function whileTaking<T>(take: () => Promise<T>): Promise<T> {
-    const mine = forkTakeInWork = {};
+function holdsBackSync(): boolean {
+    if (forkTakeInWork?.token !== playToken) return false;
+    isSyncHeldBack = true;
+    return true;
+}
+async function whileTaking<T>(token: number, take: () => Promise<T>): Promise<T> {
+    const mine = forkTakeInWork = { token };
     try {
         return await take();
     } finally {
         if (forkTakeInWork === mine) {
             forkTakeInWork = null;
-            if (isSyncHeldBack) scheduleForkSync();
+            if (isSyncHeldBack) {
+                isSyncHeldBack = false;
+                scheduleForkSync();
+            }
         }
     }
 }
@@ -1158,14 +1166,13 @@ function scheduleForkSync(): void {
 }
 
 async function runForkSync(): Promise<void> {
-    isSyncHeldBack = forkTakeInWork !== null;
-    if (isSyncHeldBack) return;
+    if (holdsBackSync()) return;
     if (!isForkMode() || !isCasparPlaying.value || !currentKey || !forkForegroundTag) return;
     // A live row or a take not sent yet: nothing to queue behind.
     if (tagBase(forkForegroundTag) !== currentKey) return;
     const onAirTag = forkForegroundTag;
     const token = playToken;
-    const isStale = () => token !== playToken || forkForegroundTag !== onAirTag || !isForkMode();
+    const isStale = () => token !== playToken || forkForegroundTag !== onAirTag || !isForkMode() || holdsBackSync();
     const style = await forkStyleKeySoon();
     if (isStale()) return;
 
@@ -2770,6 +2777,8 @@ const channelTicksPerSecond = () => (getSettingsSnapshot().playoutProfile === 'P
  * adoption, the engine recovery or the relaunch plan then decide.
  */
 async function adoptForkOnAir(): Promise<boolean> {
+    // A take from before the connect that still hangs must not keep this row without a queue.
+    forkTakeInWork = null;
     let info: ForkQueueInfo | null = null;
     try {
         info = await invoke<ForkQueueInfo | null>('caspar_fork_probe', {
@@ -4102,7 +4111,7 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
             // The clock, the progress bar and the checkpoint start on the
             // take's `onair` event; the queue behind it fills at once
             // (`EXPECT` counts a starting take as the foreground).
-            const record = await whileTaking(() => forkTakeWithRetry(item, resumeSeekMs, () => token !== playToken));
+            const record = await whileTaking(token, () => forkTakeWithRetry(item, resumeSeekMs, () => token !== playToken));
             if (!record || token !== playToken) return;
             isCasparPlaying.value = true;
             consecutiveSkips = 0;
@@ -4602,7 +4611,7 @@ export async function playItemWithIntent(
             const isStale = () => requestToken !== playToken
                 || intent.playGeneration !== playbackCoordinator.playGeneration
                 || intent.takeId !== playbackCoordinator.activeIntent?.takeId;
-            const record = await whileTaking(() => forkTake(item, 0, isStale));
+            const record = await whileTaking(requestToken, () => forkTake(item, 0, isStale));
             if (!record || isStale()) return false;
             const forkConfirmed = playbackCoordinator.confirmTake(
                 intent.takeId,
