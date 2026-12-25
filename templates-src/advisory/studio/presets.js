@@ -454,10 +454,10 @@
         }
       } catch (e) {
         try {
-          await postToBridge('/api/save-default-preset', pkg);
+          const saved = await postToBridge('/api/save-default-preset', pkg);
           setBridgeReachable(true);
-          markDeployedState();
-          showStudioToast('Startup default set, and saved to the template', 'warn');
+          if (saved.deployed) markDeployedState();
+          showStudioToast('Startup default set, and saved to the template' + (saved.error ? ', but not deployed: ' + saved.error : ''), 'warn');
           return;
         } catch (_) {}
       }
@@ -519,10 +519,10 @@
           // The bridge may be up but the CasparCG redeploy unavailable; saving
           // the preset alone still gets it onto the next template deploy.
           try {
-            await postToBridge('/api/save-default-preset', pkg);
+            const saved = await postToBridge('/api/save-default-preset', pkg);
             setBridgeReachable(true);
-            markDeployedState();
-            showStudioToast('Saved to the template. Redeploy CasparCG to put it on air.', 'warn');
+            if (saved.deployed) markDeployedState();
+            showStudioToast(saved.error ? 'Saved, but not deployed: ' + saved.error : 'Saved to the template. Redeploy CasparCG to put it on air.', 'warn');
             return;
           } catch (_) {}
         }

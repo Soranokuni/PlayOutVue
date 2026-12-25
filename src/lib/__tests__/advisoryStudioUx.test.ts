@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, vi } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -46,10 +46,15 @@ function installGsapStub() {
 }
 
 interface StudioHarness {
+    setStudioDisplayMode: (mode: string) => void;
+    applyPresetPackage: (preset: Record<string, unknown>) => void;
+    captureCurrentPresetPackage: (name?: string) => Record<string, unknown>;
     CONTROL_SCHEMA: Array<{ key: string; label: string; control: string | null; type: string; tier: string }>;
     hydrateStudioIcons: (root?: ParentNode) => void;
     enhanceControlRail: () => void;
     STUDIO_ICONS: Record<string, string>;
+    renderAiStatus: (status: unknown) => void;
+    saveCurrentActivePreset: () => Promise<void>;
 }
 
 /** Loads the template in studio mode and runs the two chrome upgrades. */
@@ -69,7 +74,7 @@ function loadStudio(): StudioHarness {
     let harness: StudioHarness | undefined;
     for (const code of blocks) {
         const exported = code.includes('const CONTROL_SCHEMA')
-            ? code + '\n;return { CONTROL_SCHEMA, hydrateStudioIcons, enhanceControlRail, STUDIO_ICONS };'
+            ? code + '\n;return { CONTROL_SCHEMA, hydrateStudioIcons, enhanceControlRail, STUDIO_ICONS, renderAiStatus, saveCurrentActivePreset, applyPresetPackage, captureCurrentPresetPackage, setStudioDisplayMode };'
             : code;
         // eslint-disable-next-line no-new-func -- evaluating the template under test
         const result = new Function(exported).call(globalThis);
@@ -89,6 +94,31 @@ describe('CG advisory: studio UX', () => {
         h = loadStudio();
     });
 
+    it('opens, saves and opens again an old preset as it was', () => {
+        // On air these two change nothing any more. Here they still do.
+        const text = 'ΚΑΤΑΛΛΗΛΟ ΑΝΩ ΤΩΝ 16 ΕΤΩΝ';
+        const badgeShown = () => document.getElementById('advisory-stage')!.style.display !== 'none';
+        for (const displayMode of ['logo', 'rating', 'combo']) {
+            h.applyPresetPackage({ themeName: 'frosted', rating: '16', displayMode, customText: text });
+            const saved = h.captureCurrentPresetPackage();
+            expect(saved).toMatchObject({ displayMode, customText: text });
+            expect(document.getElementById(`mode-btn-${displayMode}`)!.classList.contains('active')).toBe(true);
+            h.setStudioDisplayMode(displayMode);
+            expect(badgeShown(), displayMode).toBe(displayMode !== 'logo');
+
+            const file = JSON.parse(JSON.stringify(saved));
+            h.applyPresetPackage({ themeName: 'clay', rating: '12', displayMode: 'combo' });
+            h.applyPresetPackage(file);
+            expect(h.captureCurrentPresetPackage()).toEqual(saved);
+        }
+    });
+
+    it('says beside both that they are for the preview', () => {
+        const near = (el: Element) => el.parentElement!.textContent;
+        expect(near(document.getElementById('txt-custom-advisory')!)).toContain('Preview only');
+        expect(document.querySelector('.studio-mode-bar')!.nextElementSibling!.textContent).toContain('Preview only');
+    });
+
     it('gives every numeric control a typeable field and every colour a hex field', () => {
         // A 2px step on a 460px rail cannot hit a specific value, and there was
         // no keyboard entry at all.
@@ -105,6 +135,20 @@ describe('CG advisory: studio UX', () => {
             }
         }
         expect(missing).toEqual([]);
+    });
+
+    it('shows the month\'s AI cost against its cap, and names the pane that has the key', () => {
+        const status = { configured: true, model: 'claude-opus-5', effort: 'medium', monthlyCapUsd: 25, monthSpentUsd: 3.5 };
+        h.renderAiStatus(status);
+        expect(document.getElementById('ai-status-note')!.textContent).toContain('Cap $25 a month');
+        expect(document.getElementById('ai-usage')!.textContent).toBe('This month: $3.50 of $25.00.');
+
+        h.renderAiStatus({ ...status, monthlyCapUsd: 0, monthSpentUsd: 0 });
+        expect(document.getElementById('ai-usage')!.textContent).toBe('');
+
+        h.renderAiStatus({ configured: false });
+        // There is no "AI" pane; the section is under Media & ingest.
+        expect(document.getElementById('ai-status-note')!.textContent).toContain('Media & ingest');
     });
 
     it('labels every generated field, so a screen reader can name it', () => {
@@ -191,6 +235,27 @@ describe('CG advisory: studio UX', () => {
         const deployEnd = presets.indexOf('\n    /**', deployStart);
         const deployBody = presets.slice(deployStart, deployEnd);
         expect(deployBody).not.toContain('PLAYOUT_DEFAULT_PRESET_ID');
+    });
+
+    it('says Deployed only when the engine has it', async () => {
+        sessionStorage.setItem('PLAYOUT_STUDIO_BRIDGE_TOKEN', 'test');
+        const answer = (status: number, body: unknown) => ({ ok: status === 200, status, json: async () => body });
+        const save = async (deployed: boolean) => {
+            vi.stubGlobal('fetch', vi.fn(async (url: string) => (url.endsWith('/api/deploy')
+                ? answer(500, { success: false })
+                : answer(200, { success: true, deployed, error: deployed ? null : 'the template folder is read-only' }))));
+            await h.saveCurrentActivePreset();
+            return [document.getElementById('deploy-state')!.textContent!.trim(), document.getElementById('studio-toast')!.textContent];
+        };
+        try {
+            const [pill, toast] = await save(false);
+            expect(pill).not.toBe('Deployed');
+            expect(toast).toContain('the template folder is read-only');
+            expect((await save(true))[0]).toBe('Deployed');
+        } finally {
+            vi.unstubAllGlobals();
+            sessionStorage.clear();
+        }
     });
 
     it('replaces the blind hold sliders with a timeline bar', () => {

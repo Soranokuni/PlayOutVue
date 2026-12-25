@@ -87,6 +87,23 @@ const RULES: Rule[] = [
   },
 
   // --- Ingestor / HTTP
+  // These three come before the generic 401 and 403: their text mentions the
+  // token too, and only one of them is about it.
+  {
+    kind: 'network',
+    test: /client_header_required/i,
+    message: 'The Ingestor took this for a web page and refused the change. Point the API base URL in Settings › Media & ingest straight at the ingest PC, not at a proxy.',
+  },
+  {
+    kind: 'network',
+    test: /HTTP 421|misdirected_request/i,
+    message: 'The Ingestor does not answer to this computer name. Use its IP address in Settings › Media & ingest, or add the name to allowed_hosts in its config.',
+  },
+  {
+    kind: 'auth',
+    test: /HTTP 429|too_many_failed_attempts/i,
+    message: 'The Ingestor got too many wrong API tokens and is refusing requests for a minute. Correct the token in Settings › Media & ingest: the right one is accepted at once.',
+  },
   {
     kind: 'auth',
     test: /\b401\b|unauthori[sz]ed|invalid token|authentication failed|auth_rejected/i,

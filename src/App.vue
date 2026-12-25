@@ -41,6 +41,7 @@ import { advanceNext, manualTakeFailure, engineRecovery, dismissEngineRecovery, 
 import { APP_VERSION } from './lib/appVersion';
 import { persistenceFault, clearPersistenceFault } from './lib/persistenceStorage';
 import { frontendFaults, dismissFrontendFault } from './lib/frontendFaults';
+import { startsEngineAtLaunch } from './lib/engineStartup';
 import {
   processStatus,
   processState,
@@ -312,7 +313,7 @@ const shortcutGuide = [
   'Enter and Space never take a row on air — use the PLAY button or the row play control.',
   'Delete or Backspace: remove the selected row, except the one currently on air.',
   'Ctrl + Arrow Up or Arrow Down: move the selected row.',
-  'Shift + Arrow Down: duplicate the selected row.',
+  'Ctrl + D: duplicate the selected row.',
   'Ctrl + I: inspect the selected clip — metadata and QC.',
   'Ctrl + K: open the command palette.',
   'Ctrl + S: save the playlist; Ctrl + O loads one, Ctrl + Shift + O appends one.',
@@ -361,6 +362,7 @@ watch(
     debugEnabled: settings.debugMode,
     ffmpegBinPath: settings.ffmpegBinPath,
     ingestorApiBaseUrl: settings.ingestorApiBaseUrl,
+    localMediaPath: settings.localMediaPath,
     ingestorApiToken: settings.ingestorApiToken,
     casparcgExecutablePath: settings.casparcgExecutablePath,
     casparcgConfigFilename: settings.casparcgConfigFilename,
@@ -877,15 +879,16 @@ onMounted(async () => {
                       processState.value === 'operational' ||
                       processState.value === 'external_running';
 
-    if (isRunning) {
-      service.connect().catch((error) => {
-        console.warn('[Playout] Auto-connect to running CasparCG failed:', error);
-      });
-    } else if (settings.casparAutoStart || processState.value === 'stopped' || processState.value === 'crashed') {
+    if (startsEngineAtLaunch(isRunning, settings.casparAutoStart)) {
+      // Also when it could not start: there may be no engine on this PC, or
+      // something else may open the port a little later.
       startCasparServer()
-        .then(() => service.connect())
         .catch((error) => {
           console.warn('[Playout] Auto-start CasparCG failed:', error);
+        })
+        .then(() => service.connect())
+        .catch((error) => {
+          console.warn('[Playout] Auto-connect to CasparCG failed:', error);
         });
     } else {
       service.connect().catch((error) => {

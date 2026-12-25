@@ -15,8 +15,8 @@ const [, scan, rate] = /(\d+)$/.test(videoMode) ? videoMode.match(/([ip])(\d+)$/
 const channelFps = { 2398: 24000 / 1001, 2997: 30000 / 1001, 5994: 60000 / 1001 }[rate] ?? Number(rate) / 100
 const fps = scan.toLowerCase() === 'i' ? channelFps / 2 : channelFps
 
-// In at 2 s, out at 7 s of 10. The two known faults read an out point from the end of the file, so
-// the out points here are chosen to be wrong when that happens.
+// In at 2 s, out at 7 s of 10. An out point read from the end of the file has happened before, so
+// the out points here are chosen to be wrong when it does.
 const TRIM = [2000, 7000]
 const SUB = [1000, 4000]
 
@@ -32,10 +32,6 @@ function check(name, ok, detail = '', known = '', same = false) {
   const text = { mended: `mended, remove the mark "${known}"`, known: `KNOWN, ${known}` }[status]
   console.log(`${status === 'FAIL' ? 'FAIL ' : status === 'ok' ? 'ok   ' : '~    '} ${name}${detail ? `: ${detail}` : ''}${text ? `  (${text})` : ''}`)
 }
-const WAITS_DRAG = 'waits for A1: a dragged clip gets a wrong OUT until the library is read again (MediaLibrary.vue, onAssetPointerDown)'
-const WAITS_TRIM = 'waits for A1: the TRIM column writes a wrong OUT (RundownRow.vue, trimDisplay)'
-
-const WAITS_SUB = "waits for A1: a sub-clip is called broken because its file carries the uuid of the whole clip (preflight.rs, check of the sidecar)"
 
 const clock = (ms) => `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}`
 const seconds = (text) => text.replace('-', '').split(':').map(Number).reduce((sum, n) => sum * 60 + n, 0)
@@ -47,6 +43,8 @@ const http = async (path, method = 'GET', body) => {
 }
 
 const engine = await until('the engine', 30, () => Amcp.open())
+// This build holds a clip started with PLAY one or two frames longer. Newer ones do not: there it is a fault.
+const latePlay = (await engine.send('VERSION')).body.includes('6dee72e0')
 const page = await until('the Aether window', 60, () => Page.open(cdpPort, (t) => t.url.includes('tauri.localhost')))
 await until('Aether to start', 30, () => page.run(() => !!document.querySelector('#app')?.__vue_app__))
 await page.run(() => {
@@ -122,10 +120,12 @@ try {
   }, plan))
 
   // ---- Into the rundown, both ways. Each row is read the moment it lands.
+  // Dragged rows go first, so that they are on air and in the engine's queue before the library is read again.
   const rows = []
+  await page.run(() => { window.__assets = window.__rig('mediaLibrary').assets; return null })
   // One more at the end, so that the last clip that counts also ends in a cut and not in a stop.
   const tail = { ...plan[0], name: `${plan[0].name}, tail` }
-  for (const way of ['double click', 'drag', 'tail']) {
+  for (const way of ['drag', 'double click', 'tail']) {
     for (const item of way === 'tail' ? [tail] : plan) {
       const count = (await rowsNow()).length
       if (way === 'drag') await drag(item.uuid)
@@ -139,25 +139,18 @@ try {
       if (landed !== now.length - 1) throw new Error(`${item.name} landed at row ${landed + 1} of ${now.length}, not at the end`)
       const row = { ...item, ...{ id: now[landed].id }, way }
       const got = now[landed]
-      const cut = item.in > 0
-      check(`${way}, ${item.name}: enters with the right trim`, got.in === item.in && got.out === item.out, `${got.in}-${got.out} ms, right is ${item.in}-${item.out}`, way === 'drag' && cut ? WAITS_DRAG : '', got.in === item.in && got.out === item.file - item.out)
+      check(`${way}, ${item.name}: enters with the right trim`, got.in === item.in && got.out === item.out, `${got.in}-${got.out} ms, right is ${item.in}-${item.out}`)
       rows.push(row)
     }
   }
 
-  // ---- Reading the library again puts the dragged rows right. From here on all must be right.
-  await refresh()
-  const settled = await until('the rows to be put right', 45, async () => {
-    const list = await rowsNow()
-    return list.every((r, n) => r.in === rows[n].in && r.out === rows[n].out) ? list : null
-  }).catch(async () => rowsNow())
+  const landed = await rowsNow()
   rows.forEach((row, n) => {
     const label = `row ${n + 1}, ${row.name} (${row.way})`
-    const got = settled[n]
-    check(`${label}: trim after the library is read`, got.in === row.in && got.out === row.out, `${got.in}-${got.out} ms`)
+    const got = landed[n]
     const whole = row.in === 0
     const want = whole ? 'FULL' : `${clock(row.in)}→${clock(row.out)}`
-    check(`${label}: TRIM column`, whole ? ['FULL', `0:00→END`, `0:00→${clock(row.out)}`].includes(got.trim) : got.trim === want, `"${got.trim}", right is "${want}"`, WAITS_TRIM, got.trim === `${clock(row.in)}→${clock(row.file - row.out)}`)
+    check(`${label}: TRIM column`, got.trim === want, `"${got.trim}", right is "${want}"`)
     check(`${label}: length in the row`, seconds(got.total) === Math.floor((row.out - row.in) / 1000), `${got.total}, right is ${(row.out - row.in) / 1000} s`)
   })
   const sum = rows.reduce((ms, r) => ms + r.out - r.in, 0)
@@ -182,6 +175,20 @@ try {
   const warnings = new Map()
   await page.run(() => document.querySelector('button.btn-play').click())
   const rowOf = (tag) => rows.findIndex((r) => String(tag).split(':')[0] === r.id)
+  await until('the first row on air', 10, async () => {
+    const more = (await engine.json(`EVENTS 1-10 ${seen}`)).events
+    if (more.length) seen = more.at(-1).seq
+    events.push(...more)
+    return events.some((e) => e.kind === 'onair' && rowOf(e.tag) === 0)
+  }, 50)
+  // The library is read every 30 s too: then the rows above were already put right, and this run says less.
+  console.log(`      the library was ${await page.run(() => window.__assets === window.__rig('mediaLibrary').assets) ? 'not read' : 'READ'} between the first row and PLAY`)
+
+  // ---- And they stay right when the library is read again, with the list on air.
+  await refresh()
+  const settled = await rowsNow()
+  rows.forEach((row, n) => check(`row ${n + 1}, ${row.name} (${row.way}): trim after the library is read`,
+    settled[n].in === row.in && settled[n].out === row.out, `${settled[n].in}-${settled[n].out} ms`))
   await until('the rundown to end', sum / 1000 + 45, async () => {
     const more = (await engine.json(`EVENTS 1-10 ${seen}`)).events
     if (more.length) seen = more.at(-1).seq
@@ -201,7 +208,7 @@ try {
   // Every clip here is good and plays, so any "will fail" on a row is a false alarm.
   const warned = (sub) => rows.filter((r) => r.name.endsWith('sub-clip') === sub && warnings.has(r.id)).map((r) => `${r.name}: ${warnings.get(r.id)}`)
   check('no "will fail" on whole and trimmed clips', !warned(false).length, warned(false)[0])
-  check('no "will fail" on sub-clips', !warned(true).length, warned(true).length ? `${warned(true).length} rows, first ${warned(true)[0]}` : '', WAITS_SUB, warned(true).every((w) => w.includes('the file belongs to asset')))
+  check('no "will fail" on sub-clips', !warned(true).length, warned(true).length ? `${warned(true).length} rows, first ${warned(true)[0]}` : '')
 
   rows.slice(0, -1).forEach((row, n) => {
     const label = `row ${n + 1}, ${row.name} (${row.way})`
@@ -211,7 +218,10 @@ try {
     const frames = end.frame - start.frame
     const want = ((row.out - row.in) * fps) / 1000
     // When the length falls between two frames, one frame either way is the best there is.
-    check(`${label}: frames on air`, Math.abs(frames - want) <= (row.exact && Number.isInteger(want) ? 0.001 : 1), `${frames}, right is ${Math.round(want * 100) / 100}`)
+    // Only the first row starts with PLAY, and only extra frames are known. A missing one always fails.
+    const extra = frames - want
+    check(`${label}: frames on air`, Math.abs(extra) <= (row.exact && Number.isInteger(want) ? 0.001 : 1), `${frames}, right is ${Math.round(want * 100) / 100}`,
+      latePlay && n === 0 && extra > 0 ? 'the engine of 6dee72e0 holds a clip started with PLAY longer; mended in newer ones' : '', extra > 0 && extra <= 2)
     result.rows.push({ ...row, frames, want })
 
     // Half a second is left out at each cut, where the window is allowed to catch up.

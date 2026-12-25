@@ -3,6 +3,7 @@ import { ref } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { useRundownStore } from './rundown';
 import { useSettingsStore } from './settings';
+import { useMediaLibraryStore } from './mediaLibrary';
 import { getAdvertisedMediaRoot } from '../lib/mediaRootContext';
 import {
     mergeIssues,
@@ -18,6 +19,21 @@ export const LOOK_AHEAD_INTERVAL_MS = 30_000;
  * Pre-flight the rows due next (AE-3). Problems show on the row as "will fail
  * at HH:MM" with Skip / Hold; nothing here ever blocks or delays a take.
  */
+/**
+ * The asset whose file a sub-clip plays: the first of its parents, since a
+ * sub-clip can be cut from another sub-clip. Undefined for a whole clip.
+ */
+function fileOwner(assets: ReadonlyArray<{ uuid: string; parent_uuid?: string | null }>, uuid: string): string | undefined {
+    const seen = new Set([uuid]);
+    let owner: string | undefined;
+    for (let at = uuid; ;) {
+        const parent = assets.find((asset) => asset.uuid === at)?.parent_uuid;
+        if (!parent || seen.has(parent)) return owner;
+        seen.add(parent);
+        owner = at = parent;
+    }
+}
+
 export const useLookAheadStore = defineStore('lookAhead', () => {
     const issues = ref<Record<string, PreflightIssue>>({});
     const lastRunAt = ref(0);
@@ -31,6 +47,7 @@ export const useLookAheadStore = defineStore('lookAhead', () => {
         try {
             const rundown = useRundownStore();
             const settings = useSettingsStore();
+            const library = useMediaLibraryStore();
             const items = rundown.activeItems;
             const etas = rundown.activeItemsETAs as Array<{ epochMs: number }>;
             const afterIndex = rundown.isCurrentPlaylistOnAir ? rundown.currentPlayingIndex : -1;
@@ -43,13 +60,14 @@ export const useLookAheadStore = defineStore('lookAhead', () => {
                 Number(settings.lookAheadRows) || 5,
                 Number(settings.lookAheadMinutes) || 30,
                 advertisedRoot !== '',
+                (uuid) => fileOwner(library.assets, uuid),
             );
             if (rows.length === 0) {
                 issues.value = {};
                 return;
             }
             const results = await invoke<PreflightResult[]>('preflight_rows', {
-                rows: rows.map(({ id, path, playoutvueId }) => ({ id, path, playoutvueId })),
+                rows: rows.map(({ id, path, playoutvueId, parentId }) => ({ id, path, playoutvueId, parentId })),
                 mediaRoot: settings.localMediaPath || '',
                 advertisedRoot: advertisedRoot || null,
             });

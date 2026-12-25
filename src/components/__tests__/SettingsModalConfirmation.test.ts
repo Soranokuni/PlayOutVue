@@ -6,6 +6,8 @@ import { nextTick } from 'vue';
 import SettingsModal from '../SettingsModal.vue';
 import CasparConfigModal from '../CasparConfigModal.vue';
 import { ask, message } from '@tauri-apps/plugin-dialog';
+import { useSettingsStore } from '../../stores/settings';
+import { forkGraphicsChanged } from '../../services/caspar';
 import * as casparProcess from '../../services/casparProcess';
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({
@@ -53,6 +55,11 @@ vi.mock('@tauri-apps/api/core', () => ({
     }
     return Promise.resolve(null);
   })
+}));
+
+vi.mock('../../services/caspar', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../services/caspar')>()),
+  forkGraphicsChanged: vi.fn(),
 }));
 
 vi.mock('../../services/casparProcess', async (importOriginal) => {
@@ -168,7 +175,31 @@ describe('SettingsModal confirmation safety & CasparConfigModal mapping', () => 
     await flushPromises();
 
     expect(ask).toHaveBeenCalledTimes(1);
-    expect(casparProcess.stopCasparServer).toHaveBeenCalledWith(true);
+    expect(casparProcess.stopCasparServer).toHaveBeenCalledWith(false);
+    wrapper.unmount();
+  });
+
+  it('a save leaves the crawl as it is now, not as it was when the dialog opened', async () => {
+    const settings = useSettingsStore();
+    settings.updateSettings({ cgCrawlActive: true });
+    const wrapper = mount(SettingsModal, { props: { isOpen: true }, attachTo: document.body });
+    await flushPromises();
+
+    settings.updateSettings({ cgCrawlActive: false });
+    Array.from(document.body.querySelectorAll('button.settings-tab-btn'))
+      .find((b) => b.textContent?.includes('Playout'))!
+      .dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await nextTick();
+    const input = document.body.querySelector('#caspar-exe') as HTMLInputElement;
+    input.value = 'D:/casparcg-server/casparcg.exe';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await nextTick();
+    input
+      .dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true }));
+    await vi.waitFor(() => expect(wrapper.emitted('close')).toBeTruthy());
+
+    expect(settings.cgCrawlActive).toBe(false);
+    expect(forkGraphicsChanged).toHaveBeenCalledTimes(1);
     wrapper.unmount();
   });
 
