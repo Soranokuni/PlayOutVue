@@ -305,25 +305,14 @@ async fn handle_connection<R: Runtime>(mut stream: tokio::net::TcpStream, app: A
     }
 
     match (method, clean_path) {
-        ("GET", "/studio") | ("GET", "/playout/advisory.html") => {
-            let content = {
-                let mut found = None;
-                for cand in resolve_all_workspace_targets("public/templates/playout/advisory.html") {
-                    if cand.exists() && cand.is_file() {
-                        if let Ok(c) = std::fs::read_to_string(&cand) {
-                            found = Some(c);
-                            break;
-                        }
-                    }
-                }
-                found.unwrap_or_else(|| crate::caspar_config::TEMPLATE_ADVISORY.to_string())
-            };
-            let content_with_baked = if let Some(preset) = load_saved_default_preset(&app) {
-                bake_preset_into_template_content(&content, &preset)
+        ("GET", "/studio") | ("GET", "/playout/advisory_studio.html") | ("GET", "/playout/advisory.html") => {
+            let page = if clean_path == "/playout/advisory.html" {
+                &crate::caspar_config::ADVISORY_ON_AIR
             } else {
-                content
+                &crate::caspar_config::ADVISORY_STUDIO
             };
-            send_raw_response(&mut stream, 200, "text/html; charset=utf-8", content_with_baked.as_bytes()).await;
+            let content = page.with_preset(load_saved_default_preset(&app).as_ref());
+            send_raw_response(&mut stream, 200, "text/html; charset=utf-8", content.as_bytes()).await;
         }
         ("GET", "/vendor/gsap.min.js") | ("GET", "/playout/vendor/gsap.min.js") => {
             send_raw_response(&mut stream, 200, "application/javascript", crate::caspar_config::TEMPLATE_GSAP.as_bytes()).await;
@@ -755,6 +744,7 @@ pub fn bake_preset_into_template_files(preset: &serde_json::Value) {
     }
     let rel_targets = [
         "public/templates/playout/advisory.html",
+        "public/templates/playout/advisory_studio.html",
         "src/assets/templates/playout/advisory.html",
     ];
 
@@ -1016,26 +1006,27 @@ mod tests {
     /// asserts against the real emitted template, not a hand-written sample.
     #[test]
     fn emitted_template_still_carries_the_baker_anchor() {
-        let template = crate::caspar_config::TEMPLATE_ADVISORY;
-        assert_eq!(
-            template.matches("let BAKED_DEFAULT_PRESET =").count(),
-            1,
-            "the anchor must appear exactly once in the emitted template"
-        );
-        assert!(
-            template.contains("const MASTER_STANDARD_PRESETS"),
-            "the baker uses this as the statement terminator"
-        );
+        for template in [crate::caspar_config::TEMPLATE_ADVISORY, crate::caspar_config::TEMPLATE_ADVISORY_STUDIO] {
+            assert_eq!(
+                template.matches("let BAKED_DEFAULT_PRESET =").count(),
+                1,
+                "the anchor must appear exactly once in the emitted template"
+            );
+            assert!(
+                template.contains("const MASTER_STANDARD_PRESETS"),
+                "the baker uses this as the statement terminator"
+            );
 
-        let preset = json!({ "id": "default", "logoShape": "pill", "wordmark": "SITIA" });
-        let baked = bake_preset_into_template_content(template, &preset);
-        assert!(baked.contains(
-            "let BAKED_DEFAULT_PRESET = {\"id\":\"default\",\"logoShape\":\"pill\",\"wordmark\":\"SITIA\"};"
-        ));
-        assert!(baked.contains("const MASTER_STANDARD_PRESETS"));
-        // And the rest of the document survives intact.
-        assert!(baked.contains("id=\"sitia-logo-chassis\"") || baked.contains("sitia-logo-chassis"));
-        assert!(baked.contains("window.update"));
+            let preset = json!({ "id": "default", "logoShape": "pill", "wordmark": "SITIA" });
+            let baked = bake_preset_into_template_content(template, &preset);
+            assert!(baked.contains(
+                "let BAKED_DEFAULT_PRESET = {\"id\":\"default\",\"logoShape\":\"pill\",\"wordmark\":\"SITIA\"};"
+            ));
+            assert!(baked.contains("const MASTER_STANDARD_PRESETS"));
+            // And the rest of the document survives intact.
+            assert!(baked.contains("id=\"sitia-logo-chassis\"") || baked.contains("sitia-logo-chassis"));
+            assert!(baked.contains("window.update"));
+        }
     }
 
     /// The vendored faces the template's @font-face rules point at have to be

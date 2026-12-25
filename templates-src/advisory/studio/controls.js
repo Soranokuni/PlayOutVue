@@ -25,45 +25,6 @@
       updateStudioStyles();
     }
 
-    function updateStudioStyles() {
-      const topM = document.getElementById('sld-top-margin')?.value || 60;
-      const rightM = document.getElementById('sld-right-margin')?.value || 60;
-      const textOffY = document.getElementById('sld-text-offset-y')?.value || 0;
-      const expFont = document.getElementById('sld-explanation-font')?.value || 13;
-      const warnBodyFont = document.getElementById('sld-warning-body-font')?.value || 12;
-      const warnLeadFont = document.getElementById('sld-warning-lead-font')?.value || 10.5;
-      const warnIconSize = document.getElementById('sld-warning-icon-size')?.value || 28;
-
-      document.getElementById('val-top-margin').textContent = topM + 'px';
-      document.getElementById('val-right-margin').textContent = rightM + 'px';
-      document.getElementById('val-text-offset-y').textContent = textOffY + 'px';
-      document.getElementById('val-explanation-font').textContent = expFont + 'px';
-      document.getElementById('val-warning-body-font').textContent = warnBodyFont + 'px';
-      document.getElementById('val-warning-lead-font').textContent = warnLeadFont + 'px';
-      const valIconSize = document.getElementById('val-warning-icon-size');
-      if (valIconSize) valIconSize.textContent = warnIconSize + 'px';
-
-      const root = document.documentElement;
-      root.style.setProperty('--cg-top', topM + 'px');
-      root.style.setProperty('--cg-bottom', topM + 'px');
-      root.style.setProperty('--cg-left', rightM + 'px');
-      root.style.setProperty('--cg-right', rightM + 'px');
-      // --cg-logo-top / --cg-logo-left belong to the logo position controls,
-      // not to the safe-area margins. Setting them here made the margin
-      // sliders drag the logo back to the corner whenever anything else was
-      // re-applied. --cg-logo-right has no control of its own, so the side
-      // margin still owns it for right-anchored layouts.
-      root.style.setProperty('--cg-logo-right', rightM + 'px');
-      root.style.setProperty('--cg-text-offset-y', textOffY + 'px');
-      root.style.setProperty('--cg-explanation-font-size', expFont + 'px');
-      root.style.setProperty('--cg-warning-body-font-size', warnBodyFont + 'px');
-      root.style.setProperty('--cg-warning-lead-font-size', warnLeadFont + 'px');
-      root.style.setProperty('--cg-warning-icon-size', warnIconSize + 'px');
-
-      buildTimeline();
-      replayTimeline();
-    }
-
     
     function onLogoPosSliderChanged() {
       const topV = parseInt(document.getElementById('sld-logo-top')?.value) || 60;
@@ -94,29 +55,6 @@
     }
 
     function onWarningTextEdited() {
-      buildTimeline();
-      replayTimeline();
-    }
-
-    function updateAccentLineStyles() {
-      const colStart = document.getElementById('col-accent-start')?.value || '#ffffff';
-      const colMid = document.getElementById('col-accent-mid')?.value || '#38bdf8';
-      const height = document.getElementById('sld-accent-line-height')?.value || '2';
-
-      const txtStart = document.getElementById('txt-accent-start');
-      const txtMid = document.getElementById('txt-accent-mid');
-      const valH = document.getElementById('val-accent-line-height');
-      if (txtStart) txtStart.value = colStart;
-      if (txtMid) txtMid.value = colMid;
-      if (valH) valH.textContent = height + 'px';
-
-      const root = document.documentElement;
-      const gradient = `linear-gradient(270deg, ${colStart} 0%, ${colMid} 50%, rgba(255, 255, 255, 0) 100%)`;
-      root.style.setProperty('--accent-color-start', colStart);
-      root.style.setProperty('--accent-color-mid', colMid);
-      root.style.setProperty('--accent-bg', gradient);
-      root.style.setProperty('--accent-line-height', height + 'px');
-
       buildTimeline();
       replayTimeline();
     }
@@ -154,28 +92,6 @@
       buildTimeline();
     }
 
-    function updateStudioPreview() {
-      const v = document.getElementById('chk-violence')?.checked;
-      const s = document.getElementById('chk-sex')?.checked;
-      const d = document.getElementById('chk-drugs')?.checked;
-      const l = document.getElementById('chk-language')?.checked;
-      const tp = document.getElementById('chk-tp')?.checked;
-      const logo = document.getElementById('chk-station-logo')?.checked;
-
-      const warnings = [];
-      if (v) warnings.push('violence');
-      if (s) warnings.push('sex');
-      if (d) warnings.push('drugs');
-      if (l) warnings.push('language');
-
-      currentConfig.warnings = warnings;
-      currentConfig.tp = !!tp;
-      currentConfig.show_station_logo = !!logo;
-
-      buildTimeline();
-      replayTimeline();
-    }
-
     /**
      * Preview the sequence without waiting out the real holds.
      *
@@ -190,3 +106,51 @@
       toggleShortHoldPreview();
     }
 
+    function onBadgeColorPicked(kind) {
+      const target = BADGE_COLOR_TARGETS[kind];
+      const el = target && document.getElementById(target.id);
+      applyBadgeColorOverride(kind, el ? el.value : null);
+      updateRatingFromControls();
+      recordAction('BADGE', kind === 'tint' ? 'Set badge fill tint' : 'Set badge rim stroke');
+    }
+
+    function applyLegalTextPreset(text) {
+      currentConfig.custom_text = text;
+      const txtInput = document.getElementById('txt-custom-advisory');
+      if (txtInput) txtInput.value = text;
+      updateStudioPreview();
+    }
+
+    function onCustomTextTyped() {
+      const val = document.getElementById('txt-custom-advisory')?.value.trim();
+      currentConfig.custom_text = val || null;
+      buildTimeline();
+      replayTimeline();
+    }
+
+    function updateBroadcastFont(fontKey) {
+      const fontCss = resolveFontFamily(fontKey);
+      document.documentElement.style.setProperty('--cg-font-family', fontCss);
+      
+      const stText = document.getElementById('stencil-text');
+      const stOutline = document.getElementById('stencil-outline-text');
+      if (stText) stText.setAttribute('font-family', fontCss);
+      if (stOutline) stOutline.setAttribute('font-family', fontCss);
+      
+      const subLabel = document.getElementById('station-subtitle-label');
+      if (subLabel) subLabel.style.fontFamily = fontCss;
+
+      const rSel = document.getElementById('sel-rating-font');
+      if (rSel && Array.from(rSel.options).some(o => o.value === fontKey)) {
+        rSel.value = fontKey;
+      }
+      const bSel = document.getElementById('sel-broadcast-font');
+      if (bSel && Array.from(bSel.options).some(o => o.value === fontKey)) {
+        bSel.value = fontKey;
+      }
+
+      buildTimeline();
+      replayTimeline();
+      if (typeof renderTimelineBar === 'function') renderTimelineBar();
+      recordAction('THEME', 'Changed Broadcast Font: ' + fontKey);
+    }

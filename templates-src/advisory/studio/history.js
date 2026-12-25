@@ -229,18 +229,4 @@
       }
     }
 
-    function lightenHex(col, amt) {
-      let usePound = false;
-      if (col[0] === '#') { col = col.slice(1); usePound = true; }
-      const num = parseInt(col, 16);
-      const r = Math.min(255, Math.max(0, (num >> 16) + amt));
-      const g = Math.min(255, Math.max(0, ((num >> 8) & 0x00FF) + amt));
-      const b = Math.min(255, Math.max(0, (num & 0x0000FF) + amt));
-      return (usePound ? '#' : '') + (b | (g << 8) | (r << 16)).toString(16).padStart(6, '0');
-    }
-
-    function darkenHex(col, amt) {
-      return lightenHex(col, -amt);
-    }
-
     // Initialization Sequence

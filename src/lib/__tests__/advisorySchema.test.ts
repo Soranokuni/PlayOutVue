@@ -15,7 +15,10 @@ import * as path from 'path';
  * every schema key survives a preset round trip.
  */
 
-const templatePath = path.resolve(__dirname, '../../../public/templates/playout/advisory.html');
+const templates = path.resolve(__dirname, '../../../public/templates/playout');
+const studioHtml = fs.readFileSync(path.join(templates, 'advisory_studio.html'), 'utf-8');
+/** What writes a preset. Only the Studio has it, so the test gives it to the on-air page. */
+const studioStore = fs.readFileSync(path.resolve(__dirname, '../../../templates-src/advisory/studio/store.js'), 'utf-8');
 
 interface SchemaEntry {
     key: string;
@@ -74,8 +77,8 @@ function installGsapStub() {
  * declarations are function-local once wrapped. The harness appends an export
  * line rather than reaching for them.
  */
-function loadHarness(): Harness {
-    const html = fs.readFileSync(templatePath, 'utf-8');
+function loadHarness(file: string): Harness {
+    const html = fs.readFileSync(path.join(templates, file), 'utf-8');
 
     const markup = html.replace(/<script[\s\S]*?<\/script>/gi, '');
     document.documentElement.innerHTML = markup
@@ -88,7 +91,7 @@ function loadHarness(): Harness {
     let harness: Harness | undefined;
     for (const code of blocks) {
         const exported = code.includes('const CONTROL_SCHEMA')
-            ? code + '\n;return { CONTROL_SCHEMA, cgState, stateSet, stateGet, stateToPreset, stateFromPreset, coerceValue, resolveFontFamily };'
+            ? code + (code.includes('function stateToPreset(') ? '' : studioStore) + '\n;return { CONTROL_SCHEMA, cgState, stateSet, stateGet, stateToPreset, stateFromPreset, coerceValue, resolveFontFamily };'
             : code;
         // eslint-disable-next-line no-new-func -- evaluating the template under test
         const result = new Function(exported).call(globalThis);
@@ -145,11 +148,11 @@ function alternateValue(entry: SchemaEntry, seed: number): unknown {
     }
 }
 
-describe('CG advisory: control schema', () => {
+describe.each(['advisory.html', 'advisory_studio.html'])('CG advisory: control schema of %s', (file) => {
     let h: Harness;
 
     beforeAll(() => {
-        h = loadHarness();
+        h = loadHarness(file);
     });
 
     it('describes every entry completely', () => {
@@ -237,7 +240,8 @@ describe('CG advisory: control schema', () => {
     it('keeps every blueprint the operator can pick', () => {
         // Four of the six turned into "frosted" on save, because the schema had
         // a list of its own with other names.
-        const cards = Array.from(document.querySelectorAll('.studio-theme-card')).map((c) => c.getAttribute('data-theme')!);
+        const studio = new DOMParser().parseFromString(studioHtml, 'text/html');
+        const cards = Array.from(studio.querySelectorAll('.studio-theme-card')).map((c) => c.getAttribute('data-theme')!);
         expect(cards).toHaveLength(6);
 
         const look = h.CONTROL_SCHEMA.find((e) => e.key === 'look.theme')!;

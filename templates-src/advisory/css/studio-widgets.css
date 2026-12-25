@@ -35,13 +35,16 @@
       box-shadow: 0 0 8px rgba(56, 189, 248, 0.25);
     }
 
+    /* @onair-begin */
     .station-subtitle-icon {
       display: inline-flex;
       align-items: center;
       justify-content: center;
       flex-shrink: 0;
     }
+    /* @onair-end */
 
+    /* @onair-begin */
     .show-tag-svg {
       width: 18px;
       height: 18px;
@@ -51,6 +54,7 @@
       overflow: visible;
       filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.9));
     }
+    /* @onair-end */
 
     /* Save As Neumorphic Modal Dialog */
     .studio-modal-overlay {
@@ -327,6 +331,7 @@
        Dark only: the studio is an MCR tool and the preview needs a dark
        surround to judge a broadcast overlay against.
        ========================================================================= */
+    /* @onair-begin */
     :root {
       /* Type scale: four sizes, two weights. */
       --ui-text-xs: 11px;
@@ -362,9 +367,11 @@
       --ui-surface: rgba(255, 255, 255, 0.04);
       --ui-surface-hover: rgba(255, 255, 255, 0.08);
     }
+    /* @onair-end */
 
     /* Icon slot. Filled once at boot by hydrateStudioIcons(); sized by the
        SVG itself so an unfilled slot collapses instead of leaving a hole. */
+    /* @onair-begin */
     .cg-i {
       display: inline-flex;
       align-items: center;
@@ -373,6 +380,7 @@
       vertical-align: -0.18em;
       line-height: 0;
     }
+    /* @onair-end */
 
     .cg-i > svg {
       display: block;

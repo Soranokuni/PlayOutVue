@@ -21,7 +21,7 @@ import { buildAdvisoryCgData, NO_ADVISORY_SVGS } from '../advisoryPayload';
  * window.__cgDebug, which only exists when a harness creates it before load.
  */
 
-const templatePath = path.resolve(__dirname, '../../../public/templates/playout/advisory.html');
+const templates = path.resolve(__dirname, '../../../public/templates/playout');
 
 interface CgDebug {
     updates: number;
@@ -65,8 +65,8 @@ function installGsapStub() {
  * Loads the template's markup and evaluates its inline scripts, skipping the
  * DOMContentLoaded init (which would hit the network for the default preset).
  */
-function loadTemplate() {
-    const html = fs.readFileSync(templatePath, 'utf-8');
+function loadTemplate(file: string) {
+    const html = fs.readFileSync(path.join(templates, file), 'utf-8');
 
     const markup = html.replace(/<script[\s\S]*?<\/script>/gi, '');
     const inner = markup
@@ -85,9 +85,10 @@ function loadTemplate() {
     }
 }
 
-describe('CG advisory: on-air runtime', () => {
+// The page CasparCG loads, and the Studio, whose preview promises the same.
+describe.each(['advisory.html', 'advisory_studio.html'])('CG advisory: on-air runtime of %s', (file) => {
     beforeAll(() => {
-        loadTemplate();
+        loadTemplate(file);
     });
 
     it('exposes the CasparCG layer 32 contract', () => {

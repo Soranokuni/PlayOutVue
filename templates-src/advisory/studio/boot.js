@@ -33,34 +33,18 @@
       }
 
       const mode = detectMode();
-      if (mode === 'studio') {
-        document.documentElement.classList.add('studio-mode');
-        document.body.classList.add('studio-mode');
-        document.documentElement.classList.remove('on-air');
-        document.body.classList.remove('on-air');
-        const canvas = document.getElementById('broadcast-canvas');
-        if (canvas && !canvas.classList.contains('bg-dark') && !canvas.classList.contains('bg-bright') && !canvas.classList.contains('bg-movie') && !canvas.classList.contains('bg-checker') && !canvas.classList.contains('bg-transparent')) {
-          canvas.classList.add('bg-dark');
-        }
-      } else {
-        document.documentElement.classList.add('on-air');
-        document.body.classList.add('on-air');
-        document.documentElement.classList.remove('studio-mode');
-        document.body.classList.remove('studio-mode');
+      if (mode === 'on-air') {
+        startOnAir();
+        return;
       }
 
-      if (mode === 'on-air') {
-        // Frame 0 initialization: synchronously apply baked default preset or master standard preset
-        if (typeof BAKED_DEFAULT_PRESET === 'object' && BAKED_DEFAULT_PRESET !== null) {
-          applyPresetPackage(BAKED_DEFAULT_PRESET);
-        } else if (typeof MASTER_STANDARD_PRESETS === 'object' && MASTER_STANDARD_PRESETS['default']) {
-          applyPresetPackage(MASTER_STANDARD_PRESETS['default']);
-        }
-        updateLogoFromControls();
-        updateRatingFromControls();
-        resizeCanvas();
-        buildTimeline();
-        return;
+      document.documentElement.classList.add('studio-mode');
+      document.body.classList.add('studio-mode');
+      document.documentElement.classList.remove('on-air');
+      document.body.classList.remove('on-air');
+      const canvas = document.getElementById('broadcast-canvas');
+      if (canvas && !canvas.classList.contains('bg-dark') && !canvas.classList.contains('bg-bright') && !canvas.classList.contains('bg-movie') && !canvas.classList.contains('bg-checker') && !canvas.classList.contains('bg-transparent')) {
+        canvas.classList.add('bg-dark');
       }
 
       // Fill the chrome icon slots. Studio only: the on-air branch returned

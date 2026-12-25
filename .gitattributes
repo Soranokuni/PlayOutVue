@@ -1,6 +1,7 @@
-# The CG advisory template is assembled from templates-src/advisory/ by
-# scripts/build-advisory.mjs, and the two committed copies must be byte-identical
-# (src/lib/__tests__/templatesParity.test.ts). The build concatenates the parts
+# The CG advisory pages (advisory.html with its twin in src/assets, and
+# advisory_studio.html) are assembled from templates-src/advisory/ by
+# scripts/build-advisory.mjs, and the committed copies must be what it writes
+# (src/lib/__tests__/advisoryBuild.test.ts). The build concatenates the parts
 # verbatim, so a checkout that rewrote their line endings would produce a mixed
 # file. Pin both the sources and the output to CRLF on every platform.
 templates-src/advisory/**  text eol=crlf

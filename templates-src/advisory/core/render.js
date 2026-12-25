@@ -41,7 +41,7 @@
       const squircleGroup = document.getElementById('sitia-squircle-group');
       if (!squircleGroup) return;
 
-      const baseRadius = document.getElementById('sld-logo-radius')?.value || 52;
+      const baseRadius = parseFloat(document.getElementById('sld-logo-radius')?.value || 52);
 
       if (shape === 'circle') {
         squircleGroup.innerHTML = `
@@ -87,8 +87,8 @@
       const textX = parseFloat(document.getElementById('sld-logo-text-x')?.value || 0);
       const textY = parseFloat(document.getElementById('sld-logo-text-y')?.value || 0);
       const textSize = parseFloat(document.getElementById('sld-logo-text-size')?.value || 40);
-      const textCol = document.getElementById('col-logo-text')?.value || '#f7edf9';
-      const textShadowCol = document.getElementById('col-logo-textshadow')?.value || '#200324';
+      const textCol = escapeHtml(document.getElementById('col-logo-text')?.value || '#f7edf9');
+      const textShadowCol = escapeHtml(document.getElementById('col-logo-textshadow')?.value || '#200324');
 
       // Update Live Subtitle Tag next to Logo Bug using robust renderStationSubtitle.
       // Skipped while applyStylingVariables is running: the show tag has just
@@ -97,13 +97,13 @@
       if (!suppressSubtitleRender) renderStationSubtitle(currentShowTag, subtitle);
 
       // Update labels
-      if (document.getElementById('val-logo-size')) document.getElementById('val-logo-size').textContent = size + 'px';
-      if (document.getElementById('val-logo-radius')) document.getElementById('val-logo-radius').textContent = radius + 'px';
-      if (document.getElementById('val-logo-grad-angle')) document.getElementById('val-logo-grad-angle').textContent = angle + '°';
-      if (document.getElementById('val-logo-blur')) document.getElementById('val-logo-blur').textContent = blur + 'px';
-      if (document.getElementById('val-logo-text-x')) document.getElementById('val-logo-text-x').textContent = textX + 'px';
-      if (document.getElementById('val-logo-text-y')) document.getElementById('val-logo-text-y').textContent = textY + 'px';
-      if (document.getElementById('val-logo-text-size')) document.getElementById('val-logo-text-size').textContent = textSize + 'px';
+      setControlLabel('val-logo-size', size + 'px');
+      setControlLabel('val-logo-radius', radius + 'px');
+      setControlLabel('val-logo-grad-angle', angle + '°');
+      setControlLabel('val-logo-blur', blur + 'px');
+      setControlLabel('val-logo-text-x', textX + 'px');
+      setControlLabel('val-logo-text-y', textY + 'px');
+      setControlLabel('val-logo-text-size', textSize + 'px');
 
       // Apply CSS variable
       document.documentElement.style.setProperty('--cg-logo-size', size + 'px');
@@ -326,14 +326,6 @@
       });
     }
 
-    function onBadgeColorPicked(kind) {
-      const target = BADGE_COLOR_TARGETS[kind];
-      const el = target && document.getElementById(target.id);
-      applyBadgeColorOverride(kind, el ? el.value : null);
-      updateRatingFromControls();
-      recordAction('BADGE', kind === 'tint' ? 'Set badge fill tint' : 'Set badge rim stroke');
-    }
-
     function updateRatingFromControls() {
       const size = document.getElementById('sld-rating-size')?.value || 54;
       const cutout = normalizeRatingCutout(document.getElementById('sel-rating-cutout')?.value);
@@ -344,10 +336,10 @@
       const textX = parseFloat(document.getElementById('sld-rating-text-x')?.value || 0);
       const textY = parseFloat(document.getElementById('sld-rating-text-y')?.value || 0);
 
-      document.getElementById('val-rating-size').textContent = size + 'px';
-      document.getElementById('val-rating-font-size').textContent = fontSize + 'px';
-      document.getElementById('val-rating-text-x').textContent = textX + 'px';
-      document.getElementById('val-rating-text-y').textContent = textY + 'px';
+      setControlLabel('val-rating-size', size + 'px');
+      setControlLabel('val-rating-font-size', fontSize + 'px');
+      setControlLabel('val-rating-text-x', textX + 'px');
+      setControlLabel('val-rating-text-y', textY + 'px');
 
       document.documentElement.style.setProperty('--cg-badge-size', size + 'px');
 
@@ -468,20 +460,6 @@
       const txtInput = document.getElementById('txt-custom-advisory');
       if (txtInput) txtInput.value = DEFAULT_RATING_TEXTS[r] || '';
       updateStudioPreview();
-    }
-
-    function applyLegalTextPreset(text) {
-      currentConfig.custom_text = text;
-      const txtInput = document.getElementById('txt-custom-advisory');
-      if (txtInput) txtInput.value = text;
-      updateStudioPreview();
-    }
-
-    function onCustomTextTyped() {
-      const val = document.getElementById('txt-custom-advisory')?.value.trim();
-      currentConfig.custom_text = val || null;
-      buildTimeline();
-      replayTimeline();
     }
 
     let currentStudioDisplayMode = 'combo'; // 'rating' | 'logo' | 'combo'
