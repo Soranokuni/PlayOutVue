@@ -115,6 +115,20 @@ export function nudgeBoundary(
   }
 }
 
+/**
+ * The trim the item came with, in ms from the start of the file. A library
+ * item carries only `inPoint`/`outPoint`, a rundown row both pairs.
+ */
+export function savedTrim(
+  item: { inPoint?: number; outPoint?: number; trim_in_ms?: number; trim_out_ms?: number } | null | undefined,
+  totalDurationMs: number
+): { inMs: number; outMs: number } {
+  return {
+    inMs: item?.trim_in_ms || item?.inPoint || 0,
+    outMs: item?.trim_out_ms || item?.outPoint || totalDurationMs || 0
+  };
+}
+
 export function isTrimDirty(draft: TrimDraft, baseline: { inMs: number; outMs: number }): boolean {
   return draft.inMs !== baseline.inMs || draft.outMs !== baseline.outMs;
 }
