@@ -321,7 +321,12 @@ fn the_same_bytes_are_one_picture_and_an_official_one_stays() {
     let official = bank.put_asset(b"logo", &picture(true, "kit")).unwrap();
     assert!(official.official);
     assert_eq!(bank.put_asset(b"logo", &picture(false, "c.png")).unwrap(), official);
-    for sql in ["UPDATE asset SET mime = 'x'", "UPDATE asset SET official = 0", "DELETE FROM asset"] {
+    for sql in [
+        "UPDATE asset SET mime = 'x'",
+        "UPDATE asset SET official = 0",
+        "DELETE FROM asset",
+        "INSERT OR REPLACE INTO asset SELECT sha256, mime, 7, height, has_alpha, source, 0, bytes_path, created_at FROM asset",
+    ] {
         assert!(bank.with(|conn| Ok(conn.execute(sql, [])?)).unwrap_err().to_string().contains("official"), "{sql}");
     }
     assert_eq!(bank.read_asset(&official.sha256).unwrap(), b"logo");

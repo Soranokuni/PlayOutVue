@@ -55,9 +55,12 @@ impl Desk {
     fn count(&self, table: &str) -> i64 {
         self.bank.with(|conn| Ok(conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?)).unwrap()
     }
+    fn assert_no_rows(&self, why: &str) {
+        assert_eq!([self.count("asset"), self.count("brand_logo"), self.count("brand_version")], [0; 3], "{why}");
+    }
     /// No row and no file is left of an import.
     fn assert_untouched(&self, why: &str) {
-        assert_eq!([self.count("asset"), self.count("brand_logo"), self.count("brand_version")], [0; 3], "{why}");
+        self.assert_no_rows(why);
         assert_eq!(files_in(&self.home.folder().join("assets")), Vec::<PathBuf>::new(), "{why}");
     }
 }
@@ -333,7 +336,10 @@ fn many_imports_do_not_make_a_kit_that_cannot_travel() {
     let one_more = folder("second", most, most + 1);
     assert_eq!(desk.code(&one_more), "kit_too_many");
     assert_eq!((desk.count("asset"), desk.brand().logos.len()), (i64::from(most), MAX_LOGOS));
-    assert_eq!(files_in(&desk.home.folder().join("assets")), files);
+    // A failed import deletes nothing: another Aether may be recording the same picture.
+    let after = files_in(&desk.home.folder().join("assets"));
+    assert!(files.iter().all(|file| after.contains(file)));
+    assert_eq!(after.len(), files.len() + 1);
 
     desk.bank.remove_brand_logo(&desk.brand().logos[0].asset.sha256).unwrap();
     assert_eq!(desk.code(&one_more), "accepted");
@@ -379,13 +385,13 @@ fn a_bank_that_fails_in_the_middle_of_an_import_keeps_nothing_of_it() {
     let holder = hold(&desk.home);
     assert_eq!(desk.code(&folder), "bank_unavailable");
     drop(holder);
-    desk.assert_untouched("locked");
+    desk.assert_no_rows("locked");
 
     // The last thing that an import writes.
     let spoil = "CREATE TRIGGER spoil BEFORE INSERT ON brand_version BEGIN SELECT RAISE(ABORT, 'no'); END;";
     desk.bank.with(|conn| Ok(conn.execute_batch(spoil)?)).unwrap();
     assert_eq!(desk.code(&folder), "bank_unavailable");
-    desk.assert_untouched("late failure");
+    desk.assert_no_rows("late failure");
     desk.bank.with(|conn| Ok(conn.execute_batch("DROP TRIGGER spoil")?)).unwrap();
     assert_eq!(desk.code(&folder), "accepted");
 }

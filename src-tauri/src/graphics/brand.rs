@@ -377,6 +377,7 @@ fn add_logo(tx: &Transaction<'_>, asset: &Asset, about: &KitLogo, describes: boo
 // --- the folder -----------------------------------------------------------------
 
 /// `kit.json`. What a kit written by hand leaves out stays as it is in the bank.
+/// `positions` counts as one: with it, all of them are new.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Kit {

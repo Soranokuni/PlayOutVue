@@ -656,7 +656,8 @@ fn open_checked(file: &Path) -> Result<Connection> {
     }
     use_journal(&conn)?;
     // FULL: what was answered as saved survives a power cut.
-    conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
+    // recursive_triggers: a REPLACE fires the triggers that keep the official pictures.
+    conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON;")?;
     let tx = write(&mut conn)?;
     let there = schema_of(&tx)?;
     if there < STEPS.len() {

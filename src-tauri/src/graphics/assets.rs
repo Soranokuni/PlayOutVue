@@ -1,8 +1,9 @@
 //! Pictures of the bank, kept by the sha256 of their bytes: `assets/<first 2>/<sha256>`, and an
 //! SVG with `.svg` at the end, because the logo is read from there by its path.
 //!
-//! The file is written first and the row after it. A power cut between the two leaves a file
-//! that no row names; the next `put_asset` of the same bytes takes it over.
+//! The file is written first and the row after it. A power cut or a failure between the two leaves
+//! a file that no row names; the next `put_asset` of the same bytes takes it over. Such a file is
+//! never deleted here: another Aether may just be recording it.
 //!
 //! The rows are written here and nowhere else. The triggers of the table refuse every change of
 //! an official one, with the code `official_locked`.
@@ -62,32 +63,18 @@ impl Bank {
         rest: impl FnOnce(&Transaction<'_>, Vec<Asset>) -> Result<T>,
     ) -> Result<T> {
         self.with(|conn| {
-            let mut made = Vec::new();
-            let done = (|| {
-                let mut shas = Vec::new();
-                for (bytes, meta) in pictures {
-                    let sha = sha256(bytes);
-                    let file = self.asset_file(&sha, &meta.mime)?;
-                    if !file.exists() {
-                        made.push(file.clone());
-                    }
-                    write_file(&file, bytes, &sha)?;
-                    shas.push(sha);
-                }
-                let tx = write(conn)?;
-                let recorded = pictures.iter().zip(&shas).map(|((_, meta), sha)| record(&tx, sha, meta));
-                let assets = recorded.collect::<Result<Vec<_>>>()?;
-                let done = rest(&tx, assets)?;
-                tx.commit()?;
-                Ok(done)
-            })();
-            if done.is_err() {
-                // The bank is still locked, so nothing here has taken one of them over.
-                for file in &made {
-                    let _ = std::fs::remove_file(file);
-                }
+            let mut shas = Vec::new();
+            for (bytes, meta) in pictures {
+                let sha = sha256(bytes);
+                write_file(&self.asset_file(&sha, &meta.mime)?, bytes, &sha)?;
+                shas.push(sha);
             }
-            done
+            let tx = write(conn)?;
+            let recorded = pictures.iter().zip(&shas).map(|((_, meta), sha)| record(&tx, sha, meta));
+            let assets = recorded.collect::<Result<Vec<_>>>()?;
+            let done = rest(&tx, assets)?;
+            tx.commit()?;
+            Ok(done)
         })
     }
 
