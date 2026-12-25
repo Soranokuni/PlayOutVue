@@ -386,6 +386,8 @@ export const useSettingsStore = defineStore('settings', {
                 if (NOT_CONFIG.has(key) || value === undefined) continue;
                 updated[key] = value;
             }
+            // A preset without artwork of its own ends the previous one's.
+            if (preset.assets === undefined) delete updated.assets;
 
             // --- the few that need more than copying -----------------------
 
