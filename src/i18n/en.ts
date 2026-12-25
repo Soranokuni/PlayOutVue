@@ -45,6 +45,8 @@ export const en: Record<MessageKey, string> = {
 
   'air.taken': 'On air: {name}',
   'air.replaced': 'It replaced “{name}”.',
+  'air.stillUp': '“{name}” did not come down and may cover it.',
+  'air.stillUpUnknown': 'The previous one did not come down and may cover it.',
   'air.notTaken': 'Did not go on air: {name}',
   'air.lowered': 'Taken off: {name}',
   'air.loweredDetail': 'Logo and rating stayed.',

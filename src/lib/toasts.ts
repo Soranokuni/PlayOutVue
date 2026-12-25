@@ -42,6 +42,8 @@ export interface Toast {
   /** A new toast takes the place of the one with the same subject, and of its action. */
   subject?: string;
   action?: ToastAction;
+  /** Gives the focus a place when the toast goes away with it and the place it came from is gone. */
+  focusAfter?: () => void;
 }
 
 const DEFAULT_TIMEOUT_MS = 4000;
@@ -75,6 +77,7 @@ export interface ToastOptions {
   hint?: string;
   subject?: string;
   action?: ToastAction;
+  focusAfter?: () => void;
   /** Overrides the tone's default lifetime. An Undo needs longer than 4 s. */
   timeoutMs?: number;
 }
@@ -86,10 +89,10 @@ export function showToast(
 ): number {
   const options: ToastOptions =
     typeof detailOrOptions === 'string' ? { detail: detailOrOptions } : detailOrOptions ?? {};
-  const { detail, hint, subject, action, timeoutMs } = options;
+  const { detail, hint, subject, action, focusAfter, timeoutMs } = options;
 
   const id = nextId++;
-  const toast: Toast = { id, tone, message, detail, hint, subject, action };
+  const toast: Toast = { id, tone, message, detail, hint, subject, action, focusAfter };
   const earlier = subject ? toasts.value.find((other) => other.subject === subject) : undefined;
   if (earlier) {
     clearTimeout(timers.get(earlier.id));

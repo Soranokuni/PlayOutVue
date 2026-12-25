@@ -9,6 +9,7 @@ import { setGraphicsBarView } from '../../../composables/graphicsBarControl';
 import { activeModalName, resetShortcutsMountedStateForTesting, useOperatorShortcuts } from '../../../composables/useOperatorShortcuts';
 import { useSettingsStore } from '../../../stores/settings';
 import { useRundownStore } from '../../../stores/rundown';
+import * as graphicsAir from '../../../services/graphicsAir';
 import { updateGraphic } from '../../../services/graphicsBank';
 import { clearToasts, runToastAction, showToast, toasts } from '../../../lib/toasts';
 import { tooltipTextOf } from '../../../lib/tooltip';
@@ -17,12 +18,12 @@ import GraphicsBar from '../GraphicsBar.vue';
 
 enableAutoUnmount(afterEach);
 
-/** As in the app: the keys, and the bar only while it is open. */
+/** As in the app: the keys, the button of the header, and the bar only while it is open. */
 const Screen = defineComponent({
   setup() {
     useOperatorShortcuts();
     const settings = useSettingsStore();
-    return () => h('div', settings.graphicsBarView === 'closed' ? [] : [h(GraphicsBar)]);
+    return () => h('div', [h('button', { class: 'rw-graphics-toggle-btn' }), settings.graphicsBarView === 'closed' ? null : h(GraphicsBar)]);
   },
 });
 
@@ -268,7 +269,9 @@ describe('the graphics bar', () => {
         await settle();
         expect(toasts.value).toHaveLength(1);
         expect(toasts.value[0]).toMatchObject({ tone: 'error', message: 'Η τράπεζα γραφικών δεν διαβάζεται. Ό,τι είναι στον αέρα μένει.' });
-        expect(toasts.value[0]!.detail).toContain('read-only');
+        // The reason is technical, and not in the language of the screen.
+        expect(toasts.value[0]!.detail).toBeUndefined();
+        expect(toasts.value[0]!.hint).toContain('read-only');
         clearToasts();
         screen.unmount();
       }
@@ -387,7 +390,8 @@ describe('the graphics bar', () => {
       await take(1);
       mock.bankReadable(false);
       await settle();
-      expect(screen.get('.gb-problem').text()).toContain('read-only');
+      expect(screen.get('.gb-problem span').text()).toBe('Η τράπεζα γραφικών δεν διαβάζεται. Ό,τι είναι στον αέρα μένει.');
+      expect(tooltipTextOf(screen.get('.gb-problem span').element)).toContain('read-only');
       await screen.get('.gb-chip').trigger('click', { detail: 1 });
       await wait();
       expect(screen.findAll('.gb-chip')).toHaveLength(0);
@@ -400,10 +404,129 @@ describe('the graphics bar', () => {
   it('a take that did not lower the other graphic warns, and both are on air', async () => {
     await open();
     await take(2);
-    mock.stick('The other did not come down.');
+    mock.stick();
     await take(4);
     expect([state(2), state(4)]).toEqual(['on air', 'on air']);
-    expect(toasts.value[0]).toMatchObject({ tone: 'warning', message: 'Στον αέρα: Έκτακτη είδηση', detail: 'The other did not come down.' });
+    expect(toasts.value[0]).toMatchObject({
+      tone: 'warning',
+      message: 'Στον αέρα: Έκτακτη είδηση',
+      detail: '«Άννα Παραδείγματος» δεν κατέβηκε και ίσως το σκεπάζει.',
+      hint: 'Στον αέρα: Έκτακτη είδηση\n«Άννα Παραδείγματος · παρουσίαση» δεν κατέβηκε και ίσως το σκεπάζει.',
+    });
+
+    // The same from an undo, in the other language.
+    useSettingsStore().locale = 'en';
+    await key('Digit0');
+    await take(4);
+    await click(4);
+    await wait();
+    const lowered = toasts.value[0]!.action!;
+    vi.spyOn(graphicsAir, 'takeGraphic').mockResolvedValueOnce({ graphic: { id: 'x', name: 'Breaking' } as any, replaced: [], stillUp: { layer: 36, graphic: null } });
+    lowered.run();
+    await settle();
+    expect(toasts.value[0]).toMatchObject({ tone: 'warning', message: 'On air: Breaking', detail: 'The previous one did not come down and may cover it.' });
+    vi.restoreAllMocks();
+  });
+
+  describe('the focus', () => {
+    const header = () => screen.get('.rw-graphics-toggle-btn').element as HTMLElement;
+    const focused = () => document.activeElement as HTMLElement;
+    const toastButton = (kind: 'action' | 'dismiss') => document.querySelector<HTMLElement>(`.toast-${kind}`)!;
+
+    it('goes to the button of the header when the bar closes with it', async () => {
+      await open();
+      (card(2).element as HTMLElement).focus();
+      await key('KeyG');
+      expect(focused()).toBe(header());
+      // The key that closed it, still down, does not open it again.
+      expect((await key('Enter', { key: 'Enter', ctrlKey: false, repeat: true }, focused())).defaultPrevented).toBe(true);
+      await key('KeyG');
+      await settle();
+      const close = screen.get('.gb-close');
+      (close.element as HTMLElement).focus();
+      await close.trigger('click', { detail: 0 });
+      await settle();
+      expect(useSettingsStore().graphicsBarView).toBe('closed');
+      expect(focused()).toBe(header());
+    });
+
+    it('stays where it is when the bar closes without it', async () => {
+      await open();
+      const elsewhere = document.createElement('button');
+      document.body.append(elsewhere);
+      elsewhere.focus();
+      await key('KeyG');
+      expect(focused()).toBe(elsewhere);
+      elsewhere.remove();
+      await key('KeyG');
+      await key('KeyG');
+      expect(focused()).toBe(document.body);
+    });
+
+    it('goes back to where it was after Undo, after Dismiss, when the time is up and when another message comes', async () => {
+      await open();
+      mount(ToastHost, { attachTo: document.body });
+      const from = card(1).element as HTMLElement;
+      const ways: Array<[string, () => unknown]> = [
+        ['undo', () => toastButton('action').dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }))],
+        ['dismiss', () => toastButton('dismiss').click()],
+        ['time', () => wait(9000)],
+        ['another', () => showToast('x', 'info', { subject: 'graphic' })],
+      ];
+      for (const [way, leave] of ways) {
+        await take(2);
+        from.focus();
+        toastButton('action').focus();
+        // The window goes away and comes back.
+        toastButton('action').dispatchEvent(new FocusEvent('focusin', { bubbles: true, relatedTarget: null }));
+        await leave();
+        await settle();
+        expect(focused(), way).toBe(from);
+        // A held Enter does not go on to it.
+        expect((await key('Enter', { key: 'Enter', ctrlKey: false, repeat: true }, from)).defaultPrevented, way).toBe(true);
+        window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter' }));
+        expect((await key('Enter', { key: 'Enter', ctrlKey: false, repeat: true }, from)).defaultPrevented, way).toBe(false);
+        clearToasts();
+        await key('Digit0');
+        await wait();
+      }
+    });
+
+    it('goes to the button of the header when that place is gone, and not for a message about something else', async () => {
+      await open();
+      mount(ToastHost, { attachTo: document.body });
+      await take(2);
+      (card(1).element as HTMLElement).focus();
+      toastButton('dismiss').focus();
+      await key('KeyG', {}, document.body);
+      expect(focused()).toBe(toastButton('dismiss'));
+      toastButton('dismiss').click();
+      await settle();
+      expect(focused()).toBe(header());
+
+      const other = document.createElement('button');
+      document.body.append(other);
+      other.focus();
+      showToast('Other', 'info');
+      await settle();
+      toastButton('dismiss').focus();
+      other.remove();
+      toastButton('dismiss').click();
+      await settle();
+      expect(focused()).not.toBe(header());
+    });
+
+    it('does not move when a message goes without it', async () => {
+      await open();
+      mount(ToastHost, { attachTo: document.body });
+      await take(2);
+      const search = screen.get<HTMLInputElement>('.gb-search').element;
+      toastButton('dismiss').focus();
+      search.focus();
+      await wait(9000);
+      expect(toasts.value).toHaveLength(0);
+      expect(focused()).toBe(search);
+    });
   });
 
   describe('the messages', () => {

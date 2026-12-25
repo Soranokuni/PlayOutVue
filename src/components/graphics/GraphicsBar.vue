@@ -7,7 +7,7 @@ import type { Graphic } from '../../services/graphicsBank';
 import { graphicLayerOf, nameOnScreen } from '../../lib/graphicsAir';
 import { vTooltip } from '../../lib/tooltip';
 import { useGraphicsBar } from '../../composables/useGraphicsBar';
-import { setGraphicsBarView } from '../../composables/graphicsBarControl';
+import { focusGraphicsButton, setGraphicsBarView } from '../../composables/graphicsBarControl';
 import { t, type MessageKey } from '../../i18n';
 import AppIcon from '../ui/AppIcon.vue';
 import BaseButton from '../ui/BaseButton.vue';
@@ -146,7 +146,10 @@ onMounted(() => {
   tabsObserver.observe(row);
   tabsObserver.observe(row.firstElementChild!);
 });
-onBeforeUnmount(() => tabsObserver?.disconnect());
+onBeforeUnmount(() => {
+  tabsObserver?.disconnect();
+  if (bar.value?.contains(document.activeElement)) focusGraphicsButton();
+});
 
 // A chip that goes away with the focus gives it to the next one, or to the button that closes the bar.
 watch(onAir, async (now, before) => {
@@ -220,7 +223,7 @@ const onSaved = (graphic: Graphic) => {
 
     <div v-if="bankProblem" class="gb-cards gb-problem" role="alert">
       <AppIcon name="alert" />
-      <span v-tooltip="{ text: bankProblem }">{{ t('bar.bankProblem') }} <small>{{ bankProblem }}</small></span>
+      <span v-tooltip="{ text: bankProblem }">{{ t('bar.bankProblem') }}</span>
       <BaseButton size="sm" icon="refresh" @click="load">{{ t('common.retry') }}</BaseButton>
     </div>
 
@@ -555,13 +558,6 @@ const onSaved = (graphic: Graphic) => {
 .gb-problem span {
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.gb-problem small {
-  color: var(--text-secondary);
-  font-size: var(--fs-xs);
 }
 
 /* Names only: one row of buttons. The picture shows above the bar, for the armed one. */

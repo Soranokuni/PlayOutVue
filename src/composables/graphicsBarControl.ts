@@ -1,5 +1,6 @@
 import { useSettingsStore } from '../stores/settings';
 import type { FavoriteNumber } from '../services/graphicsBank';
+import { moveFocus } from '../lib/moveFocus';
 
 /**
  * What the header button, the shortcuts and Settings need of the graphics bar without loading it.
@@ -35,6 +36,9 @@ export function pressFavorite(number: FavoriteNumber): void {
   const settings = useSettingsStore();
   if (settings.graphicsBarView === 'closed') setGraphicsBarView(settings.graphicsBarOpensWith);
 }
+
+/** The button that opens the bar takes the focus of what goes away. */
+export const focusGraphicsButton = () => moveFocus(document.querySelector<HTMLElement>('.rw-graphics-toggle-btn'));
 
 export const disarmGraphic = (): boolean => bar?.disarm() ?? false;
 

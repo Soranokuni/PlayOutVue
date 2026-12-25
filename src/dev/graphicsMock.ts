@@ -40,7 +40,7 @@ let ids = 0;
 let isBankBroken = false;
 let isEngineAway = false;
 let nextFailure = '';
-let stuck = '';
+let isStuck = false;
 let airDelay = 0;
 /** Every command that the page sent, for a look at what a click does. */
 export const calls: string[] = [];
@@ -113,9 +113,11 @@ const commands: Record<string, (args: any) => unknown> = {
     const found = bank.find((graphic) => graphic.id === id);
     const layer = found && graphicLayerOf(found.kind);
     if (!layer) throw 'There is no such graphic.';
-    const warning = stuck || null;
-    stuck = '';
-    const replaced = onAir.filter((graphic) => (warning ? graphic.layer === layer : isSamePlace(graphic.layer, layer)));
+    const inPlace = onAir.filter((graphic) => isSamePlace(graphic.layer, layer));
+    const beside = isStuck ? inPlace.find((graphic) => graphic.layer !== layer) : undefined;
+    isStuck = false;
+    const stillUp = beside ? { layer: beside.layer, graphic: beside } : null;
+    const replaced = inPlace.filter((graphic) => graphic !== beside);
     const graphic: AirGraphic = {
       layer,
       id,
@@ -128,7 +130,7 @@ const commands: Record<string, (args: any) => unknown> = {
     };
     onAir = [...onAir.filter((other) => !replaced.includes(other)), graphic];
     heard();
-    return { graphic, replaced, warning };
+    return { graphic, replaced, stillUp };
   },
   graphics_down: ({ layer }) => {
     order();
@@ -157,7 +159,8 @@ const order = () => {
 export function start() {
   bank = [];
   onAir = [];
-  nextFailure = stuck = '';
+  nextFailure = '';
+  isStuck = false;
   airDelay = 0;
   isBankBroken = false;
   ROWS.forEach((row, i) => add(row, i < 4 ? ((i + 1) as 1 | 2 | 3 | 4) : null));
@@ -194,8 +197,8 @@ export function fail(why = 'CasparCG refused the graphic (code 500).') {
 }
 
 /** The next take is on air, but does not lower what is on the other layer of its place. */
-export function stick(why = 'The other graphic did not come down and may cover it. CasparCG did not answer: timeout') {
-  stuck = why;
+export function stick() {
+  isStuck = true;
 }
 
 /** The answer to what is on air comes this much later, as from a busy PC. */

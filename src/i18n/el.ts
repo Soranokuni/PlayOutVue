@@ -48,6 +48,8 @@ export const el = {
 
   'air.taken': 'Στον αέρα: {name}',
   'air.replaced': 'Αντικατέστησε το «{name}».',
+  'air.stillUp': '«{name}» δεν κατέβηκε και ίσως το σκεπάζει.',
+  'air.stillUpUnknown': 'Το προηγούμενο δεν κατέβηκε και ίσως το σκεπάζει.',
   'air.notTaken': 'Δεν βγήκε στον αέρα: {name}',
   'air.lowered': 'Κατέβηκε: {name}',
   'air.loweredDetail': 'Λογότυπο και σήμα έμειναν.',

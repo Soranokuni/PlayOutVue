@@ -11,8 +11,8 @@ export interface TakenGraphic {
   graphic: AirGraphic;
   /** What it took the place of, on its layer or on the other one of the same place; also an other version of itself. */
   replaced: AirGraphic[];
-  /** It is on air, but what it should have lowered may still be up too: why. */
-  warning: string | null;
+  /** It is on air, but this did not come down and may cover it. Without `graphic` nobody knows what it is. */
+  stillUp: { layer: GraphicLayer; graphic: AirGraphic | null } | null;
 }
 
 /** Without a `version`, the current one. */

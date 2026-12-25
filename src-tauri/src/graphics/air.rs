@@ -11,6 +11,7 @@ use crate::caspar_layers::{CasparLayer, PROGRAM_CHANNEL};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
@@ -23,6 +24,8 @@ const LAYERS: [u16; 3] = [CasparLayer::Titles.layer(), CasparLayer::Breaking.lay
 const SAME_PLACE: [u16; 2] = [CasparLayer::Titles.layer(), CasparLayer::Breaking.layer()];
 /// A graphic leaves in 0.4 s; after this its page goes too.
 const LEAVE_TIME: Duration = Duration::from_millis(600);
+/// After these a layer that `INFO` did not tell about is asked again. Then the next connect asks.
+const ASK_AGAIN: [Duration; 3] = [Duration::from_millis(500), Duration::from_secs(1), Duration::from_secs(2)];
 /// The page makes a long text fit. This only keeps the command short.
 const MAX_TEXT_CHARS: usize = 300;
 const MAX_REQUESTER_CHARS: usize = 60;
@@ -52,14 +55,23 @@ pub struct Shown {
     pub data: Value,
 }
 
+/// What a take should have lowered, and may still be up over it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StillUp {
+    pub layer: u16,
+    /// `None`: nobody knows what it is, only that something may be there.
+    pub graphic: Option<AirGraphic>,
+}
+
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Taken {
     pub graphic: AirGraphic,
     /// What it took the place of, on its own layer and on the other one of the same place. Not the
     /// same version of itself.
     pub replaced: Vec<AirGraphic>,
-    /// It is on air, but what it should have lowered may still be up too: why.
-    pub warning: Option<String>,
+    /// It is on air, but this did not come down. The log says why.
+    pub still_up: Option<StillUp>,
 }
 
 /// What the graphics need from outside. The tests have an engine of their own.
@@ -71,12 +83,16 @@ pub(super) trait Station: Clone + Send + Sync + 'static {
     fn log(&self, entry: OnAirEntry);
     /// `kept` goes to the checkpoint, `on_air` to the screens.
     fn changed(&self, kept: Vec<Shown>, on_air: Vec<AirGraphic>);
+    fn wait(&self, time: Duration) -> impl Future<Output = ()> + Send {
+        tokio::time::sleep(time)
+    }
 }
 
 #[derive(Default, Clone, PartialEq)]
 struct Slot {
     up: Option<Shown>,
-    /// The engine has it. `false`: from before a restart, until the engine has been asked.
+    /// The engine has it. `false`: not known yet, or the engine refused to take it back. The next
+    /// connect or deploy tries again.
     confirmed: bool,
     /// The reply to a command was lost: the layer may have something else than `up`.
     doubt: bool,
@@ -114,13 +130,14 @@ enum Found {
     Empty,
     Ours,
     Other,
-    Unknown,
 }
 
 #[derive(Default)]
 struct Inner {
     turn: tokio::sync::Mutex<()>,
     slots: parking_lot::Mutex<[Slot; 3]>,
+    /// How many times `reconcile` was called: a newer one ends the one that still asks.
+    checks: AtomicU64,
 }
 
 #[derive(Clone, Default)]
@@ -215,18 +232,18 @@ impl Air {
             log(station, &graphic, if before.is_some() { "replace" } else { "take" }, &graphic.requested_by);
         }
         let mut replaced: Vec<_> = before.filter(|_| !is_same).into_iter().collect();
-        let mut warning = None;
+        let mut still_up = None;
         if let Some(other) = other {
             match self.lower(station, other, false, &graphic.requested_by).await {
                 Ok(lowered) => replaced.extend(lowered),
                 Err(why) => {
-                    let what = beside.map_or_else(|| format!("What was on layer {other}"), |up| up.name);
-                    log::warn!("[Graphics] '{what}' did not come down for '{}': {why}", graphic.name);
-                    warning = Some(format!("{what} did not come down and may cover it. {why}"));
+                    let what = beside.as_ref().map_or("something", |up| &up.name);
+                    log::warn!("[Graphics] '{what}' on layer {other} did not come down for '{}': {why}", graphic.name);
+                    still_up = Some(StillUp { layer: other, graphic: beside });
                 }
             }
         }
-        Ok(Taken { graphic, replaced, warning })
+        Ok(Taken { graphic, replaced, still_up })
     }
 
     pub async fn down<S: Station>(&self, station: &S, layer: u16) -> Result<Option<AirGraphic>, String> {
@@ -259,15 +276,16 @@ impl Air {
             return Ok(None);
         }
         // A refusal means that there is nothing on the layer.
-        let lost = match order(station, cg_stop_cmd(PROGRAM_CHANNEL, layer, 1)).await {
-            Ok(()) | Err(Failure::Refused(_)) => None,
-            Err(failure) => Some(failure.why()),
+        let (was_there, lost) = match order(station, cg_stop_cmd(PROGRAM_CHANNEL, layer, 1)).await {
+            Ok(()) => (true, None),
+            Err(Failure::Refused(_)) => (false, None),
+            Err(failure) => (false, Some(failure.why())),
         };
         if let Some(why) = lost.as_ref().filter(|_| !is_stop) {
             self.set(station, layer, Slot { doubt: true, ..slot });
             return Err(why.clone());
         }
-        let graphic = slot.on_air().map(|shown| shown.graphic.clone());
+        let graphic = slot.up.as_ref().filter(|_| slot.confirmed || was_there).map(|shown| shown.graphic.clone());
         self.set(station, layer, Slot { up: None, confirmed: false, doubt: lost.is_some(), loads: slot.loads });
         if let Some(graphic) = &graphic {
             log(station, graphic, "down", requested_by);
@@ -298,27 +316,59 @@ impl Air {
 
     /// After a connect and after a deploy: makes the engine and this record agree. An engine that
     /// started again gets what was up; one that kept running has it, and gets nothing. Of two in the
-    /// same place only the one taken last stays.
+    /// same place only the one taken last stays. A layer that the engine does not tell about is asked
+    /// again for a few seconds, and meanwhile nobody says that its graphic is on air.
     pub async fn reconcile<S: Station>(&self, station: &S) {
-        let _turn = self.0.turn.lock().await;
+        let mine = self.0.checks.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut open = LAYERS.map(|layer| (layer, None)).to_vec();
+        let mut pauses = ASK_AGAIN.into_iter();
+        loop {
+            {
+                let _turn = self.0.turn.lock().await;
+                if self.0.checks.load(Ordering::SeqCst) != mine {
+                    return;
+                }
+                // After a take or a down the layer is known.
+                open.retain(|(layer, left): &(u16, Option<Slot>)| left.as_ref().is_none_or(|left| *left == self.slot(*layer)));
+                open = self.check(station, open.iter().map(|(layer, _)| *layer).collect()).await;
+            }
+            if open.is_empty() {
+                return;
+            }
+            let Some(pause) = pauses.next() else {
+                log::warn!("[Graphics] CasparCG did not say what is on layers {:?}", open.iter().map(|(layer, _)| layer).collect::<Vec<_>>());
+                return;
+            };
+            station.wait(pause).await;
+        }
+    }
+
+    /// Only with the turn. Returns the layers that are still not known, and how it left them.
+    async fn check<S: Station>(&self, station: &S, layers: Vec<u16>) -> Vec<(u16, Option<Slot>)> {
+        let mut unknown = Vec::new();
         let look = station.look().await;
         let beaten = {
             let [title, breaking] = SAME_PLACE.map(|layer| self.slot(layer).up.map(|shown| shown.graphic));
             title.zip(breaking).map(|(title, breaking)| if title.since > breaking.since { breaking.layer } else { title.layer })
         };
-        for layer in LAYERS {
+        for layer in layers {
             let found = match station.send(format!("INFO {PROGRAM_CHANNEL}-{layer}")).await {
                 Ok(reply) if reply.is_ok() => find_on_layer(&reply.body, layer),
-                Ok(reply) if reply.code == 404 => Found::Empty,
-                _ => Found::Unknown,
+                Ok(reply) if reply.code == 404 => Some(Found::Empty),
+                _ => None,
             };
             let slot = self.slot(layer);
+            let Some(found) = found else {
+                let slot = Slot { confirmed: false, ..slot };
+                self.set(station, layer, slot.clone());
+                unknown.push((layer, Some(slot)));
+                continue;
+            };
             let Some(up) = slot.up.clone() else {
                 match found {
                     // Of a take whose reply was lost, or from before a STOP. No screen shows it.
                     Found::Ours => self.clear(station, layer).await,
                     Found::Empty | Found::Other => self.set(station, layer, Slot { doubt: false, ..slot }),
-                    Found::Unknown => {}
                 }
                 continue;
             };
@@ -332,7 +382,6 @@ impl Air {
                     Found::Empty | Found::Other => {
                         self.set(station, layer, Slot { up: None, confirmed: false, doubt: false, loads: slot.loads });
                     }
-                    Found::Unknown => {}
                 }
                 continue;
             }
@@ -340,7 +389,6 @@ impl Air {
             data["look"] = look_for(look.as_ref());
             let now = Shown { data, ..up.clone() };
             match found {
-                Found::Unknown => {}
                 Found::Ours if !slot.doubt => {
                     // The badge may have moved to where the graphic is.
                     let moved = now.data != up.data
@@ -350,11 +398,11 @@ impl Air {
                 Found::Ours | Found::Empty => {
                     let next = match add(station, layer, &now.data).await {
                         Ok(()) => Slot { up: Some(now), confirmed: true, doubt: false, loads: slot.loads + 1 },
-                        Err(Failure::Unreachable(_)) => Slot { confirmed: false, ..slot },
                         Err(Failure::Lost(_)) => Slot { confirmed: false, doubt: true, ..slot },
-                        Err(Failure::Refused(why)) => {
+                        // Also when it is refused: the next deploy may bring the page that is missing.
+                        Err(Failure::Unreachable(why) | Failure::Refused(why)) => {
                             log::warn!("[Graphics] '{}' did not come back on layer {layer}: {why}", up.graphic.name);
-                            Slot { up: None, confirmed: false, ..slot }
+                            Slot { confirmed: false, ..slot }
                         }
                     };
                     self.set(station, layer, next);
@@ -365,6 +413,7 @@ impl Air {
                 }
             }
         }
+        unknown
     }
 }
 
@@ -408,8 +457,8 @@ async fn add<S: Station>(station: &S, layer: u16, data: &Value) -> Result<(), Fa
 }
 
 /// What `INFO` says about one layer. CasparCG 2.5 answers with the whole channel, whatever layer
-/// was asked; `layerAnswer` in `graphicsLayers.ts` makes the same cut.
-fn find_on_layer(info: &str, layer: u16) -> Found {
+/// was asked; `layerAnswer` in `graphicsLayers.ts` makes the same cut. `None`: it does not tell.
+fn find_on_layer(info: &str, layer: u16) -> Option<Found> {
     fn inside<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
         let start = text.find(&format!("<{tag}>"))? + tag.len() + 2;
         let len = text[start..].find(&format!("</{tag}>"))?;
@@ -417,26 +466,30 @@ fn find_on_layer(info: &str, layer: u16) -> Found {
     }
     let text = info.to_ascii_lowercase();
     let own = if text.contains("<channel>") {
+        // Cut off on the way: what is missing is not empty.
+        if !text.contains("</channel>") {
+            return None;
+        }
         match inside(&text, &format!("layer_{layer}")).and_then(|own| inside(own, "foreground")) {
             Some(own) => own,
             // A cleared layer has no part of its own.
-            None => return Found::Empty,
+            None => return Some(Found::Empty),
         }
     } else {
         inside(&text, "foreground").unwrap_or(&text)
     };
     if own.contains("<producer/>") {
-        return Found::Empty;
+        return Some(Found::Empty);
     }
-    let Some(producer) = inside(own, "producer").map(str::trim) else { return Found::Unknown };
+    let producer = inside(own, "producer")?.trim();
     if producer.is_empty() || producer.contains("empty") {
-        return Found::Empty;
+        return Some(Found::Empty);
     }
     let path = own.replace("%5c", "/").replace("%2f", "/").replace('\\', "/");
     if producer.contains("html") && path.contains(&format!("{TEMPLATE}.html")) {
-        Found::Ours
+        Some(Found::Ours)
     } else {
-        Found::Other
+        Some(Found::Other)
     }
 }
 
@@ -562,16 +615,23 @@ mod info_tests {
             layer(36, &page("file://C:/t/playout/overlay.html")),
             layer(37, "<producer>empty</producer>"),
         );
-        assert_eq!(find_on_layer(&channel, 32), Found::Other);
-        assert_eq!(find_on_layer(&channel, 36), Found::Ours);
+        assert_eq!(find_on_layer(&channel, 32), Some(Found::Other));
+        assert_eq!(find_on_layer(&channel, 36), Some(Found::Ours));
         for empty in [37, 38, 3, 6] {
-            assert_eq!(find_on_layer(&channel, empty), Found::Empty, "{empty}");
+            assert_eq!(find_on_layer(&channel, empty), Some(Found::Empty), "{empty}");
         }
         // An answer about one layer only.
-        assert_eq!(find_on_layer(&page("C:\\t\\Playout%5cOverlay.html"), 36), Found::Ours);
-        assert_eq!(find_on_layer("<foreground><producer><type>empty-producer</type></producer></foreground>", 36), Found::Empty);
-        assert_eq!(find_on_layer("<producer/>", 36), Found::Empty);
-        assert_eq!(find_on_layer("<producer>image</producer>", 36), Found::Other);
-        assert_eq!(find_on_layer("201 INFO OK", 36), Found::Unknown);
+        assert_eq!(find_on_layer(&page("C:\\t\\Playout%5cOverlay.html"), 36), Some(Found::Ours));
+        assert_eq!(find_on_layer("<foreground><producer><type>empty-producer</type></producer></foreground>", 36), Some(Found::Empty));
+        assert_eq!(find_on_layer("<producer/>", 36), Some(Found::Empty));
+        assert_eq!(find_on_layer("<producer>image</producer>", 36), Some(Found::Other));
+        assert_eq!(find_on_layer("201 INFO OK", 36), None);
+        // Cut off, wherever that is.
+        let start = channel.find("<channel>").unwrap() + "<channel>".len();
+        for end in (start..channel.len()).filter(|end| channel.is_char_boundary(*end)) {
+            for asked in [36, 38] {
+                assert_eq!(find_on_layer(&channel[..end], asked), None, "{asked} of {}", &channel[..end]);
+            }
+        }
     }
 }

@@ -500,7 +500,7 @@ watch(
 );
 
 const stopPlayback = async () => {
-  await getActivePlayoutService().stop();
+  await getActivePlayoutService().stop({ lowerGraphics: true });
   store.clearOnAirState();
 };
 

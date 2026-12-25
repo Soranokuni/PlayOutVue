@@ -140,7 +140,7 @@ The graphics lines (section 7) are also covered by `npx vitest run --config vite
 - [ ] G7 Crawl on layer 33: start, stop, change the text on air. **[air]**
 - [ ] G8 With `Keep the station ID bug on air` off, Stop also takes the logo off (layer 30).
 - [ ] G9 Graphics bar (`Graphics` beside `Ticker`), closed until opened: names, or pictures drawn as on air. Favourites, folders, search. The first click arms for 6 s and says what it replaces, the second takes, a click on one that is on air takes it off. Enter and Space only arm. Undo in the message, with the mouse. **[air]**
-- [ ] G10 Three layers, one graphic on each: titles and next up 36, breaking 37, corner 38. Titles and breaking share one place in the picture: when one goes up, the other comes down, and undo brings it back. The corner graphic stands under the rating strip. Stop takes all three off; a cut to the next row does not. **[air]**
+- [ ] G10 Three layers, one graphic on each: titles and next up 36, breaking 37, corner 38. Titles and breaking share one place in the picture: when one goes up, the other comes down, and undo brings it back. The corner graphic stands under the rating strip. Only the operator takes them off, also with Stop or Disconnect; the next row, a row of another playlist and the end of the rundown do not. **[air]**
 - [ ] G11 What was on the three layers comes back once after CasparCG or Aether starts again; of a title and breaking news only the one taken last. **[air]**
 - [ ] G12 New graphic from the bar: kind, two lines, colour, folder, favourite, live picture, a warning for a colour that is hard to read on. It goes to the bank, not on air.
 

@@ -1,8 +1,9 @@
-import { graphicsOnAir, lowerAllGraphics, lowerGraphic, takeGraphic } from '../services/graphicsAir';
+import { graphicsOnAir, lowerAllGraphics, lowerGraphic, takeGraphic, type TakenGraphic } from '../services/graphicsAir';
 import { isSamePlace, nameOnScreen, type AirGraphic } from '../lib/graphicsAir';
 import { rawErrorText } from '../lib/describeError';
 import { showToast, type ToastOptions, type ToastTone } from '../lib/toasts';
 import { t, tn } from '../i18n';
+import { focusGraphicsButton } from './graphicsBarControl';
 
 /**
  * The orders of the graphics bar, each with a toast: what happened and its undo, or why it did not
@@ -12,7 +13,7 @@ const UNDO_MS = 9000;
 
 /** One message about a graphic at a time: the next one takes its place, and its undo goes too. */
 export const sayAboutGraphic = (message: string, tone: ToastTone, options: Omit<ToastOptions, 'subject'> = {}) =>
-  showToast(message, tone, { ...options, subject: 'graphic' });
+  showToast(message, tone, { ...options, subject: 'graphic', focusAfter: focusGraphicsButton });
 
 const failed = (message: string, error: unknown, hint?: string) => {
   sayAboutGraphic(message, 'error', { detail: rawErrorText(error), hint });
@@ -31,10 +32,21 @@ const undo = (run: () => Promise<boolean>) => async () => {
 const lastOfEachPlace = (graphics: AirGraphic[]) =>
   graphics.filter((graphic) => !graphics.some((other) => isSamePlace(other.layer, graphic.layer) && other.since > graphic.since));
 
+/** What did not come down. Its reason is in the log. */
+const saysStillUp = (stillUp: TakenGraphic['stillUp'], nameOf: (graphic: AirGraphic) => string) => {
+  if (!stillUp) return '';
+  return stillUp.graphic ? t('air.stillUp', { name: nameOf(stillUp.graphic) }) : t('air.stillUpUnknown');
+};
+
 const bringBack = async (graphics: AirGraphic[]) => {
   for (const { id, version } of graphics) {
-    const { graphic, warning } = await takeGraphic(id, version);
-    if (warning) sayAboutGraphic(t('air.taken', { name: nameOnScreen(graphic, []) }), 'warning', { detail: warning, hint: graphic.name });
+    const { graphic, stillUp } = await takeGraphic(id, version);
+    if (!stillUp) continue;
+    const others = stillUp.graphic ? [graphic, stillUp.graphic] : [graphic];
+    sayAboutGraphic(t('air.taken', { name: nameOnScreen(graphic, others) }), 'warning', {
+      detail: saysStillUp(stillUp, (up) => nameOnScreen(up, others)),
+      hint: [graphic.name, saysStillUp(stillUp, (up) => up.name)].join('\n'),
+    });
   }
 };
 
@@ -62,13 +74,18 @@ type Named = Pick<AirGraphic, 'id' | 'name'>;
 /** `onAir` is what the operator sees on air, to tell apart names that begin the same. */
 export async function takeToAir(id: string, version: number, name: string, onAir: Named[]): Promise<void> {
   try {
-    const { graphic, replaced, warning } = await takeGraphic(id, version);
-    const others = [graphic, ...replaced, ...onAir];
+    const { graphic, replaced, stillUp } = await takeGraphic(id, version);
+    const others = [graphic, ...replaced, ...onAir, ...(stillUp?.graphic ? [stillUp.graphic] : [])];
     const names = replaced.map((one) => nameOnScreen(one, others)).join(', ');
-    const lines = [names && t('air.replaced', { name: names }), warning].filter(Boolean);
-    sayAboutGraphic(t('air.taken', { name: nameOnScreen(graphic, others) }), warning ? 'warning' : 'success', {
-      detail: lines.join(' ') || undefined,
-      hint: [t('air.taken', { name: graphic.name }), ...replaced.map((one) => t('air.replaced', { name: one.name }))].join('\n'),
+    const stuck = saysStillUp(stillUp, (up) => nameOnScreen(up, others));
+    sayAboutGraphic(t('air.taken', { name: nameOnScreen(graphic, others) }), stillUp ? 'warning' : 'success', {
+      // Two lines: with a warning, what it replaced is only in the hint.
+      detail: stuck || (names && t('air.replaced', { name: names })) || undefined,
+      hint: [
+        t('air.taken', { name: graphic.name }),
+        ...replaced.map((one) => t('air.replaced', { name: one.name })),
+        saysStillUp(stillUp, (up) => up.name),
+      ].filter(Boolean).join('\n'),
       timeoutMs: UNDO_MS,
       // Only this one puts something on air again.
       action: { label: t('common.undo'), run: undoTake(graphic, replaced), pointerOnly: replaced.length > 0 },

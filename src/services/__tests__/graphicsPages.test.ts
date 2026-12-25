@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { readFileSync } from 'node:fs';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 /**
@@ -306,7 +307,8 @@ async function take(id: string, items = show()) {
     if (engine.mode === 'fork' && engine.foreground) event('onair', engine.foreground, 'take');
     await pass(engine.mode === 'stock' ? 2500 : 50);
 }
-const stop = async () => { await aether.casparPlayoutService.stop(); };
+/** As the STOP button. */
+const stop = async () => { await aether.casparPlayoutService.stop({ lowerGraphics: true }); };
 /** What went to the engine since the last look at it, graphics and playout alike. */
 const sent = () => engine.log.splice(0);
 const clean = () => { sent(); engine.screens = []; };
@@ -1598,5 +1600,76 @@ describe('the graphics of the bar, which Rust keeps', () => {
         await start({ connect: false });
         await stop();
         expect(engine.bar).toEqual([DOWN]);
+    });
+
+    describe.each(['fork', 'stock'] as const)('stay when a playback ends without the operator: %s mode', (mode) => {
+        const endOfClip = () => aether.advanceNext(true, aether.__forkTestHooks.state().currentKey);
+        const atRest = () => pass(mode === 'stock' ? 5000 : 500);
+        beforeEach(async () => {
+            engine.mode = mode;
+            await start();
+            settings.updateSettings({ forkFillOnDry: false });
+            await take('a');
+            engine.bar = [];
+            clean();
+        });
+        /** The playback stopped as ever, and nothing named the layers of the bar. */
+        const isOnlyThePlaybackGone = () => {
+            const all = JSON.stringify([sent(), [...engine.lines.values()]]);
+            expect(all).toContain('CLEAR 1-10');
+            expect(all).toContain('CLEAR 33');
+            expect(all).not.toMatch(/\b1?-?3[678]\b/);
+            expect(engine.bar).toEqual([]);
+        };
+
+        it('a row of another playlist is played', async () => {
+            store.setPlaylistOnAir(store.playlists[0].id, 0);
+            store.createPlaylist();
+            store.playlists[1].items = [row('z', '12', 'news')];
+            const playing = store.playFromIndex(0);
+            await atRest();
+            await playing;
+            await atRest();
+            expect(store.onAirPlaylistId).toBe(store.playlists[1].id);
+            expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
+            isOnlyThePlaybackGone();
+        });
+
+        it('the rundown ends', async () => {
+            await take('d');
+            clean();
+            const ending = endOfClip();
+            await atRest();
+            await ending;
+            expect(aether.isCasparPlaying.value).toBe(false);
+            isOnlyThePlaybackGone();
+        });
+
+        it('the last row is in error', async () => {
+            const last = [row('a'), row('b', 'none', 'none', { ingestorStatus: 'error' })];
+            await take('a', last);
+            clean();
+            const ending = endOfClip();
+            await atRest();
+            await ending;
+            expect(aether.isCasparPlaying.value).toBe(false);
+            isOnlyThePlaybackGone();
+        });
+
+        it('but come down with Disconnect', async () => {
+            const leaving = aether.casparPlayoutService.disconnect();
+            await atRest();
+            await leaving;
+            expect(engine.bar).toEqual([DOWN]);
+        });
+    });
+
+    it('come down only from the two STOP buttons and from Disconnect', () => {
+        const calls = ['src/App.vue', 'src/components/RundownList.vue', 'src/stores/rundown.ts', 'src/services/caspar.ts'].map((file) => {
+            const code = readFileSync(file, 'utf8');
+            return [...code.matchAll(/(?:const (\w+) = async|async (\w+)\()|\.stop\(\{ lowerGraphics: true \}\)/g)]
+                .flatMap((match, i, all) => (match[0].startsWith('.stop') ? [all[i - 1]![1] ?? all[i - 1]![2]] : []));
+        });
+        expect(calls).toEqual([['stopPlayback'], ['stopPlayback'], [], ['disconnect']]);
     });
 });

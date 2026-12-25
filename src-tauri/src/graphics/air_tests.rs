@@ -35,6 +35,12 @@ struct State {
     refuse: Option<(&'static str, u16)>,
     /// The next order that starts like this waits for `release`.
     hold: Option<&'static str>,
+    /// The answers to the next questions about a layer: `Some` is what comes back instead.
+    odd_answers: Vec<Option<&'static str>>,
+    /// The pauses that were asked for. None of them takes time.
+    pauses: Vec<Duration>,
+    /// The next pause waits for `release`.
+    hold_pause: bool,
     look: Option<Value>,
     log: Vec<(String, String, String)>,
     kept: Vec<Shown>,
@@ -101,7 +107,8 @@ impl Fake {
         self.0.bank.save(&graphic, "operator").unwrap().id
     }
     fn state(&self) -> parking_lot::MutexGuard<'_, State> {
-        self.0.state.lock()
+        // A test that asks for it twice in one statement would wait for itself for ever.
+        self.0.state.try_lock_for(LIMIT).expect("the state of the fake is held")
     }
     fn orders(&self) -> Vec<String> {
         std::mem::take(&mut self.state().orders)
@@ -170,7 +177,13 @@ impl Station for Fake {
             self.state().questions += 1;
             return match cmd.as_str() {
                 "INFO PATHS" => reply(201, &format!("INFO PATHS OK\r\n<paths><template-path>{}</template-path></paths>", self.0.home.0.join("template").display())),
-                _ => reply(201, &self.channel()),
+                _ => {
+                    let odd = if self.state().odd_answers.is_empty() { None } else { self.state().odd_answers.remove(0) };
+                    match odd {
+                        Some(answer) => reply(201, answer),
+                        None => reply(201, &self.channel()),
+                    }
+                }
             };
         }
         let mut words = cmd.split(' ');
@@ -216,9 +229,26 @@ impl Station for Fake {
         state.kept = kept;
         state.told.push(on_air);
     }
+    async fn wait(&self, time: Duration) {
+        let is_held = {
+            let mut state = self.state();
+            state.pauses.push(time);
+            std::mem::take(&mut state.hold_pause)
+        };
+        if is_held {
+            self.0.held.notify_one();
+            self.0.release.notified().await;
+        }
+    }
 }
 
 const LEFT: Duration = Duration::from_millis(900);
+/// Nothing here takes this long: a test that waits for something that never comes fails.
+const LIMIT: Duration = Duration::from_secs(10);
+
+async fn in_time<T>(work: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(LIMIT, work).await.expect("it waits for something that never comes")
+}
 
 async fn take(air: &Air, fake: &Fake, id: &str) -> Result<super::air::Taken, String> {
     air.take(fake, id.into(), None, "operator").await
@@ -241,7 +271,7 @@ async fn a_take_goes_up_and_is_told_kept_and_logged() {
     let title = "\"Νέα\" \\ <b>&</b>\u{85}\n τώρα";
     let id = fake.save("lower_third", title);
     let taken = air.take(&fake, id.clone(), None, " Νίκος\r\n").await.unwrap();
-    assert!(taken.replaced.is_empty() && taken.warning.is_none());
+    assert!(taken.replaced.is_empty() && taken.still_up.is_none());
     let graphic = taken.graphic;
     assert_eq!((graphic.layer, graphic.version, graphic.kind.as_str(), graphic.requested_by.as_str()), (36, 1, "lower_third", "Νίκος"));
     assert_eq!(graphic.name, format!("The {title}"));
@@ -423,9 +453,10 @@ async fn an_engine_that_is_away_changes_nothing_but_stop_is_remembered() {
     assert!(air.down(&fake, 38).await.is_err());
     assert!(air.all_down(&fake, false).await.is_err());
     air.reconcile(&fake).await;
-    assert_eq!((titles(&air), fake.state().kept.clone()), (one(38, "a"), kept));
+    // It stays in the record, but nobody can say that it is on air.
+    assert_eq!((titles(&air), fake.state().kept.clone()), (vec![], kept));
 
-    assert_eq!(air.all_down(&fake, true).await.unwrap().len(), 1);
+    assert!(air.all_down(&fake, true).await.unwrap().is_empty());
     assert!(air.on_air().is_empty() && fake.state().kept.is_empty());
     fake.state().is_away = false;
     air.reconcile(&fake).await;
@@ -551,7 +582,7 @@ async fn older_files_in_the_template_folder_stop_the_take_with_what_to_do() {
     fake.deploy("");
     fake.orders();
     air.reconcile(&fake).await;
-    assert!(fake.orders().is_empty() && air.on_air().is_empty() && fake.state().kept.is_empty());
+    assert!(fake.orders().is_empty() && air.on_air().is_empty());
 
     // The engine does not find a page that the disk has.
     fake.deploy(crate::caspar_config::TEMPLATE_OVERLAY);
@@ -621,7 +652,7 @@ async fn a_title_and_breaking_news_take_the_place_of_each_other() {
         let taken = air.take(&fake, b.clone(), None, "Νίκος").await.unwrap();
         // First the new one is confirmed, then the other goes; the corner has nothing to do with it.
         assert_eq!(fake.orders(), [format!("ADD {next_layer}"), format!("STOP {layer}")]);
-        assert_eq!((taken.graphic.layer, taken.replaced, taken.warning), (next_layer, vec![first], None));
+        assert_eq!((taken.graphic.layer, taken.replaced, taken.still_up), (next_layer, vec![first], None));
         assert_eq!(titles(&air), [(next_layer, "b".into()), (38, "c".into())]);
         let by = "Νίκος".to_string();
         assert_eq!(fake.state().log, [("take".into(), b, by.clone()), ("down".into(), a, by)]);
@@ -677,14 +708,15 @@ async fn a_take_whose_down_fails_is_on_air_with_a_warning_and_both_are_in_the_re
     fake.state().lose = Some(("STOP", false));
     let taken = take(&air, &fake, &b).await.unwrap();
     assert!(taken.replaced.is_empty());
-    let warning = taken.warning.unwrap();
-    assert!(warning.contains("The a did not come down") && warning.contains("did not answer"), "{warning}");
+    // The sentence is made by the screen, in its language.
+    let wire = serde_json::to_value(&taken).unwrap();
+    assert_eq!((&wire["stillUp"]["layer"], &wire["stillUp"]["graphic"]["name"]), (&json!(36), &json!("The a")));
     let both = [(36, "a".to_string()), (37, "b".to_string())];
     assert_eq!((titles(&air), fake.picture()), (both.to_vec(), both.to_vec()));
     assert_eq!(fake.state().log.iter().map(|(action, ..)| action.as_str()).collect::<Vec<_>>(), ["take", "take"]);
     // Taken once more, it lowers the other. Then the older one is not the one that was taken last.
     let again = take(&air, &fake, &b).await.unwrap();
-    assert_eq!((again.replaced[0].title.as_str(), again.warning), ("a", None));
+    assert_eq!((again.replaced[0].title.as_str(), again.still_up), ("a", None));
     assert!(again.graphic.since > again.replaced[0].since);
     assert_eq!(titles(&air), one(37, "b"));
 }
@@ -734,7 +766,7 @@ async fn since_tells_which_was_taken_last_also_when_the_clock_went_back_or_it_wa
     for id in [&b, &a, &b] {
         fake.state().lose = Some(("STOP", false));
         let taken = take(&air, &fake, id).await.unwrap();
-        assert!(taken.warning.is_some() && taken.graphic.since > last);
+        assert!(taken.still_up.is_some() && taken.graphic.since > last);
         last = taken.graphic.since;
     }
     fake.restart();
@@ -753,4 +785,176 @@ async fn stop_and_all_down_reach_both_layers_of_the_place() {
         tokio::time::sleep(LEFT).await;
         assert!(fake.picture().is_empty() && air.on_air().is_empty() && fake.state().kept.is_empty());
     }
+}
+
+#[tokio::test]
+async fn a_refused_restore_waits_for_the_next_connect_or_deploy() {
+    for is_aether_new in [false, true] {
+        let (fake, air) = (Fake::new(), Air::default());
+        take(&air, &fake, &fake.save("lower_third", "a")).await.unwrap();
+        take(&air, &fake, &fake.save("clock", "c")).await.unwrap();
+        let before = air.on_air();
+        fake.restart();
+        // First the page is not there, then the engine says no.
+        std::fs::remove_file(fake.page()).unwrap();
+        air.reconcile(&fake).await;
+        fake.deploy(crate::caspar_config::TEMPLATE_OVERLAY);
+        for code in [404, 501] {
+            fake.state().refuse = Some(("ADD", code));
+            air.reconcile(&fake).await;
+            assert!(air.on_air().is_empty() && fake.picture().is_empty(), "{code}");
+            assert_eq!(fake.state().kept.len(), 2, "{code}");
+        }
+        fake.state().refuse = None;
+        let air = if is_aether_new { relaunched(&fake) } else { air };
+        // What the operator takes down meanwhile does not come back.
+        air.down(&fake, 38).await.unwrap();
+        assert_eq!(fake.state().kept.len(), 1);
+        air.reconcile(&fake).await;
+        assert_eq!(air.on_air(), before[..1]);
+        assert_eq!(fake.picture(), one(36, "a"));
+    }
+}
+
+#[tokio::test]
+async fn a_refused_restore_is_forgotten_with_a_down_all_down_stop_or_another_take() {
+    for way in ["down", "all down", "stop", "stop without engine", "take"] {
+        let (fake, air) = (Fake::new(), Air::default());
+        take(&air, &fake, &fake.save("lower_third", "a")).await.unwrap();
+        fake.restart();
+        fake.state().refuse = Some(("ADD", 501));
+        air.reconcile(&fake).await;
+        fake.state().refuse = None;
+        assert_eq!(fake.state().kept.len(), 1, "{way}");
+        let mut left = vec![];
+        match way {
+            "down" => assert_eq!(air.down(&fake, 36).await.unwrap(), None),
+            "all down" => assert!(air.all_down(&fake, false).await.unwrap().is_empty()),
+            "stop" => assert!(air.all_down(&fake, true).await.unwrap().is_empty()),
+            "stop without engine" => {
+                fake.state().is_away = true;
+                air.all_down(&fake, true).await.unwrap();
+                fake.state().is_away = false;
+            }
+            _ => {
+                assert!(take(&air, &fake, &fake.save("breaking", "b")).await.unwrap().replaced.is_empty());
+                left = one(37, "b");
+            }
+        }
+        assert_eq!(fake.state().kept.len(), left.len(), "{way}");
+        fake.restart();
+        air.reconcile(&fake).await;
+        assert_eq!((titles(&air), fake.picture()), (left.clone(), left), "{way}");
+    }
+}
+
+const CUT_OFF: Option<&str> = Some("INFO OK\r\n<channel><stage><layer><layer_10>");
+
+#[tokio::test]
+async fn a_layer_that_the_engine_does_not_tell_about_is_asked_again() {
+    // The page is there, or the engine started again.
+    for is_engine_new in [false, true] {
+        let (fake, air) = (Fake::new(), Air::default());
+        take(&air, &fake, &fake.save("lower_third", "a")).await.unwrap();
+        take(&air, &fake, &fake.save("clock", "c")).await.unwrap();
+        let before = air.on_air();
+        if is_engine_new {
+            fake.restart();
+        }
+        fake.orders();
+        fake.state().told.clear();
+        // 36 does not tell twice; 37 and 38 answer at once.
+        fake.state().odd_answers = vec![CUT_OFF, None, None, CUT_OFF];
+        let asked = fake.state().questions;
+        air.reconcile(&fake).await;
+        assert_eq!(fake.state().pauses.len(), 2);
+        assert_eq!(air.on_air(), before);
+        assert_eq!(fake.picture(), titles(&air));
+        assert_eq!(fake.orders(), if is_engine_new { vec!["ADD 38", "ADD 36"] } else { vec![] });
+        // Meanwhile the screens did not hear that it is on air, and only that layer was asked again.
+        assert_eq!(fake.state().told.first().unwrap(), &before[1..]);
+        assert_eq!(fake.state().told.last().unwrap(), &before);
+        let paths = if is_engine_new { 2 } else { 0 };
+        assert_eq!(fake.state().questions - asked, 5 + paths);
+    }
+}
+
+#[tokio::test]
+async fn an_engine_that_never_tells_is_asked_for_a_few_seconds_only() {
+    let (fake, air) = (Fake::new(), Air::default());
+    take(&air, &fake, &fake.save("lower_third", "a")).await.unwrap();
+    fake.orders();
+    fake.state().odd_answers = vec![CUT_OFF; 100];
+    air.reconcile(&fake).await;
+    let pauses = fake.state().pauses.clone();
+    assert!(pauses.len() >= 2 && pauses.iter().sum::<Duration>() <= Duration::from_secs(5), "{pauses:?}");
+    assert!(air.on_air().is_empty() && fake.orders().is_empty());
+    assert_eq!(fake.state().kept.len(), 1);
+    // It can still come down, and the operator hears what it was.
+    assert_eq!(air.all_down(&fake, false).await.unwrap()[0].title, "a");
+    assert_eq!(fake.state().log.last().unwrap().0, "down");
+    fake.state().odd_answers.clear();
+    tokio::time::sleep(LEFT).await;
+    air.reconcile(&fake).await;
+    assert!(fake.picture().is_empty() && air.on_air().is_empty());
+}
+
+#[tokio::test]
+async fn a_take_or_a_down_does_not_wait_for_the_questions_and_is_not_undone_by_them() {
+    for is_take in [true, false] {
+        let (fake, air) = (Fake::new(), Air::default());
+        let b = fake.save("lower_third", "b");
+        take(&air, &fake, &fake.save("lower_third", "a")).await.unwrap();
+        fake.state().odd_answers = vec![CUT_OFF; 100];
+        fake.state().hold_pause = true;
+        let meanwhile = async {
+            fake.0.held.notified().await;
+            let order = async {
+                if is_take {
+                    take(&air, &fake, &b).await.unwrap();
+                } else {
+                    assert_eq!(air.down(&fake, 36).await.unwrap().unwrap().title, "a");
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), order).await.expect("the turn is free during a pause");
+            fake.orders();
+            fake.0.release.notify_one();
+        };
+        in_time(async { tokio::join!(air.reconcile(&fake), meanwhile) }).await;
+        let up = if is_take { one(36, "b") } else { vec![] };
+        assert_eq!(titles(&air), up);
+        // The page that is leaving gets its time.
+        assert!(fake.orders().is_empty());
+        tokio::time::sleep(LEFT).await;
+        assert_eq!(fake.picture(), up);
+    }
+}
+
+#[tokio::test]
+async fn a_newer_check_ends_the_one_that_still_asks() {
+    let (fake, air) = (Fake::new(), Air::default());
+    take(&air, &fake, &fake.save("lower_third", "a")).await.unwrap();
+    fake.state().odd_answers = vec![CUT_OFF; 3];
+    fake.state().hold_pause = true;
+    let newer = async {
+        fake.0.held.notified().await;
+        air.reconcile(&fake).await;
+        let asked = fake.state().questions;
+        fake.0.release.notify_one();
+        asked
+    };
+    let ((), asked) = in_time(async { tokio::join!(air.reconcile(&fake), newer) }).await;
+    assert_eq!(fake.state().questions, asked);
+    assert_eq!(fake.state().pauses.len(), 1);
+    assert_eq!(titles(&air), one(36, "a"));
+}
+
+#[tokio::test]
+async fn what_is_still_up_is_told_also_when_nobody_knows_what_it_is() {
+    let (fake, air) = (Fake::new(), Air::default());
+    fake.state().lose = Some(("ADD", true));
+    take(&air, &fake, &fake.save("lower_third", "a")).await.unwrap_err();
+    fake.state().lose = Some(("STOP", false));
+    let taken = take(&air, &fake, &fake.save("breaking", "b")).await.unwrap();
+    assert_eq!(serde_json::to_value(&taken).unwrap()["stillUp"], json!({ "layer": 36, "graphic": null }));
 }

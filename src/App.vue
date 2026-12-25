@@ -646,7 +646,7 @@ const playSelected = async () => {
 };
 
 const stopPlayback = async () => {
-  await getActivePlayoutService().stop();
+  await getActivePlayoutService().stop({ lowerGraphics: true });
   rundown.clearOnAirState();
 };
 

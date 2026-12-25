@@ -115,7 +115,7 @@ export function useGraphicsBar(onFavorite: () => void) {
       return;
     }
     if (bankProblem.value) {
-      sayAboutGraphic(t('bar.bankProblem'), 'error', { detail: bankProblem.value });
+      sayAboutGraphic(t('bar.bankProblem'), 'error', { hint: bankProblem.value });
       return;
     }
     const graphic = graphics.value.find((one) => one.favorite === number);

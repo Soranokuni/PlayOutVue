@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { ref, watch } from 'vue';
 import AppIcon from './AppIcon.vue';
 import { dismissToast, runToastAction, toasts, type Toast, type ToastTone } from '../../lib/toasts';
+import { moveFocus } from '../../lib/moveFocus';
 import { vTooltip } from '../../lib/tooltip';
 import type { IconName } from './icons';
 
@@ -23,13 +25,28 @@ const onAction = (toast: Toast, event: MouseEvent) => {
   if (toast.action?.pointerOnly && event.detail === 0) return;
   runToastAction(toast.id);
 };
+
+const host = ref<HTMLElement | null>(null);
+let cameFrom: HTMLElement | null = null;
+/** Without a `relatedTarget` the window itself got the focus back: the earlier place still counts. */
+const onFocusIn = ({ relatedTarget }: FocusEvent) => {
+  if (relatedTarget instanceof HTMLElement && !host.value?.contains(relatedTarget)) cameFrom = relatedTarget;
+};
+
+// Before the toast leaves the page: with it in the page nothing falls to <body>.
+watch(toasts, (now, before) => {
+  const holder = host.value?.contains(document.activeElement) ? document.activeElement!.closest('.toast') : null;
+  const gone = before.find((toast) => String(toast.id) === holder?.getAttribute('data-toast-id'));
+  if (!gone || now.some((toast) => toast.id === gone.id)) return;
+  if (!moveFocus(cameFrom)) gone.focusAfter?.();
+});
 </script>
 
 <template>
   <Teleport to="body">
-    <div class="toast-host" role="status" aria-live="polite">
+    <div ref="host" class="toast-host" role="status" aria-live="polite" @focusin="onFocusIn">
       <TransitionGroup name="toast">
-        <div v-for="toast in toasts" :key="toast.id" class="toast" :class="`tone-${toast.tone}`">
+        <div v-for="toast in toasts" :key="toast.id" class="toast" :data-toast-id="toast.id" :class="`tone-${toast.tone}`">
           <AppIcon class="toast-icon" :name="ICONS[toast.tone]" />
           <div class="toast-text">
             <p v-tooltip="toast.hint ? { text: toast.hint } : null" class="toast-message">{{ toast.message }}</p>
