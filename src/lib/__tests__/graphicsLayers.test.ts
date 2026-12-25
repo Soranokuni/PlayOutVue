@@ -83,6 +83,10 @@ describe('which page draws the logo', () => {
         const waiting = '<channel><stage><layer><layer_10><background><producer>ffmpeg</producer></background></layer_10></layer></stage></channel>';
         expect(layerAnswer(waiting, 10)).toContain('empty');
         // An answer about one layer, or none at all.
+        // Cut off: what came counts, and the rest is not known.
+        const cut = channel.slice(0, channel.indexOf('</layer_30>') + '</layer_30>'.length);
+        expect(isLogoPage(layerAnswer(cut, 30))).toBe(true);
+        expect(layerAnswer(cut, 32)).toBe('');
         for (const other of [info('html', 'x'), '', '404 INFO FAILED']) expect(layerAnswer(other, 32)).toBe(other);
     });
 
