@@ -60,7 +60,7 @@ The graphics lines (section 7) are also covered by `npx vitest run --config vite
 - [ ] R36 Drag to reorder, one row or the whole selection; Esc cancels.
 - [ ] R37 Drag from the library to an exact place, or to the end.
 - [ ] R38 Copy, cut, paste, duplicate. Undo and redo, 100 steps, for insert, paste, move, cut and delete.
-- [ ] R39 Lock: stops row play, PLAY, edits and drags. STOP and CUT TO LIVE stay available.
+- [ ] R39 Lock: stops row play, PLAY, edits and drags, also double click in the library, Clear all, Delete playlist and closing a tab. STOP and CUT TO LIVE stay available.
 - [ ] R40 Live block: name, duration, added at the end.
 - [ ] R41 The rundown is saved by itself and comes back after a restart.
 
@@ -150,7 +150,7 @@ The graphics lines (section 7) are also covered by `npx vitest run --config vite
 - [ ] S7 Blueprints: frosted glass, matte slate, vibrant accent, inset emboss, obsidian, clay.
 - [ ] S8 Geometry: corner, swap, margins, safe areas, accent line, font and text sizes.
 - [ ] S9 Motion: two holds, three movements.
-- [ ] S10 AI designer: prompt, what to make, 1 to 3 variants, apply, save, refine, cost. Works with a key, does nothing without one.
+- [ ] S10 AI designer: prompt, what to make, 1 to 3 variants, apply, save, refine, cost. Works with a key, does nothing without one. Stops at the monthly limit.
 - [ ] S11 Canvas: drag with snapping, arrows, backdrops, safe areas, fullscreen.
 - [ ] S12 Timeline: play, pause, loop, short holds, scrub.
 - [ ] S13 Undo, redo, revert a step. Basic and Advanced controls.
@@ -174,7 +174,7 @@ The graphics lines (section 7) are also covered by `npx vitest run --config vite
 
 ## 10. Running, safety and logs
 
-- [ ] X1 Adopts an engine that is already running, or starts it. Relaunches it after a crash, and pauses after repeated crashes.
+- [ ] X1 Adopts an engine that is already running, or starts it if Settings says so (on by itself after an upgrade from 3.x). Relaunches it after a crash, and pauses after repeated crashes.
 - [ ] X2 A second Aether opens as MONITOR: it sees, and changes nothing.
 - [ ] X3 Aether reloads or restarts itself when it freezes or crashes, and remembers what was on air.
 - [ ] X4 Banners: engine recovery, chain halted, wrong media path, rundown not saved, faults.
