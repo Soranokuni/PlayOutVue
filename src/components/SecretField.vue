@@ -62,3 +62,16 @@ const remove = async () => {
     <p class="field-hint"><slot /></p>
   </div>
 </template>
+
+<style scoped>
+.input-with-button {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.input-with-button .input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+</style>
