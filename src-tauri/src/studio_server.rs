@@ -305,11 +305,11 @@ async fn handle_connection<R: Runtime>(mut stream: tokio::net::TcpStream, app: A
     }
 
     match (method, clean_path) {
-        ("GET", "/studio") | ("GET", "/playout/advisory_studio.html") | ("GET", "/playout/advisory.html") => {
-            let page = if clean_path == "/playout/advisory.html" {
-                &crate::caspar_config::ADVISORY_ON_AIR
-            } else {
-                &crate::caspar_config::ADVISORY_STUDIO
+        ("GET", "/studio") | ("GET", "/playout/advisory_studio.html") | ("GET", "/playout/advisory.html") | ("GET", "/playout/logo.html") => {
+            let page = match clean_path {
+                "/playout/advisory.html" => &crate::caspar_config::ADVISORY_ON_AIR,
+                "/playout/logo.html" => &crate::caspar_config::ADVISORY_LOGO,
+                _ => &crate::caspar_config::ADVISORY_STUDIO,
             };
             let content = page.with_preset(load_saved_default_preset(&app).as_ref());
             send_raw_response(&mut stream, 200, "text/html; charset=utf-8", content.as_bytes()).await;
@@ -745,6 +745,7 @@ pub fn bake_preset_into_template_files(preset: &serde_json::Value) {
     let rel_targets = [
         "public/templates/playout/advisory.html",
         "public/templates/playout/advisory_studio.html",
+        "public/templates/playout/logo.html",
         "src/assets/templates/playout/advisory.html",
     ];
 
@@ -1006,7 +1007,7 @@ mod tests {
     /// asserts against the real emitted template, not a hand-written sample.
     #[test]
     fn emitted_template_still_carries_the_baker_anchor() {
-        for template in [crate::caspar_config::TEMPLATE_ADVISORY, crate::caspar_config::TEMPLATE_ADVISORY_STUDIO] {
+        for template in [crate::caspar_config::TEMPLATE_ADVISORY, crate::caspar_config::TEMPLATE_LOGO, crate::caspar_config::TEMPLATE_ADVISORY_STUDIO] {
             assert_eq!(
                 template.matches("let BAKED_DEFAULT_PRESET =").count(),
                 1,

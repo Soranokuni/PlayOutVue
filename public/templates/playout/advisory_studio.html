@@ -1863,6 +1863,13 @@
       -webkit-backdrop-filter: none !important;
     }
 
+    /* In the engine, before the first data. The elements as well as
+       the canvas, because the show tag has a visibility of its own. */
+    html.waiting #broadcast-canvas,
+    html.waiting #broadcast-canvas * {
+      visibility: hidden !important;
+    }
+
     /* SOTA Show Tag Chips and Icon Badges */
     .show-tag-chip-row {
       display: flex;
@@ -5714,15 +5721,16 @@
     function flipStagePositions() {
       const advStage = document.getElementById('advisory-stage');
       const logoStage = document.getElementById('station-logo-stage');
-      if (!advStage || !logoStage) return;
+      // The page of the logo has no advisory stage.
+      if (!logoStage) return;
 
       if (currentLayoutOrientation === 'default') {
         currentLayoutOrientation = 'flipped';
-        advStage.className = 'anchor-top-left canvas-draggable';
+        if (advStage) advStage.className = 'anchor-top-left canvas-draggable';
         logoStage.className = 'station-stage anchor-top-right canvas-draggable';
       } else {
         currentLayoutOrientation = 'default';
-        advStage.className = 'anchor-top-right canvas-draggable';
+        if (advStage) advStage.className = 'anchor-top-right canvas-draggable';
         logoStage.className = 'station-stage anchor-top-left canvas-draggable';
       }
       const subInput = document.getElementById('txt-logo-subtitle');
@@ -5995,6 +6003,33 @@
     }
 
     window.addEventListener('resize', resizeCanvas);
+    // =========================================================================
+    // THE STATION LOGO: ON WHICH PAGE IT IS DRAWN
+    //
+    // Since 4.0 the logo and its show tag have a page of their own (logo.html,
+    // CasparCG layer 30) and advisory.html draws only the badge and its texts.
+    // PlayOut says so in every payload with `logo_layer: 30`. Without that field
+    // advisory.html draws everything, as PlayOut 3.x expects.
+    // =========================================================================
+    let logoIsElsewhere = false;
+
+    /** Whether this page draws the logo stage now. */
+    function isLogoStageDrawn() {
+      if (document.getElementById('advisory-stage')) return !logoIsElsewhere;
+      return currentConfig.show_station_logo !== false;
+    }
+
+    // Station ID Logo Bug is ALWAYS permanent on-screen and NEVER resets, flickers, or respawns!
+    function showLogoStage() {
+      const stLogoStage = document.getElementById('station-logo-stage');
+      if (!stLogoStage) return;
+      if (!isLogoStageDrawn()) {
+        stLogoStage.style.display = 'none';
+        return;
+      }
+      stLogoStage.style.display = 'flex';
+      gsap.set(stLogoStage, { scale: 1, opacity: 1 });
+    }
     function buildTimeline() {
       if (deferredRenderDepth > 0) { pendingTimelineBuild = true; return; }
       if (window.__cgDebug) window.__cgDebug.timelineBuilds++;
@@ -6027,19 +6062,9 @@
         tpBadge.classList.remove('visible');
       }
 
-      const stationLogoStage = document.getElementById('station-logo-stage');
+      // The logo stage is set further down (showLogoStage).
       const advisoryStage = document.getElementById('advisory-stage');
-
-      if (ratingStr.toUpperCase() === 'NONE') {
-        if (advisoryStage) advisoryStage.style.display = 'none';
-        if (stationLogoStage) stationLogoStage.style.display = 'flex';
-      } else if (currentConfig.show_station_logo) {
-        if (stationLogoStage) stationLogoStage.style.display = 'flex';
-        if (advisoryStage) advisoryStage.style.display = 'flex';
-      } else {
-        if (stationLogoStage) stationLogoStage.style.display = 'none';
-        if (advisoryStage) advisoryStage.style.display = 'flex';
-      }
+      if (advisoryStage) advisoryStage.style.display = ratingStr.toUpperCase() === 'NONE' ? 'none' : 'flex';
 
       const isLogoOnly = currentConfig.show_explanation === false ||
                          ratingStr.toUpperCase() === 'NONE' ||
@@ -6180,14 +6205,9 @@
 
       masterTL = gsap.timeline({ paused: true });
 
-      const stLogoStage = document.getElementById('station-logo-stage');
       const stAdvStage = document.getElementById('advisory-stage');
 
-      // Station ID Logo Bug is ALWAYS permanent on-screen and NEVER resets, flickers, or respawns!
-      if (stLogoStage) {
-        stLogoStage.style.display = 'flex';
-        gsap.set(stLogoStage, { scale: 1, opacity: 1 });
-      }
+      showLogoStage();
 
       // Only animate advisory rating stage into view if active
       if (stAdvStage && stAdvStage.style.display !== 'none') {
@@ -6364,15 +6384,26 @@
     }
 
     // =========================================================================
-    // CASPARCG AMCP LAYER 32 RUNTIME CONTRACT
+    // CASPARCG AMCP RUNTIME CONTRACT (LAYER 32, AND 30 FOR THE LOGO)
     // =========================================================================
     window.play = function() {
-      if (masterTL) masterTL.play(0);
+      if (isWaitingForData()) {
+        showLogoWithoutData();
+        return;
+      }
+      // CG ADD calls update(), which starts the timeline, and then this. The
+      // badge may have begun to come in by now: it does not begin again.
+      const isComingIn = startedByUpdate && !!masterTL && !masterTL.paused() && masterTL.time() < 1;
+      if (masterTL && !isComingIn) masterTL.play(0);
+      startedByUpdate = false;
     };
+
+    let startedByUpdate = false;
 
     window.stop = function() {
       if (masterTL) masterTL.pause();
-      gsap.to('#advisory-stage', {
+      // The page of the logo has no advisory stage: there the logo leaves.
+      gsap.to(document.getElementById('advisory-stage') || '#station-logo-stage', {
         opacity: 0,
         scale: 0.85,
         duration: 0.4,
@@ -6383,22 +6414,101 @@
       });
     };
 
+    /**
+     * In the engine nothing shows before the data of the first row
+     * (onair/mode.js): until then the page has the look of the last deploy and
+     * the rating of the Studio, which is nobody's row.
+     */
+    function isWaitingForData() {
+      return document.documentElement.classList.contains('waiting');
+    }
+
+    function showPage() {
+      if (logoWithoutData) logoWithoutData.kill();
+      logoWithoutData = null;
+      document.documentElement.classList.remove('waiting');
+    }
+
+    /** How long a page that was told to play waits for data it can read. */
+    const DATA_WAIT_SEC = 1;
+    let logoWithoutData = null;
+
+    /** Without data the logo comes with the look of the last deploy, and no badge and no tag. */
+    function showLogoWithoutData() {
+      if (logoWithoutData) return;
+      logoWithoutData = gsap.delayedCall(DATA_WAIT_SEC, function () {
+        window.update({ rating: 'none', show_tag: 'none', logo_layer: logoIsElsewhere ? 30 : null });
+      });
+    }
+
+    /** The data of an update as an object, or null when it cannot be read. */
+    function readData(data) {
+      let parsed = data;
+      if (typeof data === 'string') {
+        try { parsed = JSON.parse(data); } catch(e) { return null; }
+      }
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    }
+
+    /** Whether it says enough for a first picture: the page of the logo is sent no rating. */
+    function isWholeRow(parsed) {
+      return !!parsed && (document.getElementById('advisory-stage') ? parsed.rating : parsed.show_tag) !== undefined;
+    }
+
     // Counters for the on-air guard test (advisoryOnAir.test.ts). Only ever
     // created by a harness that sets window.__cgDebug = { ... } before load;
     // nothing in the template turns it on.
     window.update = function(data) {
+      const parsed = readData(data);
+      if (!isWaitingForData()) {
+        // What is on air stays: without a rating or a layer nothing here can be decided.
+        if (!parsed && document.documentElement.classList.contains('on-air')) {
+          console.warn('[advisory] data that cannot be read');
+          return;
+        }
+      } else if (!isWholeRow(parsed)) {
+        console.warn('[advisory] the first data cannot be read');
+        // Even so it may say who has the logo: never two of them.
+        logoIsElsewhere = /logo_layer\W+30\b/.test(String(data)) && !!document.getElementById('advisory-stage');
+        showLogoWithoutData();
+        return;
+      }
+      let goesOn = false;
       beginDeferredRender();
       try {
-        updateOnAir(data);
+        goesOn = updateOnAir(data);
       } finally {
         // Flush whatever the helpers asked for as exactly one build.
-        pendingTimelineBuild = true;
+        pendingTimelineBuild = !goesOn;
         endDeferredRender();
+        showPage();
       }
       if (window.__cgDebug) window.__cgDebug.updates++;
-      window.play();
+      if (!goesOn) {
+        startedByUpdate = false;
+        window.play();
+        startedByUpdate = true;
+      }
     };
 
+    /** The data of the last update that had a `row`, without what only the tag needs. */
+    let lastRowData = '';
+
+    /**
+     * Whether this is the row that is on screen, sent again with nothing new for
+     * the badge and its texts while they are still moving through their holds.
+     * PlayOut sends `row` with what it repeats to be safe; the button that shows
+     * the advisory again sends none.
+     */
+    function isSameRowAgain(parsed) {
+      const { is_live, show_tag, content_type, subtitle, ...rest } = parsed;
+      const rowData = parsed.row ? JSON.stringify(rest) : '';
+      const same = rowData !== '' && rowData === lastRowData;
+      lastRowData = rowData;
+      return same && !!masterTL && !masterTL.paused() && masterTL.totalProgress() < 1;
+    }
+
+    /** @returns whether the timeline that runs is still the right one. */
     function updateOnAir(data) {
       document.documentElement.classList.add('on-air');
       document.body.classList.add('on-air');
@@ -6409,6 +6519,12 @@
         try { parsed = JSON.parse(data); } catch(e) { parsed = {}; }
       }
       if (parsed) {
+        // Before anything is measured: a hidden logo has no size.
+        logoIsElsewhere = Number(parsed.logo_layer) === 30 && !!document.getElementById('advisory-stage');
+        if (parsed.show_station_logo !== undefined) currentConfig.show_station_logo = !!parsed.show_station_logo;
+        showLogoStage();
+        if (logoIsElsewhere) clearStationSubtitle();
+
         if (parsed.rating !== undefined) {
           currentConfig.rating = parsed.rating;
           if (!parsed.custom_text && !parsed.warning_text) {
@@ -6422,7 +6538,6 @@
         if (parsed.hold_time !== undefined) currentConfig.hold_time = parseFloat(parsed.hold_time) || 30.0;
         if (parsed.warning_hold_time !== undefined) currentConfig.warning_hold_time = parseFloat(parsed.warning_hold_time) || 30.0;
         if (parsed.show_explanation !== undefined) currentConfig.show_explanation = !!parsed.show_explanation;
-        if (parsed.show_station_logo !== undefined) currentConfig.show_station_logo = !!parsed.show_station_logo;
 
         // Custom Station Logo SVG override. Audit T2-7: the markup comes
         // from an arbitrary file on disk (read_svg_file); sanitise it before
@@ -6447,8 +6562,6 @@
         if (parsed.customLogos && typeof parsed.customLogos === 'object') {
           currentConfig.customLogos = parsed.customLogos;
         }
-        applyCustomRatingBadge(currentConfig.rating);
-
         // Broadcast Show Tag handling & dismissal
         let tagKey = null;
         if (parsed.is_live || parsed.show_tag === 'live') tagKey = 'live';
@@ -6473,10 +6586,14 @@
           applyShowTagPreset('none', '');
         }
 
+        if (isSameRowAgain(parsed)) return true;
+
+        applyCustomRatingBadge(currentConfig.rating);
         if (parsed.styling) {
           applyStylingVariables(parsed.styling);
         }
       }
+      return false;
     }
 
     /**
@@ -6607,6 +6724,12 @@
         logoStage.style.setProperty('right', 'auto', 'important');
         logoStage.style.setProperty('bottom', 'auto', 'important');
       }
+
+      // The badge goes to its corner. A change of orientation writes a class of its
+      // own, and only when it changes: the first row of a flipped look had its
+      // badge under the logo until the next one.
+      const advStage = document.getElementById('advisory-stage');
+      if (advStage) advStage.className = `anchor-${stateGet('layout.anchor')} canvas-draggable`;
 
       // The badge stencil's font size follows the badge font size control.
       const badgeFont = stateGet('badge.fontSize');
@@ -6789,6 +6912,28 @@
     let currentSubtitleTagText = '';
     let currentSubtitleTagKey = 'none';
     let subtitleAnimationTimeline = null;
+    let subtitleIsLeaving = false;
+
+    /** No tag, at once: what is left when its dismissal has ended. */
+    function clearStationSubtitle() {
+      const tagEl = document.getElementById('station-subtitle-tag');
+      const subIconEl = document.getElementById('station-subtitle-icon');
+      const subLabelEl = document.getElementById('station-subtitle-label');
+      if (subtitleAnimationTimeline) subtitleAnimationTimeline.kill();
+      subtitleIsLeaving = false;
+      currentSubtitleTagText = '';
+      currentSubtitleTagKey = 'none';
+      if (tagEl) {
+        tagEl.classList.remove('visible');
+        tagEl.style.visibility = 'hidden';
+      }
+      if (subIconEl) subIconEl.innerHTML = '';
+      if (subLabelEl) {
+        subLabelEl.textContent = '';
+        subLabelEl.style.maxWidth = '';
+        subLabelEl.style.fontSize = '14.5px';
+      }
+    }
 
     function fitStationSubtitleText() {
       const labelEl = document.getElementById('station-subtitle-label');
@@ -6821,6 +6966,8 @@
     }
 
     function renderStationSubtitle(tagKey, explicitText) {
+      // The page of the logo draws the tag.
+      if (logoIsElsewhere) return;
       if (window.__cgDebug) window.__cgDebug.subtitleRenders++;
       const tagEl = document.getElementById('station-subtitle-tag');
       const dotEl = document.getElementById('station-subtitle-dot');
@@ -6836,29 +6983,25 @@
       const isFlipped = document.getElementById('station-logo-stage')?.classList.contains('anchor-top-right') ||
                         document.getElementById('station-logo-stage')?.classList.contains('anchor-bottom-right');
 
+      const isDismissal = !text || tagKey === 'none';
+      // Asked to leave while it is leaving: it goes on. Two rows without a tag in
+      // a row used to start the movement again.
+      if (isDismissal && subtitleIsLeaving) return;
+
       if (subtitleAnimationTimeline) {
         subtitleAnimationTimeline.kill();
       }
+      subtitleIsLeaving = false;
 
       // 1. Untagged Media / Dismissal (Slide to '|' then '|' disappears)
-      if (!text || tagKey === 'none') {
+      if (isDismissal) {
         const isCurrentlyActive = tagEl.classList.contains('visible') ||
                                   currentSubtitleTagText !== '' ||
                                   (subLabelEl && subLabelEl.textContent && subLabelEl.textContent.trim() !== '');
 
         if (isCurrentlyActive) {
-          subtitleAnimationTimeline = gsap.timeline({
-            onComplete: () => {
-              tagEl.classList.remove('visible');
-              tagEl.style.visibility = 'hidden';
-              currentSubtitleTagText = '';
-              currentSubtitleTagKey = 'none';
-              subIconEl.innerHTML = '';
-              subLabelEl.textContent = '';
-              subLabelEl.style.maxWidth = '';
-              subLabelEl.style.fontSize = '14.5px';
-            }
-          });
+          subtitleIsLeaving = true;
+          subtitleAnimationTimeline = gsap.timeline({ onComplete: clearStationSubtitle });
           subtitleAnimationTimeline
             // Step 1: Tag text slides horizontally into the "|" line
             .to(textEl, {
@@ -6882,14 +7025,7 @@
               ease: 'power2.in'
             }, '-=0.05');
         } else {
-          tagEl.classList.remove('visible');
-          tagEl.style.visibility = 'hidden';
-          currentSubtitleTagText = '';
-          currentSubtitleTagKey = 'none';
-          subIconEl.innerHTML = '';
-          subLabelEl.textContent = '';
-          subLabelEl.style.maxWidth = '';
-          subLabelEl.style.fontSize = '14.5px';
+          clearStationSubtitle();
         }
         updateLivePreviewString();
         return;

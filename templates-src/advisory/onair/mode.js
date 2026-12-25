@@ -9,4 +9,7 @@
         window.location.replace('advisory_studio.html' + window.location.search + window.location.hash);
       }
       document.documentElement.classList.add('on-air');
+      // The engine may paint before the data of the first row arrives: nothing
+      // shows until then (showPage in core/caspar.js, the rule in css/onair-override.css).
+      if (inEngine) document.documentElement.classList.add('waiting');
     })();

@@ -59,14 +59,14 @@ graph LR
 |---|---|
 | 10 | Program video |
 | 20 | Live input (DeckLink) |
-| 30 | Station logo |
+| 30 | Logo CG — station logo and show tag (`playout/logo`) |
 | 31 | Age rating (legacy, cleared on each apply) |
-| 32 | Advisory CG — logo, rating, warnings, TP in one template |
+| 32 | Advisory CG — rating, warnings, TP (`playout/advisory`; with templates before 4.0 or one of your own, the logo too) |
 | 33 | News crawl CG |
 | 34 | TP badge (legacy, cleared on each apply) |
 | 35 | Reserved for station ID sting |
 
-`MIXER` is never sent to the CG layers 32 and 33.
+`MIXER` is never sent to the CG layers 30, 32 and 33.
 
 ## Repository layout
 
@@ -125,7 +125,7 @@ Archive the matching `.pdb` from `…/release/` with every release so crash repo
   `cargo check` before each commit.
 - CI (`.github/workflows/ci.yml`) runs lint, type-check, tests, the frontend build, clippy, cargo tests and a
   dependency audit on every push and pull request. Renovate proposes dependency updates weekly.
-- `advisory.html` (what CasparCG loads; in `public/templates/playout/` and `src/assets/templates/playout/`) and
+- `advisory.html` and `logo.html` (what CasparCG loads; in `public/templates/playout/` and `src/assets/templates/playout/`) and
   `advisory_studio.html` (the CG Studio) are build output of `templates-src/advisory`; edit the source and run
   `npm run build:cg`.
 

@@ -40,6 +40,8 @@ export interface OnAirCheckpoint {
 export interface GraphicsCheckpoint {
     advisoryOnAir: boolean;
     advisoryItem?: Record<string, unknown> | null;
+    /** The logo has a layer of its own since 4.0. 3.x does not write it. */
+    logoOnAir?: boolean;
     crawlActive: boolean;
     crawlText: string;
 }

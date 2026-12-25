@@ -30,19 +30,9 @@
         tpBadge.classList.remove('visible');
       }
 
-      const stationLogoStage = document.getElementById('station-logo-stage');
+      // The logo stage is set further down (showLogoStage).
       const advisoryStage = document.getElementById('advisory-stage');
-
-      if (ratingStr.toUpperCase() === 'NONE') {
-        if (advisoryStage) advisoryStage.style.display = 'none';
-        if (stationLogoStage) stationLogoStage.style.display = 'flex';
-      } else if (currentConfig.show_station_logo) {
-        if (stationLogoStage) stationLogoStage.style.display = 'flex';
-        if (advisoryStage) advisoryStage.style.display = 'flex';
-      } else {
-        if (stationLogoStage) stationLogoStage.style.display = 'none';
-        if (advisoryStage) advisoryStage.style.display = 'flex';
-      }
+      if (advisoryStage) advisoryStage.style.display = ratingStr.toUpperCase() === 'NONE' ? 'none' : 'flex';
 
       const isLogoOnly = currentConfig.show_explanation === false ||
                          ratingStr.toUpperCase() === 'NONE' ||
@@ -183,14 +173,9 @@
 
       masterTL = gsap.timeline({ paused: true });
 
-      const stLogoStage = document.getElementById('station-logo-stage');
       const stAdvStage = document.getElementById('advisory-stage');
 
-      // Station ID Logo Bug is ALWAYS permanent on-screen and NEVER resets, flickers, or respawns!
-      if (stLogoStage) {
-        stLogoStage.style.display = 'flex';
-        gsap.set(stLogoStage, { scale: 1, opacity: 1 });
-      }
+      showLogoStage();
 
       // Only animate advisory rating stage into view if active
       if (stAdvStage && stAdvStage.style.display !== 'none') {

@@ -2,7 +2,7 @@ use quick_xml::{de::from_str, se::to_string};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
-use tauri::{AppHandle, Emitter, Manager, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename = "configuration")]
@@ -340,10 +340,14 @@ pub struct DeckLinkApplyResult {
 pub struct TemplateDeployResult {
     pub template_dir: String,
     pub deployed: Vec<String>,
+    /// Left as they were, on purpose.
     pub skipped: Vec<String>,
+    /// Not written, each with the reason. The graphics on air do not need them.
+    pub failed: Vec<String>,
 }
 
 pub const TEMPLATE_ADVISORY: &str = include_str!("../../public/templates/playout/advisory.html");
+pub const TEMPLATE_LOGO: &str = include_str!("../../public/templates/playout/logo.html");
 pub const TEMPLATE_ADVISORY_STUDIO: &str = include_str!("../../public/templates/playout/advisory_studio.html");
 pub const TEMPLATE_CRAWL: &str = include_str!("../../public/templates/playout/crawl.html");
 pub const TEMPLATE_GSAP: &str = include_str!("../../public/templates/playout/vendor/gsap.min.js");
@@ -361,8 +365,16 @@ pub struct AdvisoryPage {
 /// What CasparCG loads for `playout/advisory`.
 pub const ADVISORY_ON_AIR: AdvisoryPage = AdvisoryPage {
     file: "advisory.html",
-    marker: r#"<meta name="aether-template" content="advisory-onair">"#,
+    marker: r#"<meta name="aether-template" content="advisory-onair" data-logo-layer="30">"#,
     embedded: TEMPLATE_ADVISORY,
+};
+/// What CasparCG loads for `playout/logo`: the station logo and the show tag.
+/// The `data-logo-layer` in the marker of `advisory.html` says that it leaves
+/// them out when the payload asks for it.
+pub const ADVISORY_LOGO: AdvisoryPage = AdvisoryPage {
+    file: "logo.html",
+    marker: r#"<meta name="aether-template" content="logo-onair">"#,
+    embedded: TEMPLATE_LOGO,
 };
 pub const ADVISORY_STUDIO: AdvisoryPage = AdvisoryPage {
     file: "advisory_studio.html",
@@ -478,14 +490,15 @@ fn write_and_verify(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Installs the templates in `target_dir`. Returns what was written and what was left alone.
+/// Installs the templates in `target_dir`.
 fn write_template_files(
     target_dir: &Path,
     on_air: &str,
+    logo: &str,
     studio: &str,
     preset: Option<&serde_json::Value>,
     overwrite: bool,
-) -> Result<(Vec<String>, Vec<String>), String> {
+) -> Result<TemplateDeployResult, String> {
     for (what, dir) in [
         ("template", target_dir.to_path_buf()),
         ("vendor", target_dir.join("vendor")),
@@ -496,6 +509,7 @@ fn write_template_files(
     }
 
     let mut files: Vec<(String, &[u8])> = vec![
+        (ADVISORY_LOGO.file.into(), logo.as_bytes()),
         (ADVISORY_ON_AIR.file.into(), on_air.as_bytes()),
         ("crawl.html".into(), TEMPLATE_CRAWL.as_bytes()),
         ("esr_presets.json".into(), TEMPLATE_ESR_PRESETS.as_bytes()),
@@ -506,6 +520,7 @@ fn write_template_files(
 
     let mut deployed = Vec::new();
     let mut skipped = Vec::new();
+    let mut failed = Vec::new();
     for (name, bytes) in files {
         let path = target_dir.join(&name);
         if path.exists() && !overwrite {
@@ -533,12 +548,79 @@ fn write_template_files(
             Ok(()) => deployed.push(format!("playout/{name}")),
             Err(why) => {
                 log::error!("{why}");
-                skipped.push(format!("playout/{name} ({why})"));
+                failed.push(format!("playout/{name} ({why})"));
             }
         }
     }
 
-    Ok((deployed, skipped))
+    Ok(TemplateDeployResult { template_dir: target_dir.to_string_lossy().into_owned(), deployed, skipped, failed })
+}
+
+/// Whether the running engine can show the logo on a layer of its own.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GraphicsTemplates {
+    /// `playout/logo` on layer 30 and a `playout/advisory` that leaves the logo out.
+    pub split: bool,
+    /// Why not, or where the templates are.
+    pub reason: String,
+}
+
+/// The template folder in an `INFO PATHS` reply, absolute: the engine resolves
+/// a relative one against the folder it was started in.
+fn template_dir_of(info_paths: &str) -> Option<PathBuf> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    struct Paths {
+        template_path: Option<String>,
+        initial_path: Option<String>,
+    }
+    let paths: Paths = quick_xml::de::from_str(info_paths.get(info_paths.find('<')?..)?).ok()?;
+    let folder = paths.template_path.map(|p| p.trim().to_string()).filter(|p| !p.is_empty())?;
+    let folder = PathBuf::from(folder);
+    if folder.is_absolute() {
+        return Some(folder);
+    }
+    let start = PathBuf::from(paths.initial_path?.trim());
+    start.is_absolute().then(|| start.join(folder))
+}
+
+/// The files decide, not the version of Aether: they stay the old ones until the next deploy.
+fn check_split_templates(template_dir: &Path) -> GraphicsTemplates {
+    let no = |reason: String| GraphicsTemplates { split: false, reason };
+    for page in [&ADVISORY_ON_AIR, &ADVISORY_LOGO] {
+        let path = template_dir.join("playout").join(page.file);
+        let mut head = Vec::new();
+        let read = std::fs::File::open(&path).and_then(|file| std::io::Read::read_to_end(&mut std::io::Read::take(file, 4096), &mut head));
+        if let Err(why) = read {
+            return no(format!("{}: {why}", path.display()));
+        }
+        if !String::from_utf8_lossy(&head).contains(page.marker) {
+            return no(format!("{} is from another version", path.display()));
+        }
+    }
+    GraphicsTemplates { split: true, reason: template_dir.display().to_string() }
+}
+
+/// Asks the running engine where its templates are and looks at them. Whatever
+/// cannot be read means `split: false`: one page draws everything, as before 4.0.
+#[tauri::command]
+pub async fn caspar_graphics_templates(client: State<'_, crate::amcp::AmcpClient>) -> Result<GraphicsTemplates, String> {
+    let no = |reason: String| Ok(GraphicsTemplates { split: false, reason });
+    let reply = match client.send("INFO PATHS").await {
+        Ok(reply) if reply.is_ok() => reply,
+        Ok(reply) => return no(format!("INFO PATHS answered {}", reply.code)),
+        Err(why) => return no(format!("INFO PATHS: {why}")),
+    };
+    let Some(dir) = template_dir_of(&reply.body) else {
+        return no("INFO PATHS names no template folder".into());
+    };
+    // The folder can be on a share that does not answer, and a take may wait for this.
+    let look = tokio::task::spawn_blocking(move || check_split_templates(&dir));
+    match tokio::time::timeout(std::time::Duration::from_secs(2), look).await {
+        Ok(Ok(found)) => Ok(found),
+        Ok(Err(why)) => no(why.to_string()),
+        Err(_) => no("the template folder does not answer".into()),
+    }
 }
 
 #[tauri::command]
@@ -554,9 +636,10 @@ pub async fn deploy_caspar_templates<R: Runtime>(
 
     // Check if a saved custom default preset exists, and bake it directly into the pages
     let preset = crate::studio_server::load_saved_default_preset(&app);
-    let (mut deployed, mut skipped) = write_template_files(
+    let mut result = write_template_files(
         &target_dir,
         &ADVISORY_ON_AIR.with_preset(preset.as_ref()),
+        &ADVISORY_LOGO.with_preset(preset.as_ref()),
         &ADVISORY_STUDIO.with_preset(preset.as_ref()),
         preset.as_ref(),
         overwrite_files,
@@ -570,26 +653,22 @@ pub async fn deploy_caspar_templates<R: Runtime>(
             let slate_path = slate_dir.join(crate::caspar_fork::EMERGENCY_SLATE_FILE);
             let name = format!("media/playout/{}", crate::caspar_fork::EMERGENCY_SLATE_FILE);
             if slate_path.exists() && !overwrite_files {
-                skipped.push(name);
+                result.skipped.push(name);
             } else {
                 std::fs::create_dir_all(&slate_dir)
                     .map_err(|e| format!("Failed to create '{}': {}", slate_dir.display(), e))?;
                 let png = crate::caspar_fork::emergency_slate_png()?;
                 crate::atomic_fs::write_atomic(&slate_path, &png)
                     .map_err(|e| format!("Failed to write the fallback slate '{}': {}", slate_path.display(), e))?;
-                deployed.push(name);
+                result.deployed.push(name);
             }
         }
-        None => skipped.push("media/playout/emergency.png (no media folder configured)".into()),
+        None => result.skipped.push("media/playout/emergency.png (no media folder configured)".into()),
     }
 
     let _ = app.emit("caspar://template-deployed", preset.as_ref());
 
-    Ok(TemplateDeployResult {
-        template_dir: target_dir.to_string_lossy().into_owned(),
-        deployed,
-        skipped,
-    })
+    Ok(result)
 }
 
 pub(crate) fn strip_verbatim_prefix(path_str: &str) -> String {
@@ -1348,21 +1427,21 @@ mod tests {
         }
     }
 
-    fn deploy_to(dir: &Path, preset: &serde_json::Value, overwrite: bool) -> Result<(Vec<String>, Vec<String>), String> {
+    fn deploy_to(dir: &Path, preset: &serde_json::Value, overwrite: bool) -> Result<TemplateDeployResult, String> {
         let page = |page: &AdvisoryPage| page.find_in(&[], Some(preset));
-        write_template_files(dir, &page(&ADVISORY_ON_AIR), &page(&ADVISORY_STUDIO), Some(preset), overwrite)
+        write_template_files(dir, &page(&ADVISORY_ON_AIR), &page(&ADVISORY_LOGO), &page(&ADVISORY_STUDIO), Some(preset), overwrite)
     }
 
     #[test]
-    fn a_deploy_writes_both_pages_with_the_preset() {
+    fn a_deploy_writes_every_page_with_the_preset() {
         let dir = TempDir::new("both");
         let target = dir.0.join("playout");
         let preset = serde_json::json!({ "id": "default", "wordmark": "ΔΟΚΙΜΗ" });
-        let (deployed, skipped) = deploy_to(&target, &preset, false).unwrap();
-        assert!(skipped.is_empty(), "{skipped:?}");
-        assert_eq!(deployed.len(), 6 + TEMPLATE_FONTS.len());
+        let TemplateDeployResult { deployed, skipped, failed, .. } = deploy_to(&target, &preset, false).unwrap();
+        assert!(skipped.is_empty() && failed.is_empty(), "{skipped:?} {failed:?}");
+        assert_eq!(deployed.len(), 7 + TEMPLATE_FONTS.len());
 
-        for page in [&ADVISORY_ON_AIR, &ADVISORY_STUDIO] {
+        for page in [&ADVISORY_ON_AIR, &ADVISORY_LOGO, &ADVISORY_STUDIO] {
             assert!(deployed.contains(&format!("playout/{}", page.file)));
             let content = std::fs::read_to_string(target.join(page.file)).unwrap();
             assert!(content.contains(page.marker), "{} is another page", page.file);
@@ -1374,7 +1453,8 @@ mod tests {
 
         // Without overwrite, what is there stays.
         std::fs::write(target.join("advisory.html"), "mine").unwrap();
-        let (_, skipped) = deploy_to(&target, &preset, false).unwrap();
+        let TemplateDeployResult { skipped, failed, .. } = deploy_to(&target, &preset, false).unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
         assert!(skipped.contains(&"playout/advisory.html".to_string()));
         assert_eq!(std::fs::read_to_string(target.join("advisory.html")).unwrap(), "mine");
         deploy_to(&target, &preset, true).unwrap();
@@ -1389,6 +1469,9 @@ mod tests {
             dir.0.join(name)
         };
         // An advisory.html of 3.x, which was the Studio, and one that is the Studio of today.
+        // Neither page of the engine is taken for the other.
+        assert_eq!(ADVISORY_LOGO.find_in(&[write("a.html", TEMPLATE_ADVISORY.into())], None), TEMPLATE_LOGO);
+        assert_eq!(ADVISORY_ON_AIR.find_in(&[write("l.html", TEMPLATE_LOGO.into())], None), TEMPLATE_ADVISORY);
         let old = write("old.html", "<html>window.update".into());
         let studio = write("studio.html", TEMPLATE_ADVISORY_STUDIO.into());
         let missing = dir.0.join("missing.html");
@@ -1402,6 +1485,47 @@ mod tests {
     }
 
     #[test]
+    fn the_template_folder_of_the_engine_is_read_from_info_paths() {
+        let reply = |inner: &str| format!("201 INFO PATHS OK\r\n<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<paths>{inner}</paths>\r\n");
+        let of = |inner: &str| template_dir_of(&reply(inner));
+        let all = "<media-path>D:/m/</media-path><log-path>D:/l/</log-path><data-path>D:/d/</data-path>";
+        assert_eq!(of(&format!("{all}<template-path>D:/Caspar &amp; Co/template/</template-path><initial-path>C:/x/</initial-path>")), Some("D:/Caspar & Co/template/".into()));
+        assert_eq!(of("<template-path>template/</template-path><initial-path>C:/CasparCG/</initial-path>"), Some("C:/CasparCG/template/".into()));
+        assert_eq!(of("<template-path>\n  C:/t\n</template-path>"), Some("C:/t".into()));
+        for bad in ["", "<template-path/>", "<template-path>template/</template-path>", "<template-path>t</template-path><initial-path>here</initial-path>"] {
+            assert_eq!(of(bad), None, "{bad}");
+        }
+        for bad in ["", "201 INFO PATHS OK\r\n", "400 ERROR\r\nINFO PATHS", "201 INFO PATHS OK\r\n<paths><template-path>C:/t"] {
+            assert_eq!(template_dir_of(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_logo_gets_its_own_layer_only_with_both_new_pages() {
+        let dir = TempDir::new("split");
+        let playout = dir.0.join("playout");
+        let look = || check_split_templates(&dir.0);
+        assert!(!look().split && look().reason.contains("advisory.html"), "{:?}", look());
+
+        deploy_to(&playout, &serde_json::json!({ "id": "default" }), true).unwrap();
+        assert!(look().split, "{:?}", look());
+
+        std::fs::remove_file(playout.join("logo.html")).unwrap();
+        assert!(!look().split && look().reason.contains("logo.html"), "{:?}", look());
+        std::fs::write(playout.join("logo.html"), TEMPLATE_ADVISORY).unwrap();
+        assert!(!look().split, "another page under that name");
+        std::fs::write(playout.join("logo.html"), TEMPLATE_LOGO).unwrap();
+        assert!(look().split);
+
+        // The advisory.html of the version before, which draws the logo whatever it is told, and an empty one.
+        let old = TEMPLATE_ADVISORY.replace(r#" data-logo-layer="30""#, "");
+        for content in [old.as_str(), "", TEMPLATE_ADVISORY_STUDIO] {
+            std::fs::write(playout.join("advisory.html"), content).unwrap();
+            assert!(!look().split);
+        }
+    }
+
+    #[test]
     fn a_file_that_cannot_be_written_is_named() {
         let dir = TempDir::new("blocked");
         let preset = serde_json::json!({ "id": "default" });
@@ -1411,7 +1535,7 @@ mod tests {
             std::fs::create_dir_all(target.join(name).join("inside")).unwrap();
             target
         };
-        for name in ["advisory.html", "crawl.html"] {
+        for name in ["advisory.html", "logo.html", "crawl.html"] {
             let target = blocked(name);
             let why = deploy_to(&target, &preset, true).unwrap_err();
             assert!(why.contains(&target.join(name).display().to_string()), "{why}");
@@ -1419,10 +1543,11 @@ mod tests {
 
         // What CasparCG does not read is not worth a failed deploy, but it is said.
         for name in ["advisory_studio.html", "advisory_default_preset.json"] {
-            let (deployed, skipped) = deploy_to(&blocked(name), &preset, true).unwrap();
+            let TemplateDeployResult { deployed, skipped, failed, .. } = deploy_to(&blocked(name), &preset, true).unwrap();
             assert!(deployed.contains(&"playout/advisory.html".to_string()));
-            assert_eq!(skipped.len(), 1);
-            assert!(skipped[0].starts_with(&format!("playout/{name} (Failed to write")), "{skipped:?}");
+            assert!(skipped.is_empty(), "{skipped:?}");
+            assert_eq!(failed.len(), 1);
+            assert!(failed[0].starts_with(&format!("playout/{name} (Failed to write")), "{failed:?}");
         }
     }
 }

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { layers } from './candidate.mjs'
+import { combined, layers } from './candidate.mjs'
 import { allRows, frozen, frozenPayload, livePayload, rowName, type Row } from './cases'
 import { change, openStage, pixelDifference, shoot, TEMPLATES } from './harness.mjs'
 import { dataFaults, templateFaults } from './mutations.mjs'
@@ -14,7 +14,8 @@ import { dataFaults, templateFaults } from './mutations.mjs'
  * pixel by pixel. Run with `npx vitest run --config vitest.graphics.config.ts`.
  *
  * GRAPHICS_FULL=1 compares the pixels of every row; GRAPHICS_FRAMES=1 keeps
- * the frames of a few rows in tests/graphics/out.
+ * the frames of a few rows in tests/graphics/out; GRAPHICS_COMBINED=1 tests
+ * advisory.html alone, as it draws with a payload without `logo_layer`.
  */
 declare const load: any, compare: any, update: any, seek: any, stop: any, texts: any, standsStill: any
 
@@ -113,8 +114,8 @@ async function samePicture(page: any, whole = false) {
 }
 
 /** Compares the picture itself. Returns the first moment that differs. */
-async function comparePixels(page: any, r: Row, times: number[], { fault, whole }: { fault?: (p: any) => any; whole?: boolean } = {}) {
-  const { reference: a, candidate: b } = job(r, fault)
+async function comparePixels(page: any, r: Row, times: number[], { fault, whole, candidate: b = job(r, fault).candidate }: { fault?: (p: any) => any; whole?: boolean; candidate?: any[] } = {}) {
+  const a = job(r).reference
   await page.run((x: any, y: any) => (update('reference', [x]), update('candidate', y), null), a, b)
   for (const t of times) {
     await page.run((at: number) => (seek('reference', at), seek('candidate', at), null), t)
@@ -170,8 +171,12 @@ describe('advisory graphics against the approved look', () => {
   })
 
   it('takes over the same from a row that is cut at any moment', async () => {
+    // A tag that is leaving when the next row without one comes finishes leaving; in
+    // the approved look it started to leave again. So a row without a tag that such
+    // a row cuts begins here with no tag on screen (advisoryLayers.test.ts has the rest).
+    const gone = (from: Row, to: Row) => (from.tag === 'none' && to.tag === 'none' ? [{ ...job(from, undefined, [1]), name: `${rowName(from)}, first` }] : [])
     const jobs = CUTS.flatMap((at) =>
-      cutRows.flatMap((from) => cutRows.map((to) => [job(from, undefined, [at]), { ...job(to, undefined, AFTER_CUT), name: `${rowName(from)}, cut at ${at} s by ${rowName(to)}` }])))
+      cutRows.flatMap((from) => cutRows.map((to) => [...gone(from, to), job(from, undefined, [at]), { ...job(to, undefined, AFTER_CUT), name: `${rowName(from)}, cut at ${at} s by ${rowName(to)}` }])))
     const found: any[] = []
     await spread(slices(jobs, 40), async (page, part) => {
       if (found.length >= 5) return
@@ -249,12 +254,41 @@ describe('advisory graphics against the approved look', () => {
     await spread(rows, async (page, r) => {
       await open(page)
       expect(await comparePixels(page, r, [0, 0.2, 0.6, 5], { whole: true })).toBeNull()
-      await page.run(() => (stop('reference'), stop('candidate'), null))
+      await page.run(() => (stop('reference'), stop('candidate', 'advisory.html'), null))
       for (const t of [5.1, 5.25, 5.4, 6]) {
         await page.run((at: number) => (seek('reference', at), seek('candidate', at), null), t)
         expect((await samePicture(page, true)).same, `${rowName(r)} leaving, ${t} s`).toBe(true)
       }
     })
+  })
+})
+
+describe('advisory.html alone, for older payloads', () => {
+  // Every rating, every tag, ΤΠ, and rows with nothing but the logo.
+  const rows = [
+    ...allRows().filter((r) => !r.tp && r.tag === 'none' && r.descriptors.length === 0),
+    ...allRows().filter((r) => r.rating === '16' && !r.badgeOnly && r.descriptors.join() === 'violence,sex'),
+  ]
+  const only = (r: Row) => ({ ...job(r), candidate: combined.map((layer: any) => layer.data(livePayload(r, styling))) })
+  const openAlone = (page: any) => page.run((a: any, b: any) => Promise.all([load('reference', a), load('candidate', b)]).then(() => null),
+    reference, combined.map((layer: any) => `/candidate/${layer.url}`))
+
+  it('paints the same at every step', async () => {
+    expect(rows.length).toBeGreaterThan(30)
+    await openAlone(stage.pages[0])
+    expect((await stage.pages[0].run((a: any, b: any) => compare(a, b), rows.map(only), EVERY_STEP)).found).toEqual([])
+  })
+
+  it('draws the same pixels', async () => {
+    const found: any[] = []
+    await spread(slices(rows, 9), async (page, part) => {
+      await openAlone(page)
+      for (const r of part) {
+        const diff = await comparePixels(page, r, [0.2, 0.6, 5, 31.5, 62], { candidate: only(r).candidate })
+        if (diff) found.push(diff)
+      }
+    })
+    expect(found).toEqual([])
   })
 })
 

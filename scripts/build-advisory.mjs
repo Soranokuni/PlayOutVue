@@ -3,11 +3,14 @@
  * Builds the CG advisory templates from templates-src/advisory/.
  *
  * CasparCG needs one self-contained HTML file plus vendor/ and fonts/, so the
- * source is a directory and this script concatenates it. Two pages come out of
+ * source is a directory and this script concatenates it. Three pages come out of
  * the same parts (TARGETS below):
  *
- *   advisory.html         what CasparCG loads: the graphics and nothing else.
- *                         A twin in src/assets must stay byte-identical.
+ *   advisory.html         what CasparCG loads on layer 32: the graphics and
+ *                         nothing else. A twin in src/assets must stay
+ *                         byte-identical.
+ *   logo.html             what CasparCG loads on layer 30: the station logo and
+ *                         the show tag. advisory.html then leaves them out.
  *   advisory_studio.html  the CG Studio, which draws the same graphics in its
  *                         preview.
  *
@@ -32,9 +35,9 @@ const PRESET = path.join(PUBLIC, 'advisory_default_preset.json');
 
 /**
  * The lines between `@onair-begin` and `@onair-end` in a Studio file: what the
- * on-air page takes from it, instead of a copy.
+ * on-air page takes from it, instead of a copy. `block` takes one of several.
  */
-const onAirPartOf = (file) => ({ file, onAirOnly: true });
+const onAirPartOf = (file, block) => ({ file, onAirOnly: true, block });
 
 /**
  * What draws the graphics, in evaluation order. Everything lands in one classic
@@ -55,6 +58,7 @@ const CORE_JS = [
     'core/render.js',
     'core/controls.js',
     'core/canvas.js',
+    'core/logoStage.js',
     'core/timeline.js',
     'core/caspar.js',
     'core/showTags.js',
@@ -62,6 +66,22 @@ const CORE_JS = [
     'core/subtitle.js',
     'core/start.js',
 ];
+
+const ONAIR_CSS = [
+    'css/fonts.css',
+    'css/onair-tokens.css',
+    'css/onair-foundation.css',
+    onAirPartOf('css/studio-chrome.css'),
+    'css/onair-stages.css',
+    'css/onair-override.css',
+    onAirPartOf('css/studio-widgets.css'),
+];
+
+/**
+ * How a page says which one it is. Rust and a deploy look for the exact text;
+ * `data-logo-layer` says that advisory.html knows the payload field `logo_layer`.
+ */
+const head = (mark, title) => `  <meta name="aether-template" content="${mark}>\r\n  <title>${title}</title>\r\n`;
 
 /**
  * One page each. `css` is in cascade order: reordering changes the look, and a
@@ -71,17 +91,20 @@ export const TARGETS = {
     onair: {
         outputs: [path.join(PUBLIC, 'advisory.html'), path.join(ASSETS, 'advisory.html')],
         shell: 'onair/index.html',
+        head: head('advisory-onair" data-logo-layer="30"', 'Greek NCRTV Broadcast Advisory (on air)'),
         mode: 'onair/mode.js',
-        css: [
-            'css/fonts.css',
-            'css/onair-tokens.css',
-            'css/onair-foundation.css',
-            onAirPartOf('css/studio-chrome.css'),
-            'css/onair-stages.css',
-            'css/onair-override.css',
-            onAirPartOf('css/studio-widgets.css'),
-        ],
+        css: ONAIR_CSS,
+        stages: onAirPartOf('index.html'),
         js: [...CORE_JS, 'onair/hooks.js', 'onair/boot.js'],
+    },
+    logo: {
+        outputs: [path.join(PUBLIC, 'logo.html')],
+        shell: 'onair/index.html',
+        head: head('logo-onair"', 'Station logo and show tag (on air)'),
+        mode: 'onair/mode.js',
+        css: ONAIR_CSS,
+        stages: onAirPartOf('index.html', 0),
+        js: [...CORE_JS.map((part) => (part === 'core/timeline.js' ? 'onair/logoTimeline.js' : part)), 'onair/hooks.js', 'onair/boot.js'],
     },
     studio: {
         outputs: [path.join(PUBLIC, 'advisory_studio.html')],
@@ -122,7 +145,7 @@ const MARK = /^[ \t]*(?:\/\*|<!--) @onair-(begin|end) (?:\*\/|-->)\r?\n/gm;
 
 /** A source part as it goes into a page, without its markers. */
 function read(part) {
-    const { file, onAirOnly } = typeof part === 'string' ? { file: part } : part;
+    const { file, onAirOnly, block } = typeof part === 'string' ? { file: part } : part;
     const text = fs.readFileSync(path.join(SRC, file), 'utf8');
     if (!onAirOnly) return text.replace(MARK, '');
 
@@ -136,7 +159,8 @@ function read(part) {
         inside.push(pieces[i + 1]);
     }
     if (!inside.length) throw new Error(`build-advisory: ${file} has no @onair markers`);
-    return inside.join('');
+    if (block !== undefined && !inside[block]) throw new Error(`build-advisory: ${file} has no @onair block ${block}`);
+    return block === undefined ? inside.join('') : inside[block];
 }
 
 /** What decides the value of a control. Its look and its handlers stay behind. */
@@ -197,7 +221,8 @@ export function buildAdvisory(name) {
     out = splice(out, '    /* @mode.js */\r\n', read(target.mode));
     out = splice(out, '    /* @css */\r\n', target.css.map(read).join(''));
     if (name !== 'studio') {
-        out = splice(out, '    <!-- @stages -->\r\n', read(onAirPartOf('index.html')));
+        out = splice(out, '  <!-- @head -->\r\n', target.head);
+        out = splice(out, '    <!-- @stages -->\r\n', read(target.stages));
         out = splice(out, '    <!-- @controls -->\r\n', controlsUsedBy(js, read('index.html')));
     }
     out = splice(out, '    /* @js */\r\n', js);

@@ -69,3 +69,10 @@
       -webkit-backdrop-filter: none !important;
     }
 
+    /* In the engine, before the first data. The elements as well as
+       the canvas, because the show tag has a visibility of its own. */
+    html.waiting #broadcast-canvas,
+    html.waiting #broadcast-canvas * {
+      visibility: hidden !important;
+    }
+

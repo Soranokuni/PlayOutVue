@@ -1,10 +1,11 @@
 # CG advisory pages — source
 
-Two pages come out of this directory:
+Three pages come out of this directory:
 
 | Page | What it is | Where |
 |---|---|---|
 | `advisory.html` | What CasparCG loads for `playout/advisory`: the graphics, nothing else | `public/templates/playout/`, with a byte-identical twin in `src/assets/templates/playout/` |
+| `logo.html` | What CasparCG loads for `playout/logo`: the station logo and the show tag | `public/templates/playout/` |
 | `advisory_studio.html` | The CG Studio, with the same graphics in its preview | `public/templates/playout/` |
 
 CasparCG needs a single self-contained HTML file plus `vendor/` and `fonts/`,
@@ -23,9 +24,9 @@ generated files by hand works right up until the next build reverts it.
 
 | Part | What is in it | Page |
 |---|---|---|
-| `core/*.js` | What draws the graphics: assets, theme tables, text, render, timeline, tags, default preset, and the `window.update`/`play`/`stop` contract | both |
+| `core/*.js` | What draws the graphics: assets, theme tables, text, render, timeline, tags, default preset, and the `window.update`/`play`/`stop` contract. `logo.html` has `onair/logoTimeline.js` in place of `core/timeline.js` | all |
 | `studio/*.js` | What only the operator's browser needs: canvas drag, console, presets, AI, undo, dialogs | Studio |
-| `onair/` | Skeleton, mode, start, and the empty hooks for what core calls and only the Studio has | on air |
+| `onair/` | Skeleton of both pages of the engine, mode, start, and the empty hooks for what core calls and only the Studio has | on air |
 | `index.html`, `mode.js` | Skeleton and mode detection, which runs before first paint so transparency is never late | Studio |
 | `css/fonts.css`, `css/onair-*.css` | `@font-face`, tokens, the two broadcast stages, the on-air override block | both |
 | `css/studio-*.css` | Workstation chrome: cards, console, widgets | Studio |
@@ -38,7 +39,8 @@ Nothing is copied by hand:
 
 - **Marked lines.** What stands between `@onair-begin` and `@onair-end` in
   `index.html` (the two stages) and in `css/studio-*.css` (the few rules that
-  reach the graphics) goes into both pages.
+  reach the graphics) goes into both pages. The two stages are a block each:
+  `logo.html` takes only the first.
 - **Controls.** The graphics read their values from the controls of the rail.
   The build finds the ids that the on-air script names and puts those controls,
   bare and hidden, in the page. They are real ones, so a slider clamps a value
@@ -50,6 +52,22 @@ Nothing is copied by hand:
 `advisory.html` is on air however it is opened. With `?studio` or `?editor`, and
 outside CasparCG, it goes to `advisory_studio.html`. Each page says which one it
 is in `<meta name="aether-template">`; a deploy reads that.
+
+## Which page draws the logo
+
+PlayOut puts `logo_layer: 30` in the payload of `advisory.html` when `logo.html`
+runs on layer 30: the logo stage is then not drawn and the tag not worked on.
+Without that field `advisory.html` draws everything, as PlayOut 3.x expects.
+Every payload decides again. `data-logo-layer="30"` in the marker tells PlayOut
+that the page knows the field: PlayOut splits the graphics only when it finds
+it, and `logo.html`, in the template folder of the running engine.
+
+`row` in the payload is the tag of the row on air. The same data with the same
+`row`, sent again while the texts still move, leaves them running.
+
+In the engine a page stays unpainted (`html.waiting`) until its first data. Told to
+play without data it can read, it shows after 1 s the logo of the last deploy and
+nothing else: a badge that nobody sent must not go on air.
 
 ## Before moving code
 

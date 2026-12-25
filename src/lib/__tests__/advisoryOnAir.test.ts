@@ -91,7 +91,7 @@ describe.each(['advisory.html', 'advisory_studio.html'])('CG advisory: on-air ru
         loadTemplate(file);
     });
 
-    it('exposes the CasparCG layer 32 contract', () => {
+    it('exposes the CasparCG contract', () => {
         expect(typeof (window as unknown as { update?: unknown }).update).toBe('function');
         expect(typeof (window as unknown as { play?: unknown }).play).toBe('function');
         expect(typeof (window as unknown as { stop?: unknown }).stop).toBe('function');
