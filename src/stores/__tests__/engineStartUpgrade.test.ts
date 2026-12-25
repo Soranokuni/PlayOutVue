@@ -42,6 +42,13 @@ describe('starting the engine after an upgrade from 3.x', () => {
         expect(openV4().casparAutoStart).toBe(true);
     });
 
+    // This save comes before the keys move to Windows Credential Manager.
+    it('leaves the keys of 3.x where they are until they are safe', () => {
+        localStorage.setItem('settings', JSON.stringify({ ingestorApiToken: 'test-token', aiApiKey: 'test-key' }));
+        openV4();
+        expect(stored()).toMatchObject({ casparAutoStart: true, ingestorApiToken: 'test-token', aiApiKey: 'test-key' });
+    });
+
     it('stays off in a new installation that got a rundown and no setting', () => {
         openV4();
         localStorage.setItem('rundown', '{}');
