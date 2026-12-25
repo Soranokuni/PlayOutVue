@@ -693,53 +693,19 @@ pub async fn open_cg_studio_in_browser<R: Runtime>(
     app: AppHandle<R>,
     template_path: Option<String>,
 ) -> Result<StudioOpened, String> {
-    // 1. Ensure templates are deployed to the resolved template directory
-    let deploy_error = deploy_caspar_templates(app.clone(), template_path.clone(), None, Some(true)).await.err();
+    let port = crate::studio_server::ensure_studio_server(&app).await?;
+    // The Studio previews with the engine's copy of the templates, so that copy is made current.
+    let deploy_error = deploy_caspar_templates(app.clone(), template_path, None, Some(true)).await.err();
     if let Some(why) = &deploy_error {
         log::error!("the templates were not deployed while opening CG Studio: {why}");
     }
-
-    // 2. Resolve template target path - opens advisory_studio.html
-    let base_dir = resolve_caspar_template_dir(Some(&app), template_path.as_deref());
-    let studio_file = base_dir.join("playout").join(ADVISORY_STUDIO.file);
-
-    let resolved_file = if studio_file.exists() {
-        studio_file
-    } else {
-        // Fallback to app data directory
-        let fallback = dirs_next::data_dir()
-            .map(|d| d.join(crate::app_identity::template_folder()).join("templates").join("playout").join(ADVISORY_STUDIO.file))
-            .unwrap_or_else(|| PathBuf::from("./templates/playout").join(ADVISORY_STUDIO.file));
-        if !fallback.exists() {
-            if let Some(parent) = fallback.parent() {
-                let _ = std::fs::create_dir_all(parent);
-                let _ = std::fs::create_dir_all(parent.join("vendor"));
-                let _ = std::fs::write(parent.join("vendor").join("gsap.min.js"), TEMPLATE_GSAP);
-                let _ = std::fs::write(parent.join("esr_presets.json"), TEMPLATE_ESR_PRESETS);
-            }
-            let _ = std::fs::write(&fallback, TEMPLATE_ADVISORY_STUDIO);
-        }
-        fallback
-    };
-
-    let port = crate::studio_server::STUDIO_SERVER_PORT.load(std::sync::atomic::Ordering::Relaxed);
-    if port == 0 {
-        return Err("The CG Studio bridge server is not running (ports 6258/6259 could not be bound). Check the diagnostics log.".to_string());
-    }
-    let target_url = if port > 0 {
-        // The per-launch bearer token travels in the URL once; the Studio
-        // page reads it and attaches it to every bridge POST (audit T0-1).
-        format!(
-            "http://127.0.0.1:{}/studio?studio=1&token={}",
-            port,
-            crate::studio_server::studio_bridge_token()
-        )
-    } else {
-        let absolute_path = std::fs::canonicalize(&resolved_file).unwrap_or(resolved_file);
-        let raw_path_str = absolute_path.to_string_lossy().to_string();
-        let clean_path = strip_verbatim_prefix(&raw_path_str).replace('\\', "/");
-        format!("file:///{}?studio=1#studio=1", clean_path.trim_start_matches('/'))
-    };
+    // The per-launch bearer token travels in the URL once; the Studio page reads it and attaches
+    // it to every bridge POST (audit T0-1).
+    let target_url = format!(
+        "http://127.0.0.1:{}/studio?studio=1&token={}",
+        port,
+        crate::studio_server::studio_bridge_token()
+    );
 
     #[cfg(target_os = "windows")]
     {

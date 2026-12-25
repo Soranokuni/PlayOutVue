@@ -32,6 +32,25 @@ describe('starting the engine after an upgrade from 3.x', () => {
         expect(openV4().casparAutoStart).toBe(true);
     });
 
+    it('stays on for a station that had turned it on, and at the next start', () => {
+        localStorage.setItem('settings', JSON.stringify({ casparAutoStart: true }));
+        expect(openV4().casparAutoStart).toBe(true);
+        expect(openV4().casparAutoStart).toBe(true);
+    });
+
+    it('turns on when the stored settings are too old to have the field', () => {
+        localStorage.setItem('settings', JSON.stringify({ casparcgExecutablePath: 'D:/CasparCG/casparcg.exe' }));
+        expect(openV4().casparAutoStart).toBe(true);
+    });
+
+    it('decides once: off after the first start stays off at every later one', async () => {
+        localStorage.setItem('settings', JSON.stringify({ casparAutoStart: false }));
+        openV4().casparAutoStart = false;
+        await nextTick();
+        expect(openV4().casparAutoStart).toBe(false);
+        expect(openV4().casparAutoStart).toBe(false);
+    });
+
     it('turns on also when 3.x found the engine by itself, with no path in the settings', () => {
         localStorage.setItem('settings', JSON.stringify({ casparAutoStart: false, casparcgExecutablePath: '' }));
         expect(openV4().casparAutoStart).toBe(true);
@@ -40,6 +59,13 @@ describe('starting the engine after an upgrade from 3.x', () => {
     it('turns on for a station that never changed a setting and has only its rundown', () => {
         localStorage.setItem('rundown', '{}');
         expect(openV4().casparAutoStart).toBe(true);
+    });
+
+    // This save comes before the keys move to Windows Credential Manager.
+    it('leaves the keys of 3.x where they are until they are safe', () => {
+        localStorage.setItem('settings', JSON.stringify({ ingestorApiToken: 'test-token', aiApiKey: 'test-key' }));
+        openV4();
+        expect(stored()).toMatchObject({ casparAutoStart: true, ingestorApiToken: 'test-token', aiApiKey: 'test-key' });
     });
 
     it('stays off in a new installation that got a rundown and no setting', () => {

@@ -7,6 +7,15 @@ $AetherOrigin = 'http://tauri.localhost'
 $SecretJsonKeys = 'ingestorApiToken', 'aiApiKey'
 $Utf8 = New-Object Text.UTF8Encoding $false
 
+# Aether 4 keeps those keys in Windows Credential Manager (src-tauri/src/secrets.rs). The scripts
+# only ask whether one is there; they never read it.
+Add-Type -Namespace Aether -Name Vault -MemberDefinition @'
+[DllImport("advapi32.dll", EntryPoint = "CredReadW", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool Read(string target, int type, int flags, out IntPtr found);
+[DllImport("advapi32.dll", EntryPoint = "CredFree")] static extern void Free(IntPtr found);
+public static bool Has(string target) { IntPtr p; if (!Read(target, 1, 0, out p)) return false; Free(p); return true; }
+'@
+function Test-SavedKey([string]$Identifier, [string]$Key) { return [Aether.Vault]::Has("$Identifier/$Key") }
+
 function Read-Utf8([string]$Path) { return [IO.File]::ReadAllText($Path, $Utf8) }
 function New-ParentFolder([string]$Path) { $p = Split-Path -Parent $Path; if (-not (Test-Path -LiteralPath $p)) { New-Item -ItemType Directory -Force -Path $p | Out-Null } }
 function Write-Utf8([string]$Path, [string]$Text) { New-ParentFolder $Path; [IO.File]::WriteAllText($Path, $Text, $Utf8) }
@@ -154,6 +163,7 @@ function Resolve-SuitePaths {
         if ($running) { $data = Split-Path -Parent $running.Path }
     }
     return [ordered]@{
+        aetherIdentifier = $id
         aetherRoaming = $roaming; aetherLocal = $local
         webStorage = (Join-Path $local 'EBWebView\Default\Local Storage\leveldb')
         casparConfig = $config; casparTemplates = $templates; transcoderData = $data; mediaTarget = $null
