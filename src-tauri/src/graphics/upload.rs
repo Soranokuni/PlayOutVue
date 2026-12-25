@@ -359,6 +359,10 @@ fn broken_svg(why: impl std::fmt::Display) -> Refusal {
 /// Illustrator writes `<!DOCTYPE svg PUBLIC "…" "…">`, which says nothing a page needs. That much is
 /// taken out. One that declares something of its own stays, and `check_svg` refuses it.
 pub(super) fn without_plain_doctype(bytes: &[u8]) -> Cow<'_, [u8]> {
+    // Too large as it came, and perhaps cut off.
+    if bytes.len() > MAX_SVG_BYTES {
+        return bytes.into();
+    }
     let rest = |at: usize| bytes.get(at..).unwrap_or_default();
     let find = |at: usize, what: &[u8]| rest(at).windows(what.len()).position(|w| w == what).map(|i| at + i + what.len());
     let mut at = if bytes.starts_with(BOM) { BOM.len() } else { 0 };

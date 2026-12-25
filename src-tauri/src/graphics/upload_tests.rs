@@ -375,6 +375,10 @@ fn a_plain_doctype_is_taken_out_and_the_rest_is_what_it_was() {
         assert_eq!(stored(&format!("{start}{doctype}\r\n{drawing}")), format!("{start}\r\n{drawing}").as_bytes(), "{doctype}");
         assert_eq!(stored(&format!("{doctype}{drawing}")), drawing.as_bytes(), "{doctype}");
     }
+    // The size is that of the file as it came.
+    let large = desk.home.0.join("large.svg");
+    std::fs::write(&large, format!("{illustrator}{}", svg(&" ".repeat(512 * 1024 - 20)))).unwrap();
+    assert_eq!(import_file(&desk.bank, &large).unwrap_err().code, "file_too_large");
     // Everything else is still looked at.
     assert_eq!(desk.code(format!("{illustrator}{}", svg("<script/>")).as_bytes()), desk.code(svg("<script/>").as_bytes()));
     assert_ne!(desk.code(svg("<script/>").as_bytes()), "accepted");

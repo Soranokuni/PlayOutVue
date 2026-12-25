@@ -160,6 +160,8 @@ interface Artwork {
     isFresh: boolean;
     hasFailed: boolean;
     pending: Promise<void> | null;
+    /** Somebody went on without it. */
+    isMissed: boolean;
     askedAt: number;
     waitUntil: number;
     retryAt: number;
@@ -177,8 +179,14 @@ interface Artwork {
  * shows when one does not load), and an SVG is the one that was read last from
  * that path. When it was never read there is `keepLogo`, with the logo of before
  * for a page that is older and does not know it.
+ *
+ * `onLate` hears of each file that somebody went on without, when its read ends.
  */
-export function createAdvisorySvgCache(readSvg: (path: string) => Promise<string>, placeImage: (image: string) => Promise<unknown>) {
+export function createAdvisorySvgCache(
+    readSvg: (path: string) => Promise<string>,
+    placeImage: (image: string) => Promise<unknown>,
+    onLate: (hasFailed: boolean) => void = () => {},
+) {
     let cachedKey: string | null = null;
     const known = new Map<string, Artwork>();
     /** The SVG that is the station logo, or was until the settings named one that is not read yet. */
@@ -187,7 +195,7 @@ export function createAdvisorySvgCache(readSvg: (path: string) => Promise<string
     /** Asks for the file if that is due. */
     function ask(name: string, read: () => Promise<string | undefined>): Artwork {
         let art = known.get(name);
-        if (!art) known.set(name, art = { isFresh: false, hasFailed: false, pending: null, askedAt: 0, waitUntil: 0, retryAt: 0 });
+        if (!art) known.set(name, art = { isFresh: false, hasFailed: false, pending: null, isMissed: false, askedAt: 0, waitUntil: 0, retryAt: 0 });
         const now = Date.now();
         if (art.isFresh || art.pending || now < art.retryAt) return art;
         const file = art;
@@ -199,11 +207,15 @@ export function createAdvisorySvgCache(readSvg: (path: string) => Promise<string
                 file.markup ??= markup;
                 return;
             }
-            Object.assign(file, { markup, isFresh: true, hasFailed: false, pending: null });
+            const { isMissed } = file;
+            Object.assign(file, { markup, isFresh: true, hasFailed: false, pending: null, isMissed: false });
+            if (isMissed) onLate(false);
         }, (err) => {
             if (file.pending !== pending) return;
-            Object.assign(file, { hasFailed: true, pending: null, retryAt: Date.now() + ARTWORK_RETRY_MS });
+            const { isMissed } = file;
+            Object.assign(file, { hasFailed: true, pending: null, isMissed: false, retryAt: Date.now() + ARTWORK_RETRY_MS });
             console.warn('[CasparCG] This artwork is not available now:', name, err);
+            if (isMissed) onLate(true);
         });
         file.pending = pending;
         return file;
@@ -250,12 +262,16 @@ export function createAdvisorySvgCache(readSvg: (path: string) => Promise<string
     /** One limit for each read, however many ask. */
     async function settle(files: Artwork[], atMost = Infinity): Promise<void> {
         const now = Date.now();
-        await Promise.all(files.map(async ({ pending, askedAt, waitUntil }) => {
-            const left = Math.min(waitUntil, askedAt + atMost) - now;
-            if (!pending || left <= 0) return;
-            let timer: ReturnType<typeof setTimeout> | undefined;
-            await Promise.race([pending, new Promise<void>((resolve) => { timer = setTimeout(resolve, left); })]);
-            clearTimeout(timer);
+        await Promise.all(files.map(async (file) => {
+            const { pending } = file;
+            if (!pending) return;
+            const left = Math.min(file.waitUntil, file.askedAt + atMost) - now;
+            if (left > 0) {
+                let timer: ReturnType<typeof setTimeout> | undefined;
+                await Promise.race([pending, new Promise<void>((resolve) => { timer = setTimeout(resolve, left); })]);
+                clearTimeout(timer);
+            }
+            if (file.pending) file.isMissed = true;
         }));
     }
 
@@ -268,25 +284,25 @@ export function createAdvisorySvgCache(readSvg: (path: string) => Promise<string
         },
         /**
          * `get` for what must not wait for a disk that does not answer. `isLate`: a file is still
-         * being read, `whenRead` says when it is done. `isFirst`: no SVG was read yet.
+         * being read. `hasGap`: there is nothing to show in the place of one that was never read.
          */
-        async getSoon(settings: AdvisorySettings): Promise<{ svgs: AdvisorySvgs; isLate: boolean; isFirst: boolean }> {
-            const files = wanted(settings);
-            await settle(files, ARTWORK_SOON_MS);
+        async getSoon(settings: AdvisorySettings): Promise<{ svgs: AdvisorySvgs; isLate: boolean; isLogoLate: boolean; hasGap: boolean }> {
+            await settle(wanted(settings), ARTWORK_SOON_MS);
+            const { logoSvgPath, logoImage, ratings } = namesIn(settings);
+            const isPending = (name: string) => !!known.get(name)?.pending;
+            const svgs = now(settings);
+            const isLogoLate = isPending(logoSvgPath) || isPending(logoImage);
             return {
-                svgs: now(settings),
-                isLate: files.some((art) => art.pending !== null),
-                isFirst: ![...known.values()].some((art) => art.markup !== undefined),
+                svgs,
+                isLogoLate,
+                isLate: isLogoLate || ratings.some(([, path]) => isPending(path)),
+                hasGap: (!!svgs.keepLogo && !svgs.customLogoSvg) || ratings.some(([, path]) => known.get(path)?.markup === undefined),
             };
-        },
-        /** Waits as long as it takes, also for one that fails. */
-        async whenRead(settings: AdvisorySettings): Promise<void> {
-            await Promise.all(wanted(settings).map((art) => art.pending));
         },
         /** Everything is read again, and waited for. What was read last stays as the way out. */
         invalidate() {
             cachedKey = null;
-            for (const art of known.values()) Object.assign(art, { isFresh: false, hasFailed: false, pending: null, retryAt: 0 });
+            for (const art of known.values()) Object.assign(art, { isFresh: false, hasFailed: false, pending: null, isMissed: false, retryAt: 0 });
         },
     };
 }

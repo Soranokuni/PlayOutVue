@@ -847,6 +847,9 @@ let engineInstanceUnlisten: (() => void) | null = null;
 const advisorySvgCache = createAdvisorySvgCache(
     (path) => invoke<string>('read_svg_file', { path }),
     (image) => invoke('graphics_logo_image', { image }),
+    (hasFailed) => {
+        drawLateArtwork(hasFailed).catch((error) => console.warn('[CasparCG] The artwork that came late was not drawn', error));
+    },
 );
 
 /** Only our own template, on both sides: `playout/advisory` may be asked to leave the logo out. */
@@ -965,24 +968,23 @@ const styleKey = (settings: any, svgs: AdvisorySvgs) => `${graphicsMode} ${advis
 
 /**
  * The artwork for a row that is about to go out. A disk that does not answer holds it for a
- * moment only: it goes with what was read before, and the page keeps the logo it shows. While
- * nothing was read yet it waits as long as any other payload.
+ * moment only: it goes with what was read before, and `drawLateArtwork` does the rest. With
+ * nothing to show in the place of a file it waits as long as any other payload.
  */
 async function artworkForRow(settings: any): Promise<{ svgs: AdvisorySvgs; isLate: boolean }> {
     const soon = await advisorySvgCache.getSoon(settings);
-    if (!soon.isLate || !soon.isFirst) return soon;
+    if (!soon.isLate || !soon.hasGap) return soon;
     await advisorySvgCache.get(settings);
     return advisorySvgCache.getSoon(settings);
 }
 
 /**
  * `forkStyleKey()` for the queue behind the clip on air: it is filled with the artwork that
- * there is, and again with the rest when that is read.
+ * there is, and again with the rest (`drawLateArtwork`).
  */
 async function forkStyleKeySoon(): Promise<string> {
     const settings = getSettingsSnapshot() as any;
-    const { svgs, isLate } = await artworkForRow(settings);
-    if (isLate) void advisorySvgCache.whenRead(settings).then(scheduleForkSync);
+    const { svgs } = await artworkForRow(settings);
     return styleKey(settings, svgs);
 }
 
@@ -1020,7 +1022,7 @@ async function forkComplianceActions(item: PlayoutItem, tag: string) {
         pageDraws(mode, data, advisoryTemplateName(settings as any), tag),
         { logo: logoPage.loaded || isPageScheduled(logoPage), badge: badgePage.loaded || isPageScheduled(badgePage) },
     );
-    // With its design on the record, `redrawIfBehind` gives it the new SVGs when they are read.
+    // With its design on the record, `redrawIfBehind` sees what it misses when that is read.
     const style = isLate ? { style: styleKey(settings, svgs) } : {};
     return { actions, record: { mode, addsTemplate, addsLogo, clearsLogo, ...style } };
 }
@@ -3296,6 +3298,26 @@ async function drawChosenLogo(): Promise<void> {
     forkGraphicsChanged();
 }
 
+/** The STOP, by its `playToken`, that ended without the logo of the station. */
+let stopToFinish: number | null = null;
+/** The read of a file has ended, and something went out without it. */
+async function drawLateArtwork(hasFailed: boolean): Promise<void> {
+    if (!isCasparConnected.value) return;
+    if (stopToFinish === playToken) {
+        await finishStopGraphics();
+        return;
+    }
+    if (hasFailed) return;
+    scheduleForkSync();
+    const tag = isForkMode() && isCasparPlaying.value ? forkForegroundTag : null;
+    const record = tag ? forkClips.get(tag) : undefined;
+    if (tag && record?.style !== undefined && lastAppliedComplianceItem) {
+        await redrawIfBehind(tag, record, lastAppliedComplianceItem);
+    } else {
+        await drawChosenLogo();
+    }
+}
+
 /** The page of the logo has drawn before the page on 32, with the same logo, goes away. */
 const CONVERSION_OVERLAP_MS = 700;
 /// The last conversion. Resolves when it is done or has cleaned up after itself.
@@ -3380,9 +3402,10 @@ async function takeBadgeOff(): Promise<void> {
     }
     if (!staysLogo) return;
     const settings = getSettingsSnapshot() as any;
-    // The video is still on air, so this waits for no file: a logo that was not read yet stays
-    // on its page as it is.
-    const svgs = advisorySvgCache.now(settings);
+    // The video is still on air, and a take may be right behind: nothing is waited for, unless
+    // this is the first to need the logo. Then it is as long as a disk that answers takes.
+    let svgs = advisorySvgCache.now(settings);
+    if (svgs.keepLogo && !svgs.customLogoSvg) ({ svgs } = await advisorySvgCache.getSoon(settings));
     if (svgs.keepLogo && !svgs.customLogoSvg && graphicsMode === 'combined' && badgePage.loaded) {
         // An older page would draw its own logo instead. One with the badge on it goes.
         forgetPage(badgePage);
@@ -3401,19 +3424,15 @@ async function takeBadgeOff(): Promise<void> {
  * stays, without a tag, and the page of 32 is loaded again, empty, for the next take.
  */
 async function finishStopGraphics(): Promise<void> {
+    stopToFinish = null;
     if (staysLogoAtStop()) {
         const token = playToken;
-        const settings = getSettingsSnapshot() as any;
-        const { isLate } = await advisorySvgCache.getSoon(settings);
+        const { isLogoLate } = await advisorySvgCache.getSoon(getSettingsSnapshot() as any);
         if (token !== playToken) return;
-        if (isLate) {
-            // The STOP ends here all the same. The rest is done when the files are read,
-            // unless something else was ordered meanwhile.
+        if (isLogoLate) {
+            // The STOP ends here all the same. `drawLateArtwork` does the rest, unless a take comes first.
+            stopToFinish = token;
             await takeBadgeOff();
-            const order = graphicsOrders;
-            void advisorySvgCache.whenRead(settings).then(async () => {
-                if (token === playToken && order === graphicsOrders && isCasparConnected.value) await finishStopGraphics();
-            }).catch((error) => console.warn('[CasparCG] Drawing the logo after STOP failed', error));
             pushCheckpoint('');
             return;
         }
@@ -3596,8 +3615,6 @@ async function runEngineRecovery(loss: EngineLossSnapshot) {
 }
 
 const performHandshake = async () => {
-    // Not awaited: a STOP uses the SVGs that there are, and it can be the first to need them.
-    void advisorySvgCache.get(getSettingsSnapshot() as any);
     await ensureFeedbackListener();
     await sendRawCommandCore('INFO');
     await detectEngineMode();
