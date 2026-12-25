@@ -4,7 +4,7 @@ let lastWrite: Promise<unknown> = Promise.resolve();
 </script>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { open } from '@tauri-apps/plugin-dialog';
 import {
   brandVersions,
@@ -21,6 +21,7 @@ import {
 } from '../../services/brandKit';
 import type { GraphicVersion, ImportedAsset } from '../../services/graphicsBank';
 import { useSettingsStore } from '../../stores/settings';
+import { moveFocus } from '../../lib/moveFocus';
 import { refusalText } from '../../lib/refusalText';
 import { vTooltip } from '../../lib/tooltip';
 import { t, tn } from '../../i18n';
@@ -39,14 +40,21 @@ import BrandKitNote from './BrandKitNote.vue';
  * all of them except a restore, which asks.
  */
 const props = defineProps<{
-  /** The changed parts, kept outside so that they outlive a look at another section. */
-  unsaved: Partial<BrandData> | null;
+  /**
+   * The changed parts, in an object of the parent, so that they outlive a look at another section.
+   * It is written here: a call that ends after this screen is gone could not emit any more.
+   */
+  unsaved: { parts: Partial<BrandData> | null };
 }>();
-const emit = defineEmits<{ (e: 'update:unsaved', unsaved: Partial<BrandData> | null): void }>();
+/** The one that this screen opened with, also when the parent has started a new one. */
+const edits = props.unsaved;
 
 const FAMILIES: BrandFont['family'][] = ['Inter', 'Montserrat', 'Roboto', 'Roboto Mono'];
 /** The limit of the bank for a name of a colour and a role of a font. */
 const MAX_NAME = 60;
+/** More are refused by the bank (src-tauri/src/graphics/brand.rs). */
+const MAX_COLORS = 64;
+const MAX_FONTS = 20;
 type Action = 'save' | 'import' | 'export' | 'remove' | 'restore';
 const NEW_COLOR = '#808080';
 
@@ -66,6 +74,9 @@ const noteAt = ref<Action | ''>('');
 const problem = ref('');
 /** The pictures are read again after an import: it repairs a damaged one. */
 const imports = ref(0);
+const root = ref<HTMLElement | null>(null);
+/** The button that opened the question. */
+let asker: HTMLElement | null = null;
 let isGone = false;
 
 const copy = <T,>(value: T): T => JSON.parse(JSON.stringify(value));
@@ -82,7 +93,44 @@ const unsavedParts = computed<Partial<BrandData> | null>(() => {
   };
   return Object.keys(parts).length ? copy(parts) : null;
 });
-watch(unsavedParts, (parts) => emit('update:unsaved', parts));
+watch(unsavedParts, (parts) => {
+  edits.parts = parts;
+});
+
+/*
+ * The focus stays in this screen. On the body, the shortcuts would go to the rundown behind it.
+ */
+const pressed = (event: Event) => event.currentTarget as HTMLElement;
+const isFocusLost = () => {
+  const active = document.activeElement;
+  return !!root.value && (!active || active === document.body || active.matches(':disabled'));
+};
+/** Called before a change, returns what to call after it: focuses `button`, or what is next to it. */
+const focusNear = (button: Element | null) => {
+  const group = [...(button?.closest('.bk-actions, .bk-part')?.querySelectorAll<HTMLElement>('button, summary') ?? [])];
+  const at = group.findIndex((one) => one === button);
+  const near = at < 0 ? [] : [...group.slice(at), ...group.slice(0, at).reverse()];
+  return () => {
+    const importButton = root.value?.querySelector<HTMLElement>('[data-testid="brand-import"]') ?? null;
+    return [...near, importButton, root.value].some((one) => moveFocus(one));
+  };
+};
+/** For a button that goes away with what it changes. */
+const changeFrom = async (button: Element | null, change: () => void) => {
+  const focus = focusNear(button);
+  change();
+  await nextTick();
+  focus();
+};
+const removeRow = (rows: unknown[], i: number, event: Event) => changeFrom(pressed(event), () => rows.splice(i, 1));
+const addRow = async <T,>(rows: T[], row: T, event: Event) => {
+  const part = pressed(event).closest('.bk-part');
+  rows.push(row);
+  await nextTick();
+  // It was the last one that fits, and the button is off.
+  if (isFocusLost()) moveFocus([...(part?.querySelectorAll('.bk-row') ?? [])].at(-1)?.querySelector<HTMLElement>('[type="text"]') ?? null);
+};
+const closeNote = () => changeFrom(document.activeElement, () => (note.value = null));
 
 /** Takes what the bank holds now. A part that is no longer as in `settled` was edited, and stays. */
 const accept = (next: Brand, settled: BrandData) => {
@@ -91,7 +139,9 @@ const accept = (next: Brand, settled: BrandData) => {
   const kept = { colors: pick('colors'), fonts: pick('fonts'), positions: pick('positions') };
   brand.value = next;
   draft.value = kept;
-  void readVersions();
+  // Now, and not by the watch: it does not run when this screen is gone, or when nothing was unsaved.
+  edits.parts = unsavedParts.value;
+  if (!isGone) void readVersions();
 };
 
 let versionsTurn = 0;
@@ -99,8 +149,12 @@ const readVersions = async () => {
   const turn = ++versionsTurn;
   const found = await brandVersions().catch(() => null);
   if (isGone || turn !== versionsTurn) return;
+  const focus = focusNear(document.activeElement);
+  const hadFocus = root.value?.contains(document.activeElement);
   versions.value = found ?? [];
   areVersionsLost.value = !found;
+  await nextTick();
+  if (hadFocus && isFocusLost()) focus();
 };
 
 const refused = (why: unknown) => (note.value = { isProblem: true, ...refusalText(why), lines: [] });
@@ -112,7 +166,7 @@ const load = async () => {
     await lastWrite;
     const next = await getBrand();
     if (isGone) return;
-    draft.value = { ...copy(next.data), ...copy(props.unsaved ?? {}) };
+    draft.value = { ...copy(next.data), ...copy(edits.parts ?? {}) };
     accept(next, next.data);
     state.value = 'ready';
   } catch (why) {
@@ -123,35 +177,50 @@ const load = async () => {
 };
 
 /** Runs one thing at a time. A second click on the same button is not a second call. */
-const run = async (what: Action, work: () => Promise<void>) => {
+const run = async (what: Action, button: HTMLElement | null, work: () => Promise<void>) => {
   if (busy.value) return;
+  const focus = focusNear(button);
   busy.value = noteAt.value = what;
   note.value = null;
+  // Every button that starts something is off until it ends.
+  void nextTick(() => isFocusLost() && moveFocus(root.value));
   try {
     await work();
   } catch (why) {
     if (!isGone) refused(why);
   } finally {
     busy.value = '';
+    await nextTick();
+    if (isFocusLost() || (root.value && document.activeElement === root.value)) focus();
   }
 };
-const write = <T,>(call: Promise<T>): Promise<T> => {
-  lastWrite = call.catch(() => {});
-  return call;
+/** `settle` also runs when this screen is gone, and before the next one reads the kit. */
+const write = <T,>(call: Promise<T>, settle: (answer: T) => void): Promise<T> => {
+  const settled = call.then((answer) => {
+    settle(answer);
+    return answer;
+  });
+  lastWrite = settled.catch(() => {});
+  return settled;
 };
 
-const save = () =>
-  run('save', async () => {
+const save = (event: Event) =>
+  run('save', pressed(event), async () => {
     const sent = copy(draft.value);
-    const next = await write(setBrand(sent));
+    await write(setBrand(sent), (next) => accept(next, sent));
     if (isGone) return;
-    accept(next, sent);
     say(t('brand.saved'));
   });
 
-const discard = () => {
-  if (brand.value) draft.value = copy(brand.value.data);
-  note.value = null;
+const discard = (event: Event) =>
+  changeFrom(pressed(event), () => {
+    if (brand.value) draft.value = copy(brand.value.data);
+    note.value = null;
+  });
+
+const askFirst = (about: NonNullable<typeof question.value>, event: Event) => {
+  asker = pressed(event);
+  question.value = about;
 };
 
 const answerYes = () => {
@@ -160,19 +229,17 @@ const answerYes = () => {
   if (!asked || !brand.value) return;
   if ('logo' in asked) {
     const { sha256, name } = asked.logo;
-    void run('remove', async () => {
-      const next = await write(removeBrandLogo(sha256));
+    void run('remove', asker, async () => {
+      await write(removeBrandLogo(sha256), (next) => accept(next, brand.value!.data));
       if (isGone) return;
-      accept(next, brand.value!.data);
       say(t('brand.logoRemoved', { name }));
     });
   } else {
     const { version } = asked;
-    void run('restore', async () => {
+    void run('restore', asker, async () => {
       const before = copy(draft.value);
-      const next = await write(restoreBrand(version));
+      await write(restoreBrand(version), (next) => accept(next, isGone ? draft.value : before));
       if (isGone) return;
-      accept(next, before);
       say(t('brand.restored', { version }));
     });
   }
@@ -186,20 +253,21 @@ const pickFolder = async (title: string) => {
 const WARNINGS = { no_alpha: 'brand.warnNoAlpha', no_view_box: 'brand.warnNoViewBox' } as const;
 const warningsOf = (asset: ImportedAsset) => asset.warnings.map((warning) => `${asset.source}: ${t(WARNINGS[warning])}`);
 
-const importFolder = () =>
-  run('import', async () => {
+const importFolder = (event: Event) =>
+  run('import', pressed(event), async () => {
     const folder = await pickFolder(t('brand.import'));
     if (!folder) return;
-    const { brand: next, imported } = await write(importBrand(folder));
+    const { imported } = await write(importBrand(folder), ({ brand: next }) => {
+      accept(next, brand.value!.data);
+      imports.value++;
+    });
     if (isGone) return;
-    accept(next, brand.value!.data);
-    imports.value++;
     const came = tn('brand.imported', imported.length);
     say(unsavedParts.value ? `${came} ${t('brand.editsKept')}` : came, imported.flatMap(warningsOf));
   });
 
-const exportFolder = () =>
-  run('export', async () => {
+const exportFolder = (event: Event) =>
+  run('export', pressed(event), async () => {
     const folder = await pickFolder(t('brand.export'));
     if (!folder) return;
     const count = await exportBrand(folder);
@@ -236,14 +304,14 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="bk">
+  <div ref="root" class="bk" tabindex="-1">
     <p class="bk-hint">{{ t('brand.hint') }}</p>
 
     <p v-if="state === 'loading'" class="bk-hint" role="status">{{ t('brand.loading') }}</p>
 
     <EmptyState v-else-if="state === 'refused'" v-tooltip="problem" compact icon="alert" :title="t('bar.bankProblem')" data-testid="brand-refused">
       <template #action>
-        <BaseButton size="sm" icon="refresh" @click="load">{{ t('common.retry') }}</BaseButton>
+        <BaseButton size="sm" icon="refresh" @click="changeFrom(pressed($event), load)">{{ t('common.retry') }}</BaseButton>
       </template>
     </EmptyState>
 
@@ -266,7 +334,7 @@ onBeforeUnmount(() => {
                   icon="close"
                   :label="t('brand.removeLabel', { name: logo.name })"
                   :disabled="!!busy"
-                  @click="question = { logo }"
+                  @click="askFirst({ logo }, $event)"
                 />
               </div>
               <span v-if="logo.medium" class="bk-line">{{ logo.medium }}</span>
@@ -275,7 +343,7 @@ onBeforeUnmount(() => {
             </div>
           </li>
         </ul>
-        <BrandKitNote v-if="note && noteAt === 'remove'" v-bind="note" @close="note = null" />
+        <BrandKitNote v-if="note && noteAt === 'remove'" v-bind="note" @close="closeNote" />
       </div>
 
       <div class="bk-part">
@@ -284,9 +352,18 @@ onBeforeUnmount(() => {
           <input v-model="color.value" class="bk-swatch" type="color" :aria-label="t('brand.colorPick')" />
           <input v-model="color.name" class="input" type="text" :maxlength="MAX_NAME" :placeholder="t('brand.colorName')" :aria-label="t('brand.colorName')" />
           <input v-model.trim="color.value" class="input bk-short bk-mono" type="text" maxlength="7" spellcheck="false" :aria-label="t('brand.colorValue')" />
-          <BaseButton variant="icon" size="sm" icon="close" :label="t('brand.removeLabel', { name: color.name || color.value })" @click="draft.colors.splice(i, 1)" />
+          <BaseButton variant="icon" size="sm" icon="close" :label="t('brand.removeLabel', { name: color.name || color.value })" @click="removeRow(draft.colors, i, $event)" />
         </div>
-        <BaseButton size="sm" variant="ghost" icon="plus" @click="draft.colors.push({ name: '', value: NEW_COLOR })">{{ t('brand.addColor') }}</BaseButton>
+        <BaseButton
+          size="sm"
+          variant="ghost"
+          icon="plus"
+          :disabled="draft.colors.length >= MAX_COLORS"
+          :title="draft.colors.length >= MAX_COLORS ? t('brand.colorsFull', { max: MAX_COLORS }) : ''"
+          @click="addRow(draft.colors, { name: '', value: NEW_COLOR }, $event)"
+        >
+          {{ t('brand.addColor') }}
+        </BaseButton>
       </div>
 
       <div class="bk-part">
@@ -296,9 +373,18 @@ onBeforeUnmount(() => {
             <option v-for="family in FAMILIES" :key="family" :value="family">{{ family }}</option>
           </select>
           <input v-model="font.role" class="input" type="text" :maxlength="MAX_NAME" :placeholder="t('brand.fontRole')" :aria-label="t('brand.fontRole')" />
-          <BaseButton variant="icon" size="sm" icon="close" :label="t('brand.removeLabel', { name: font.role || font.family })" @click="draft.fonts.splice(i, 1)" />
+          <BaseButton variant="icon" size="sm" icon="close" :label="t('brand.removeLabel', { name: font.role || font.family })" @click="removeRow(draft.fonts, i, $event)" />
         </div>
-        <BaseButton size="sm" variant="ghost" icon="plus" @click="draft.fonts.push({ family: 'Inter', role: '' })">{{ t('brand.addFont') }}</BaseButton>
+        <BaseButton
+          size="sm"
+          variant="ghost"
+          icon="plus"
+          :disabled="draft.fonts.length >= MAX_FONTS"
+          :title="draft.fonts.length >= MAX_FONTS ? t('brand.fontsFull', { max: MAX_FONTS }) : ''"
+          @click="addRow(draft.fonts, { family: 'Inter', role: '' }, $event)"
+        >
+          {{ t('brand.addFont') }}
+        </BaseButton>
       </div>
 
       <div class="bk-part">
@@ -325,7 +411,7 @@ onBeforeUnmount(() => {
         <BaseButton v-if="unsavedParts" variant="ghost" :disabled="!!busy" data-testid="brand-discard" @click="discard">{{ t('brand.discard') }}</BaseButton>
       </div>
 
-      <BrandKitNote v-if="note && noteAt === 'save'" v-bind="note" @close="note = null" />
+      <BrandKitNote v-if="note && noteAt === 'save'" v-bind="note" @close="closeNote" />
 
       <details v-if="brand.version" class="bk-part">
         <summary class="bk-title bk-summary">{{ t('brand.versions') }}</summary>
@@ -336,10 +422,10 @@ onBeforeUnmount(() => {
             <span class="bk-line">{{ whenOf(one) }}</span>
             <span class="bk-line bk-note-of" :title="one.note">{{ one.note }}</span>
             <span v-if="one.version === brand.version" class="bk-line">{{ t('brand.versionNow') }}</span>
-            <BaseButton v-else size="sm" variant="ghost" icon="restore" :disabled="!!busy" @click="question = { version: one.version }">{{ t('brand.restore') }}</BaseButton>
+            <BaseButton v-else size="sm" variant="ghost" icon="restore" :disabled="!!busy" @click="askFirst({ version: one.version }, $event)">{{ t('brand.restore') }}</BaseButton>
           </li>
         </ul>
-        <BrandKitNote v-if="note && noteAt === 'restore'" v-bind="note" @close="note = null" />
+        <BrandKitNote v-if="note && noteAt === 'restore'" v-bind="note" @close="closeNote" />
       </details>
 
       <div class="bk-part">
@@ -348,7 +434,7 @@ onBeforeUnmount(() => {
           <BaseButton icon="folder" :disabled="!!busy" :loading="busy === 'export'" data-testid="brand-export" @click="exportFolder">{{ t('brand.export') }}</BaseButton>
         </div>
         <p class="bk-hint">{{ t('brand.importHint') }}</p>
-        <BrandKitNote v-if="note && (noteAt === 'import' || noteAt === 'export')" v-bind="note" @close="note = null" />
+        <BrandKitNote v-if="note && (noteAt === 'import' || noteAt === 'export')" v-bind="note" @close="closeNote" />
       </div>
     </template>
 
@@ -376,6 +462,7 @@ onBeforeUnmount(() => {
 }
 .bk {
   gap: var(--space-5);
+  outline: none;
 }
 .bk-part {
   gap: var(--space-2);

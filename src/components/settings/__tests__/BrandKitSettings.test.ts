@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
+import { reactive } from 'vue';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
@@ -10,6 +11,7 @@ import { tooltipTextOf } from '../../../lib/tooltip';
 import { refusalText } from '../../../lib/refusalText';
 import { clearToasts, toasts } from '../../../lib/toasts';
 import SettingsModal from '../../SettingsModal.vue';
+import BankPicture from '../BankPicture.vue';
 import BrandKitSettings from '../BrandKitSettings.vue';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
@@ -17,6 +19,7 @@ vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn().mockResolvedValue(() =
 vi.mock('@tauri-apps/plugin-dialog', () => ({ ask: vi.fn(), message: vi.fn(), open: vi.fn() }));
 
 enableAutoUnmount(afterEach);
+afterEach(() => vi.unstubAllGlobals());
 
 const logo = (n: number, more: Partial<BrandLogo> = {}): BrandLogo => ({
   sha256: String(n).repeat(64), mime: 'image/svg+xml', width: 40, height: 10, hasAlpha: true, source: `sample-${n}.svg`,
@@ -35,6 +38,8 @@ const later = <T>() => Promise.withResolvers<T>();
 const calls = (command: string) => vi.mocked(invoke).mock.calls.filter(([name]) => name === command).map(([, args]) => args as any);
 
 beforeEach(() => {
+  // Without it a picture is read at once.
+  vi.stubGlobal('IntersectionObserver', undefined);
   setActivePinia(createPinia());
   clearToasts();
   answers = {
@@ -49,9 +54,9 @@ beforeEach(() => {
   });
 });
 
-const show = async (unsaved: Partial<BrandData> | null = null) => {
+const show = async () => {
   const screen = mount(BrandKitSettings, {
-    props: { unsaved, 'onUpdate:unsaved': (parts: Partial<BrandData> | null) => void screen.setProps({ unsaved: parts }) },
+    props: { unsaved: reactive<{ parts: Partial<BrandData> | null }>({ parts: null }) },
     attachTo: document.body,
     global: { stubs: { teleport: true } },
   });
@@ -139,7 +144,7 @@ describe('the Brand Kit', () => {
     answer.resolve(kit(2, [logo(1)], data('#112233', { colors: [{ name: 'Ένα', value: '#112233' }] })));
     await flushPromises();
     expect(colorName().element.value).toBe('Δύο');
-    expect(screen.props('unsaved')).toEqual({ colors: [{ name: 'Δύο', value: '#112233' }] });
+    expect(screen.props('unsaved').parts).toEqual({ colors: [{ name: 'Δύο', value: '#112233' }] });
   });
 
   it('keeps the edits when a save is refused, and says why in the language of the app', async () => {
@@ -150,7 +155,7 @@ describe('the Brand Kit', () => {
     expect(note().text()).toContain('Κάθε χρώμα θέλει όνομα');
     expect(screen.text()).not.toContain('empty');
     expect(tooltipTextOf(note().get('[tabindex="0"]').element as HTMLElement)).toBe('The name of a colour is empty.');
-    expect(screen.props('unsaved')).toEqual({ colors: [{ name: '', value: '#112233' }] });
+    expect(screen.props('unsaved').parts).toEqual({ colors: [{ name: '', value: '#112233' }] });
     expect(screen.get<HTMLButtonElement>('[data-testid="brand-save"]').element.disabled).toBe(false);
   });
 
@@ -183,7 +188,7 @@ describe('the Brand Kit', () => {
     expect(calls('bank_asset_data')).toHaveLength(4);
 
     await click('[data-testid="brand-discard"]');
-    expect([colorName().element.value, screen.props('unsaved')]).toEqual(['Χρώμα', null]);
+    expect([colorName().element.value, screen.props('unsaved').parts]).toEqual(['Χρώμα', null]);
   });
 
   it('does nothing when no folder is chosen, and exports to the one that is', async () => {
@@ -206,7 +211,7 @@ describe('the Brand Kit', () => {
     expect(screen.get('[role="dialog"]').text()).toContain('Οι αλλαγές που δεν αποθήκευσες θα χαθούν.');
     await confirm();
     expect(calls('brand_restore')).toEqual([{ version: 1 }]);
-    expect([colorName().element.value, screen.props('unsaved')]).toEqual(['Χρώμα', null]);
+    expect([colorName().element.value, screen.props('unsaved').parts]).toEqual(['Χρώμα', null]);
   });
 
   it('starts nothing else while an import runs', async () => {
@@ -338,5 +343,335 @@ describe('the Brand Kit inside the Settings', () => {
     button('Cancel').click();
     await flushPromises();
     expect(settings.emitted('close')).toHaveLength(1);
+  });
+
+  const click = async (target: HTMLElement) => {
+    target.focus();
+    target.click();
+    await flushPromises();
+  };
+  const at = (id: string) => document.body.querySelector<HTMLButtonElement>(`[data-testid="${id}"]`)!;
+  const back = async () => {
+    await click(button('Graphics (CG)'));
+    await vi.waitFor(() => expect(colorName()).toBeTruthy());
+  };
+  const saveSettings = async (settings: Awaited<ReturnType<typeof openSettings>>) => {
+    (settings.vm as any).localState.debugMode = !(settings.vm as any).localState.debugMode;
+    await flushPromises();
+    await click(button('Save'));
+    return settings.emitted('close')?.length ?? 0;
+  };
+  const named = (name: string, value = '#112233') => data(value, { colors: [{ name, value }] });
+  /** Presses Save in the kit, with an edit, and goes to another section before the answer. */
+  const leaveDuringSave = async () => {
+    const answer = later<Brand>();
+    answers.brand_set = answer.promise;
+    const settings = await openSettings();
+    await click(at('brand-save'));
+    return { settings, answer };
+  };
+  const confirmRestore = async () => {
+    await click(document.body.querySelector<HTMLElement>('[data-testid="brand-version"] button')!);
+    await click(document.body.querySelector<HTMLElement>('.modal-footer .btn--danger')!);
+  };
+
+  describe('left while a call runs', () => {
+    it.each(['before', 'after'])('has nothing unsaved when the save succeeds %s the return', async (when) => {
+      const { settings, answer } = await leaveDuringSave();
+      await click(button('Hardware'));
+      if (when === 'after') await click(button('Graphics (CG)'));
+      answers.brand_get = kit(2, [], named('Άλλο'));
+      answer.resolve(kit(2, [], named('Άλλο')));
+      await flushPromises();
+      await back();
+      expect([colorName().value, at('brand-save').disabled]).toEqual(['Άλλο', true]);
+      expect(await saveSettings(settings)).toBe(1);
+    });
+
+    it('lets the Save of the Settings close when the save succeeds and nobody returns', async () => {
+      const { settings, answer } = await leaveDuringSave();
+      await click(button('Hardware'));
+      answer.resolve(kit(2, [], named('Άλλο')));
+      await flushPromises();
+      expect(await saveSettings(settings)).toBe(1);
+      expect(toasts.value.map((toast) => toast.message)).toEqual(['Settings saved']);
+    });
+
+    it('keeps what was typed after the save began', async () => {
+      const { settings, answer } = await leaveDuringSave();
+      colorName().value = 'Χρώμα';
+      colorName().dispatchEvent(new Event('input'));
+      await click(button('Hardware'));
+      answers.brand_get = kit(2, [], named('Άλλο'));
+      answer.resolve(kit(2, [], named('Άλλο')));
+      await flushPromises();
+      expect(await saveSettings(settings)).toBe(0);
+      await back();
+      expect([colorName().value, at('brand-save').disabled]).toEqual(['Χρώμα', false]);
+    });
+
+    it('does not bring the dropped edits back over a restored version', async () => {
+      const answer = later<Brand>();
+      answers.brand_versions = [about(2), about(1)];
+      answers.brand_get = kit(2, []);
+      answers.brand_restore = answer.promise;
+      const settings = await openSettings();
+      await confirmRestore();
+      expect(calls('brand_restore')).toHaveLength(1);
+      await click(button('Hardware'));
+      answers.brand_get = kit(3, [], named('Παλιό', '#445566'));
+      answer.resolve(kit(3, [], named('Παλιό', '#445566')));
+      await flushPromises();
+      await back();
+      expect([colorName().value, at('brand-discard')]).toEqual(['Παλιό', null]);
+      expect(await saveSettings(settings)).toBe(1);
+    });
+
+    it('keeps the edits when the save fails', async () => {
+      const { settings, answer } = await leaveDuringSave();
+      await click(button('Hardware'));
+      answer.reject({ code: 'bank_unavailable', detail: 'x' });
+      await flushPromises();
+      expect(await saveSettings(settings)).toBe(0);
+      await back();
+      expect([colorName().value, at('brand-save').disabled]).toEqual(['Άλλο', false]);
+    });
+
+    it.each([false, true])('brings nothing back into Settings that were closed and opened again (fails: %s)', async (fails) => {
+      const { settings, answer } = await leaveDuringSave();
+      colorName().value = 'Τρίτο';
+      colorName().dispatchEvent(new Event('input'));
+      await flushPromises();
+      await click(button('Cancel'));
+      await settings.setProps({ isOpen: false });
+      await settings.setProps({ isOpen: true });
+      const now = named(fails ? 'Χρώμα' : 'Άλλο');
+      answers.brand_get = kit(2, [], now);
+      if (fails) answer.reject({ code: 'bank_unavailable', detail: 'x' });
+      else answer.resolve(kit(2, [], now));
+      await flushPromises();
+      await vi.waitFor(() => expect(colorName()).toBeTruthy());
+      expect([colorName().value, at('brand-discard')]).toEqual([now.colors[0]!.name, null]);
+    });
+
+    it('reports that nothing is unsaved when the kit already has the edits', async () => {
+      const settings = await openSettings();
+      await click(button('Hardware'));
+      answers.brand_get = kit(2, [], named('Άλλο'));
+      await back();
+      expect(await saveSettings(settings)).toBe(1);
+    });
+  });
+
+  describe('the focus', () => {
+    /** Where the keys go. A disabled button has lost them, and the body gives them to the rundown. */
+    const focused = () => {
+      const active = document.activeElement as HTMLElement | null;
+      expect(active?.closest('[role="dialog"]') ?? null).not.toBeNull();
+      expect(active!.matches(':disabled')).toBe(false);
+      return active!;
+    };
+    const rows = (id: string) => [...document.body.querySelectorAll<HTMLElement>(`[data-testid="${id}"]`)];
+    const removeOf = (row: HTMLElement) => row.querySelector<HTMLElement>('.btn--icon')!;
+
+    it.each([
+      ['brand-color', 'Νέο χρώμα'],
+      ['brand-font', 'Νέα γραμματοσειρά'],
+    ])('goes from a removed %s to the next one, and then to its add button', async (id, add) => {
+      answers.brand_get = kit(1, [], data('#112233', {
+        colors: [{ name: 'Α', value: '#111111' }, { name: 'Β', value: '#222222' }],
+        fonts: [{ family: 'Inter', role: 'Α' }, { family: 'Roboto', role: 'Β' }],
+      }));
+      await openSettings();
+      await click(removeOf(rows(id)[0]!));
+      expect(rows(id)).toHaveLength(1);
+      expect(focused()).toBe(removeOf(rows(id)[0]!));
+      const held = new KeyboardEvent('keydown', { key: 'Enter', repeat: true, cancelable: true });
+      focused().dispatchEvent(held);
+      expect(held.defaultPrevented).toBe(true);
+      await click(removeOf(rows(id)[0]!));
+      expect(focused()).toBe(button(add));
+    });
+
+    it('goes to Import after the edits are undone', async () => {
+      await openSettings();
+      await click(at('brand-discard'));
+      expect(focused()).toBe(at('brand-import'));
+    });
+
+    it.each([false, true])('stays while the kit is saved, and after it (fails: %s)', async (fails) => {
+      const { answer } = await leaveDuringSave();
+      focused();
+      if (fails) answer.reject({ code: 'bank_unavailable', detail: 'x' });
+      else answer.resolve(kit(2, [], named('Άλλο')));
+      await flushPromises();
+      expect(focused()).toBe(at(fails ? 'brand-save' : 'brand-import'));
+      await click(at('brand-note').querySelector<HTMLElement>('.btn--icon')!);
+      expect(at('brand-note')).toBeNull();
+      focused();
+    });
+
+    it.each(['import', 'export'])('returns to %s after its dialog and its work', async (what) => {
+      const [chosen, answer] = [later<string | null>(), later<unknown>()];
+      vi.mocked(open).mockReturnValueOnce(chosen.promise as never);
+      answers[`brand_${what}`] = answer.promise;
+      await openSettings();
+      await click(at(`brand-${what}`));
+      focused();
+      chosen.resolve('E:/kit');
+      await flushPromises();
+      focused();
+      answer.resolve(what === 'export' ? 2 : { brand: kit(2, [logo(1)]), imported: [] });
+      await flushPromises();
+      expect(focused()).toBe(at(`brand-${what}`));
+
+      vi.mocked(open).mockResolvedValueOnce(null);
+      await click(at(`brand-${what}`));
+      expect(focused()).toBe(at(`brand-${what}`));
+    });
+
+    it('goes from a removed logo to the next, to the one before, and to Import', async () => {
+      answers.brand_get = kit(1, [logo(1), logo(2), logo(3)]);
+      await openSettings();
+      const remove = async (n: number, left: number[]) => {
+        const answer = later<Brand>();
+        answers.brand_logo_remove = answer.promise;
+        await click(document.body.querySelector<HTMLElement>(`[aria-label="Αφαίρεση: Δείγμα ${n}"]`)!);
+        await click(document.body.querySelector<HTMLElement>('.modal-footer .btn--danger')!);
+        focused();
+        answer.resolve(kit(1, left.map((one) => logo(one))));
+        await flushPromises();
+        return focused().getAttribute('aria-label') ?? focused().dataset.testid;
+      };
+      expect(await remove(2, [1, 3])).toBe('Αφαίρεση: Δείγμα 3');
+      expect(await remove(3, [1])).toBe('Αφαίρεση: Δείγμα 1');
+      expect(await remove(1, [])).toBe('brand-import');
+    });
+
+    it('returns to the version that was restored', async () => {
+      const answer = later<Brand>();
+      answers.brand_versions = [about(2), about(1)];
+      answers.brand_get = kit(2, []);
+      answers.brand_restore = answer.promise;
+      await openSettings();
+      await confirmRestore();
+      focused();
+      answers.brand_versions = [about(3), about(2), about(1)];
+      answer.resolve(kit(3, []));
+      await flushPromises();
+      expect(focused().closest('[data-testid="brand-version"]')?.textContent).toContain('Έκδοση 1');
+    });
+
+    it('stays where the operator took it while a call ran', async () => {
+      const { answer } = await leaveDuringSave();
+      colorName().focus();
+      answer.resolve(kit(2, [], named('Άλλο')));
+      await flushPromises();
+      expect(focused()).toBe(colorName());
+    });
+
+    it('stays when the kit is read again', async () => {
+      answers.brand_get = () => Promise.reject({ code: 'bank_unavailable', detail: 'x' });
+      mount(SettingsModal, { props: { isOpen: true, initialSection: 'graphics' }, attachTo: document.body });
+      await vi.waitFor(() => expect(at('brand-refused')).toBeTruthy());
+      const answer = later<Brand>();
+      answers.brand_get = answer.promise;
+      await click(at('brand-refused').querySelector('button')!);
+      focused();
+      answer.resolve(kit(1, []));
+      await flushPromises();
+      focused();
+    });
+
+    it.each([
+      ['brand-color', 'Νέο χρώμα', 64, 'Έως 64 χρώματα.', 'Up to 64 colours.'],
+      ['brand-font', 'Νέα γραμματοσειρά', 20, 'Έως 20 γραμματοσειρές.', 'Up to 20 fonts.'],
+    ])('adds a %s up to the limit of the bank, and says the limit', async (id, add, max, el, en) => {
+      answers.brand_get = kit(1, [], data('#112233', {
+        colors: Array.from({ length: 63 }, () => ({ name: 'Α', value: '#111111' })),
+        fonts: Array.from({ length: 19 }, () => ({ family: 'Inter' as const, role: 'Α' })),
+      }));
+      await openSettings();
+      const more = button(add) as HTMLButtonElement;
+      expect([more.disabled, more.title]).toEqual([false, '']);
+      await click(more);
+      expect(rows(id)).toHaveLength(max);
+      expect([more.disabled, more.title]).toEqual([true, el]);
+      expect(focused()).toBe(rows(id).at(-1)!.querySelector('input[type="text"]'));
+      useSettingsStore().locale = 'en';
+      await flushPromises();
+      expect(more.title).toBe(en);
+      await click(removeOf(rows(id).at(-1)!));
+      expect([more.disabled, more.title]).toEqual([false, '']);
+      expect(focused()).toBe(more);
+    });
+  });
+});
+
+describe('the pictures of the Brand Kit', () => {
+  /** Tells every observer that is left what is near the view. */
+  let watched: { near: () => void; root: Element | null }[];
+  beforeEach(() => {
+    watched = [];
+    vi.stubGlobal('IntersectionObserver', class {
+      private mine: (typeof watched)[number];
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        this.mine = { near: () => callback([{ isIntersecting: true } as IntersectionObserverEntry], this as never), root: options?.root as Element };
+      }
+      observe() {
+        watched.push(this.mine);
+      }
+      disconnect() {
+        watched = watched.filter((one) => one !== this.mine);
+      }
+    });
+  });
+  const reads = () => calls('bank_asset_data').length;
+  const picture = (n: number) => mount(BankPicture, { props: { sha256: String(n), name: `Δείγμα ${n}` }, attachTo: document.body });
+  const nearAll = async () => {
+    [...watched].forEach((one) => one.near());
+    await flushPromises();
+  };
+
+  it('are read when they come near the view, and are watched no longer', async () => {
+    const [first] = [picture(1), picture(2)];
+    await flushPromises();
+    expect([reads(), watched.length]).toEqual([0, 2]);
+    watched[0]!.near();
+    await flushPromises();
+    expect([reads(), watched.length, first!.find('img').exists()]).toEqual([1, 1, true]);
+  });
+
+  it('are read four at a time, also after one that fails', async () => {
+    const answered = Array.from({ length: 6 }, () => later<unknown>());
+    let next = 0;
+    answers.bank_asset_data = () => answered[next++]!.promise;
+    for (let n = 0; n < 6; n++) picture(n);
+    await nearAll();
+    expect(reads()).toBe(4);
+    answered[0]!.reject({ code: 'bank_unavailable', detail: 'x' });
+    await flushPromises();
+    expect(reads()).toBe(5);
+    answered[1]!.resolve({ mime: 'image/png', base64: '' });
+    await flushPromises();
+    expect(reads()).toBe(6);
+  });
+
+  it('give back their observer and their place when they go away', async () => {
+    answers.bank_asset_data = () => new Promise(() => {});
+    const unseen = picture(9);
+    unseen.unmount();
+    expect(watched).toEqual([]);
+    const shown = [0, 1, 2, 3, 4, 5].map(picture);
+    await nearAll();
+    expect(reads()).toBe(4);
+    shown[4]!.unmount();
+    shown[0]!.unmount();
+    await flushPromises();
+    expect(calls('bank_asset_data').map((args) => args.sha256)).toEqual(['0', '1', '2', '3', '5']);
+    shown.forEach((one) => one.unmount());
+    [6, 7, 8, 9].forEach(picture);
+    await nearAll();
+    expect(reads()).toBe(9);
   });
 });

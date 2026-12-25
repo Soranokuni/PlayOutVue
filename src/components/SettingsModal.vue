@@ -66,8 +66,11 @@ const emit = defineEmits(['close']);
 const settings = useSettingsStore();
 const showCasparConfigurator = ref(false);
 const showDecklinkWizard = ref(false);
-/** What waits for the Save of the Brand Kit, also while another section is open. Not part of Save here. */
-const brandUnsaved = ref<Partial<BrandData> | null>(null);
+/**
+ * What waits for the Save of the Brand Kit, also while another section is open. Not part of Save
+ * here. Dropped by a new object: a save of the kit that still runs then settles the old one.
+ */
+const brandUnsaved = ref<{ parts: Partial<BrandData> | null }>({ parts: null });
 /**
  * UI §4.1: a left rail of groups replaces three emoji tabs holding
  * twelve sections. The class stays `settings-tab-btn` because
@@ -613,7 +616,7 @@ watch(
             mapLocalState();
             mapPerformance();
             keyDrafts.value = noKeys();
-            brandUnsaved.value = null;
+            brandUnsaved.value = { parts: null };
             savedSnapshot.value = snapshotOf(localState.value);
             connectionProbe.value = { state: 'idle', message: '' };
             void refreshStudioPresetState();
@@ -894,8 +897,8 @@ const saveSettings = async () => {
     savedSnapshot.value = snapshotOf(localState.value);
     isSaving.value = false;
     if (graphicsProblem) showToast(`Settings saved, but not the graphics. ${graphicsProblem}`, 'error');
-    else if (!brandUnsaved.value) showToast('Settings saved');
-    if (brandUnsaved.value) {
+    else if (!brandUnsaved.value.parts) showToast('Settings saved');
+    if (brandUnsaved.value.parts) {
         // Closing now would drop them.
         showToast(t('brand.settingsSavedNotKit'), 'warning');
         activeSection.value = 'graphics';
@@ -911,7 +914,7 @@ const discardAndClose = () => {
     mapLocalState();
     mapPerformance();
     keyDrafts.value = noKeys();
-    brandUnsaved.value = null;
+    brandUnsaved.value = { parts: null };
     savedSnapshot.value = snapshotOf(localState.value);
     emit('close');
 };
@@ -1054,7 +1057,7 @@ const openTemplateDir = async () => {
     :open="isOpen"
     size="lg"
     title="Settings"
-    :dirty="isDirty || !!brandUnsaved"
+    :dirty="isDirty || !!brandUnsaved.parts"
     dirty-prompt="Discard unsaved settings?"
     @close="discardAndClose"
   >
@@ -1697,7 +1700,7 @@ const openTemplateDir = async () => {
 
           <section class="settings-section">
             <h3 class="section-title">Brand Kit</h3>
-            <BrandKitSettings v-model:unsaved="brandUnsaved" />
+            <BrandKitSettings :unsaved="brandUnsaved" />
           </section>
 
           <section class="settings-section">
