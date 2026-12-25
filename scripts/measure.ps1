@@ -323,12 +323,16 @@ function Get-BakedPreset([string]$Html) {
     $m = [regex]::Match($Html, '(?s)let BAKED_DEFAULT_PRESET = (\{.*?\});\s*(?://[^\n]*\s*)*const MASTER_STANDARD_PRESETS')
     if ($m.Success) { return ($m.Groups[1].Value | ConvertFrom-Json) }
 }
+function Get-ShownPath([string]$Path) { if (Test-Secret 'template-path' $Path) { '(κρυφή διαδρομή)' } else { Hide-Personal $Path } }
 function Get-TemplateFiles([string]$EngineDir, [string]$TemplatePath) {
     if (-not $EngineDir) { return }
     $files = foreach ($f in $TemplatePath, 'template', 'templates') {
         if (-not $f -or -not $f.Trim()) { continue }
         # One folder with a strange name must not cost the others.
-        try { [IO.Path]::GetFullPath([IO.Path]::Combine($EngineDir, $f.Trim(), 'playout\advisory.html')) } catch { Add-Note 'Ο φάκελος templates του casparcg.config δεν διαβάστηκε.' }
+        $file = try { [IO.Path]::GetFullPath([IO.Path]::Combine($EngineDir, $f.Trim(), 'playout\advisory.html')) } catch { '' }
+        # The folder the engine really uses: a leftover in a default folder must not speak for it.
+        if ($f -eq $TemplatePath -and -not ($file -and [IO.File]::Exists($file))) { Add-Note 'ΠΡΟΣΟΧΗ: το advisory.html του φακέλου templates που ορίζει το casparcg.config δεν βρέθηκε ή δεν διαβάζεται. Ό,τι γράφεται για άλλο template δεν αφορά τον αέρα.' }
+        if ($file) { $file }
     }
     $files | Select-Object -Unique | Where-Object { [IO.File]::Exists($_) }
 }
@@ -348,7 +352,7 @@ function Invoke-RatingLook {
     $file = Get-Safe { Join-Path (Split-Path -Parent $RuntimeConfig) 'advisory_default_preset.json' }
     if ($file -and (Test-Path -LiteralPath $file)) { $found += Get-RatingLook 'αποθηκευμένο preset' (Get-Safe { Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json }) }
     $templates = @(Get-TemplateFiles $script:engineDir $script:templatePath)
-    foreach ($t in $templates) { $found += Get-RatingLook "template $(Hide-Personal $t)" (Get-Safe { Get-BakedPreset ([IO.File]::ReadAllText($t)) }) }
+    foreach ($t in $templates) { $found += Get-RatingLook "template $(Get-ShownPath $t)" (Get-Safe { Get-BakedPreset ([IO.File]::ReadAllText($t)) }) }
     if (-not $templates.Count) { Add-Note 'Δεν βρέθηκε το advisory.html στον φάκελο templates του CasparCG.' }
     $script:report['rating_look'] = @($found)
     foreach ($f in $found) {
