@@ -27,6 +27,11 @@ describe('graphics bank client', () => {
     await bank.deleteGraphic('g-1');
     await bank.undeleteGraphic('g-1');
     await bank.onAirLog();
+    await bank.importAsset('C:/logo.png');
+    await bank.importAssetBytes('logo.png', 'AAAA');
+    await bank.assetInfo('ab');
+    await bank.setStationLogo('ab');
+    await bank.setStationLogo(null);
 
     const calls = vi.mocked(invoke).mock.calls;
     expect(calls).toEqual([
@@ -42,6 +47,11 @@ describe('graphics bank client', () => {
       ['bank_delete', { id: 'g-1' }],
       ['bank_undelete', { id: 'g-1' }],
       ['bank_log', { limit: 100 }],
+      ['bank_import_asset', { path: 'C:/logo.png' }],
+      ['bank_import_asset_bytes', { name: 'logo.png', base64: 'AAAA' }],
+      ['bank_asset_info', { sha256: 'ab' }],
+      ['graphics_set_logo', { sha256: 'ab' }],
+      ['graphics_set_logo', { sha256: null }],
     ]);
 
     const [commands, registered] = [rust('graphics/mod.rs'), rust('lib.rs')];
@@ -50,6 +60,14 @@ describe('graphics bank client', () => {
       const signature = new RegExp(`async fn ${command}<R: Runtime>\\(([^)]*)\\)`).exec(commands)![1];
       for (const name of Object.keys((args as object) ?? {})) expect(signature).toContain(`${name}: `);
     }
+  });
+
+  it('knows every code that Rust refuses a picture with', () => {
+    const text = rust('graphics/upload.rs') + rust('graphics/mod.rs');
+    const used = Array.from(text.matchAll(/(?:refuse|refusal)\(\s*"(\w+)"/g), (m) => m[1]);
+    const client = readFileSync(path.resolve(__dirname, '../graphicsBank.ts'), 'utf8');
+    const known = Array.from(/interface AssetRefusal \{[\s\S]*?detail/.exec(client)![0].matchAll(/'(\w+)'/g), (m) => m[1]);
+    expect([...new Set(used)].sort()).toEqual([...known].sort());
   });
 
   it('passes on the id of the graphic that changed', async () => {

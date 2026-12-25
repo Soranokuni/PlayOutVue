@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// A data folder of its own, removed at the end of the test.
-struct Home(PathBuf);
+pub(super) struct Home(pub(super) PathBuf);
 
 impl Home {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("aether_bank_{}_{}", std::process::id(), hex(&rand::random::<[u8; 6]>())));
         fs::create_dir_all(&dir).unwrap();
         Self(dir)
@@ -19,13 +19,13 @@ impl Home {
     fn look_file(&self) -> PathBuf {
         self.0.join("advisory_default_preset.json")
     }
-    fn folder(&self) -> PathBuf {
+    pub(super) fn folder(&self) -> PathBuf {
         self.0.join("graphics")
     }
     fn db(&self) -> PathBuf {
         self.folder().join("bank.db")
     }
-    fn bank(&self) -> Bank {
+    pub(super) fn bank(&self) -> Bank {
         Bank::new(self.folder(), self.look_file())
     }
     fn write_look(&self, look: &Value) {

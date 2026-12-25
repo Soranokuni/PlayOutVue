@@ -52,7 +52,8 @@
     function showLogoWithoutData() {
       if (logoWithoutData) return;
       logoWithoutData = gsap.delayedCall(DATA_WAIT_SEC, function () {
-        window.update({ rating: 'none', show_tag: 'none', logo_layer: logoIsElsewhere ? 30 : null });
+        const last = BAKED_DEFAULT_PRESET || {};
+        window.update({ rating: 'none', show_tag: 'none', logo_layer: logoIsElsewhere ? 30 : null, customLogoImage: last.customLogoImage });
       });
     }
 
@@ -88,6 +89,12 @@
         showLogoWithoutData();
         return;
       }
+      if (parsed && parsed.logo_only && !isWaitingForData()) {
+        // Another logo was chosen. The row may have changed since, so nothing else of this is read.
+        // A page that has shown nothing yet takes all of it.
+        if (!logoIsElsewhere) setStationLogo(parsed);
+        return;
+      }
       let goesOn = false;
       beginDeferredRender();
       try {
@@ -106,7 +113,7 @@
       }
     };
 
-    /** The data of the last update that had a `row`, without what only the tag needs. */
+    /** The data of the last update that had a `row`, without what only the logo and the tag need. */
     let lastRowData = '';
 
     /**
@@ -116,7 +123,9 @@
      * the advisory again sends none.
      */
     function isSameRowAgain(parsed) {
-      const { is_live, show_tag, content_type, subtitle, ...rest } = parsed;
+      const { is_live, show_tag, content_type, subtitle, customLogoSvg, customLogoImage, customLogoKeep, ...rest } = parsed;
+      // The settings name the logo here too, on every page.
+      if (rest.styling) rest.styling = Object.assign({}, rest.styling, { customLogoSvgPath: '', customLogoImage: '' });
       const rowData = parsed.row ? JSON.stringify(rest) : '';
       const same = rowData !== '' && rowData === lastRowData;
       lastRowData = rowData;
@@ -154,20 +163,7 @@
         if (parsed.warning_hold_time !== undefined) currentConfig.warning_hold_time = parseFloat(parsed.warning_hold_time) || 30.0;
         if (parsed.show_explanation !== undefined) currentConfig.show_explanation = !!parsed.show_explanation;
 
-        // Custom Station Logo SVG override. Audit T2-7: the markup comes
-        // from an arbitrary file on disk (read_svg_file); sanitise it before
-        // it enters the on-air DOM.
-        if (parsed.customLogoSvg) {
-          const logoContainer = document.getElementById('station-logo-container');
-          if (logoContainer) {
-            const safeSvg = sanitizeSvgMarkup(parsed.customLogoSvg);
-            if (safeSvg) {
-              logoContainer.replaceChildren(safeSvg);
-            } else {
-              console.warn('[advisory] customLogoSvg rejected by sanitizer');
-            }
-          }
-        }
+        if (!logoIsElsewhere) setStationLogo(parsed);
 
         // Per-rating custom badge SVGs. PlayOut reads these off disk from
         // cgAdvisoryConfig.customRatingSvgPaths and has been sending them all

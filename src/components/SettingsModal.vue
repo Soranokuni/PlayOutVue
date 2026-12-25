@@ -23,6 +23,7 @@ import { useMediaRootSettings } from '../composables/useMediaRootSettings';
 import { afterTemplatesDeployed, fallbackSettingsChanged } from '../services/fallbackMonitor';
 import { isAbsoluteClipPath } from '../lib/fallbackHealth';
 import { applyForkFallbackSettings, engineMode, forkGraphicsChanged } from '../services/caspar';
+import { STATION_LOGO_EVENT, type StationLogo } from '../services/graphicsBank';
 import { describeError, describeErrorMessage, rawErrorText } from '../lib/describeError';
 import { showToast } from '../lib/toasts';
 import { SECRET_IDS, isKey, refreshSecrets, setSecret, type SecretId } from '../services/secrets';
@@ -571,6 +572,7 @@ const handleRestartServerFromSettings = async () => {
 };
 
 let templateDeployedUnlisten: UnlistenFn | null = null;
+let stationLogoUnlisten: UnlistenFn | null = null;
 
 const refreshStudioPresetState = async () => {
     try {
@@ -633,6 +635,16 @@ onMounted(async () => {
     } catch (err) {
         console.warn('[Settings] Failed to register template-deployed listener:', err);
     }
+    try {
+        // Also here: this window saves the whole of cgAdvisoryConfig, and would put the old logo back.
+        stationLogoUnlisten = await listen<StationLogo>(STATION_LOGO_EVENT, ({ payload }) => {
+            settings.setStationLogo(payload);
+            const { customLogoSvgPath, customLogoImage } = payload;
+            localState.value.cgAdvisoryConfig = { ...localState.value.cgAdvisoryConfig, customLogoSvgPath, customLogoImage };
+        });
+    } catch (err) {
+        console.warn('[Settings] Failed to register the station logo listener:', err);
+    }
 
     window.addEventListener('focus', onWindowFocus);
 
@@ -650,6 +662,10 @@ onUnmounted(() => {
     if (templateDeployedUnlisten) {
         templateDeployedUnlisten();
         templateDeployedUnlisten = null;
+    }
+    if (stationLogoUnlisten) {
+        stationLogoUnlisten();
+        stationLogoUnlisten = null;
     }
     window.removeEventListener('focus', onWindowFocus);
 });

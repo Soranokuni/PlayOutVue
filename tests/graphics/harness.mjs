@@ -16,20 +16,19 @@ export const TEMPLATES = path.resolve(process.env.GRAPHICS_TEMPLATES ?? path.joi
 
 const approved = new Map()
 function readApproved(name) {
-  if (!approved.has(name)) {
-    const show = () => execFileSync('git', ['show', `${APPROVED}:public/templates/playout/${name}`], { cwd: here, maxBuffer: 1e8, stdio: ['ignore', 'pipe', 'ignore'] })
-    let file
-    try {
-      file = show()
-    } catch {
-      // A shallow clone, as CI makes, does not have the commit yet.
-      const shallow = execFileSync('git', ['rev-parse', '--is-shallow-repository'], { cwd: here, encoding: 'utf8' }).trim() === 'true'
-      execFileSync('git', ['fetch', '--quiet', ...(shallow ? ['--depth=1'] : []), 'origin', APPROVED], { cwd: here })
-      file = show()
-    }
-    approved.set(name, file)
-  }
+  if (!approved.has(name)) approved.set(name, execFileSync('git', ['show', `${APPROVED}:public/templates/playout/${name}`], { cwd: here, maxBuffer: 1e8 }))
   return approved.get(name)
+}
+
+/** Runs once, before all the files: two that fetch at the same time get in each other's way. */
+export function setup() {
+  try {
+    execFileSync('git', ['cat-file', '-e', `${APPROVED}^{commit}`], { cwd: here, stdio: 'ignore' })
+  } catch {
+    // A shallow clone, as CI makes, does not have the commit yet.
+    const shallow = execFileSync('git', ['rev-parse', '--is-shallow-repository'], { cwd: here, encoding: 'utf8' }).trim() === 'true'
+    execFileSync('git', ['fetch', '--quiet', ...(shallow ? ['--depth=1'] : []), 'origin', APPROVED], { cwd: here })
+  }
 }
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.woff2': 'font/woff2', '.json': 'application/json' }
@@ -41,6 +40,9 @@ html,body{margin:0;background:transparent;overflow:hidden}
 /** Changes the text of a served template; key = path in the URL, then what to replace with what, in turns. */
 const changes = new Map()
 export const change = (key, ...pairs) => changes.set(key, pairs)
+
+/** Pictures next to a template: name -> bytes, or a promise of them for one that is slow. None is on the disk. */
+export const pictures = new Map()
 
 /** The tests move time by hand, so what a template leaves to the wall clock would go unseen. First in <head>. */
 const WATCH = `<script>
@@ -67,6 +69,8 @@ function answer(request, response) {
   if (!rest.length || name.startsWith('..')) return response.writeHead(404).end()
   const type = TYPES[path.extname(name)] ?? 'application/octet-stream'
   if (root === 'reference') return send(type, readApproved(name.replaceAll('\\', '/')))
+  if (pictures.has(name.replaceAll('\\', '/')))
+    return void Promise.resolve(pictures.get(name.replaceAll('\\', '/'))).then((bytes) => send('image/png', bytes))
   const file = path.join(TEMPLATES, name)
   if (!existsSync(file)) return response.writeHead(404).end()
   if (!changes.has(root) || !file.endsWith('.html')) return send(type, readFileSync(file))

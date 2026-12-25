@@ -118,6 +118,64 @@ export interface OnAirLogEntry {
   approvedBy: string | null;
 }
 
+/** A picture of the bank, named by the sha256 of its bytes. */
+export interface GraphicAsset {
+  sha256: string;
+  mime: 'image/png' | 'image/webp' | 'image/svg+xml';
+  width: number;
+  height: number;
+  hasAlpha: boolean;
+  /** The name of the file it came from. */
+  source: string;
+  official: boolean;
+  bytesPath: string;
+}
+
+export interface ImportedAsset extends GraphicAsset {
+  /**
+   * `no_alpha`: no transparent pixel, so it shows as a full rectangle.
+   * `no_view_box`: the page cannot scale this SVG, and shows the corner that fits.
+   */
+  warnings: Array<'no_alpha' | 'no_view_box'>;
+}
+
+/** What the calls for pictures reject with. `detail` is English, for when a code has no translation. */
+export interface AssetRefusal {
+  code:
+    | 'file_unreadable'
+    | 'file_not_plain'
+    | 'file_too_large'
+    | 'type_unknown'
+    | 'image_size'
+    | 'image_broken'
+    | 'image_animated'
+    | 'svg_encoding'
+    | 'svg_broken'
+    | 'svg_root'
+    | 'svg_doctype'
+    | 'svg_instruction'
+    | 'svg_too_complex'
+    | 'svg_element'
+    | 'svg_attribute'
+    | 'svg_link'
+    | 'svg_css'
+    | 'svg_no_size'
+    | 'asset_unknown'
+    | 'bank_unavailable'
+    | 'deploy_failed'
+    | 'look_not_saved';
+  detail: string;
+}
+
+/** Rust says it when the station logo was chosen, with a `StationLogo`. */
+export const STATION_LOGO_EVENT = 'graphics://station-logo';
+
+/** At most one is not empty. Both empty: the logo of the look. */
+export interface StationLogo {
+  customLogoSvgPath: string;
+  customLogoImage: string;
+}
+
 /** The graphic whose versions are the looks that CG Studio saved for air. */
 export const LOOK_ON_AIR_ID = 'look-default';
 
@@ -144,6 +202,18 @@ export const deleteGraphic = (id: string) => invoke<Graphic>('bank_delete', { id
 export const undeleteGraphic = (id: string) => invoke<Graphic>('bank_undelete', { id });
 
 export const onAirLog = (limit = 100) => invoke<OnAirLogEntry[]>('bank_log', { limit });
+
+/** Puts a PNG, WebP or SVG file into the bank. Nothing on air changes. */
+export const importAsset = (path: string) => invoke<ImportedAsset>('bank_import_asset', { path });
+
+/** The same for a file that was dropped on the window. */
+export const importAssetBytes = (name: string, base64: string) =>
+  invoke<ImportedAsset>('bank_import_asset_bytes', { name, base64 });
+
+export const assetInfo = (sha256: string) => invoke<GraphicAsset | null>('bank_asset_info', { sha256 });
+
+/** Changes the station logo on air, so ask first. `null` brings back the logo of the look. */
+export const setStationLogo = (sha256: string | null) => invoke<StationLogo>('graphics_set_logo', { sha256 });
 
 /** `id` is null when any graphic may have changed. */
 export const onBankChanged = (handler: (id: string | null) => void): Promise<UnlistenFn> =>

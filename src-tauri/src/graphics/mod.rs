@@ -8,19 +8,29 @@
 mod assets;
 mod bank;
 mod looks;
+mod svg_draws;
 #[cfg(test)]
 mod tests;
+mod upload;
+#[cfg(test)]
+mod upload_tests;
 
 pub use bank::{BankStatus, Graphic, GraphicContent, GraphicVersion, ListFilter, MetaPatch, OnAirEntry, SaveGraphic};
+
+pub use assets::Asset;
+pub use upload::{Imported, Refusal, StationLogo};
 
 use bank::Bank;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use tauri::{AppHandle, Emitter, Runtime};
 
 /// The payload is the id of the graphic, or null when it may be any.
 const CHANGED_EVENT: &str = "graphics://bank-changed";
+/// The payload is a `StationLogo`.
+const STATION_LOGO_EVENT: &str = "graphics://station-logo";
 
 fn bank<R: Runtime>(app: &AppHandle<R>) -> &'static Bank {
     static BANK: OnceLock<Bank> = OnceLock::new();
@@ -46,6 +56,22 @@ async fn run_on<T: Send + 'static>(
         .await
         .map_err(|e| format!("The graphics bank stopped working on this: {e}"))?
         .map_err(|e| e.to_string())
+}
+
+/// The same for the pictures, whose refusals carry a code.
+async fn run_upload<R: Runtime, T: Send + 'static>(
+    app: &AppHandle<R>,
+    work: impl FnOnce(&Bank) -> Result<T, Refusal> + Send + 'static,
+) -> Result<T, Refusal> {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || work(bank(&app)))
+        .await
+        .map_err(|e| upload::refusal("bank_unavailable", format!("The graphics bank stopped working on this: {e}")))?
+}
+
+/// Puts the logo of a look next to the pages in `pages`. For a deploy.
+pub async fn place_logo_image<R: Runtime>(app: &AppHandle<R>, pages: PathBuf, image: String) -> Result<(), String> {
+    run_upload(app, move |bank| upload::place(bank, &pages, &image)).await.map_err(|why| why.detail)
 }
 
 /// Tells the screens to read again.
@@ -177,9 +203,9 @@ pub async fn bank_restore<R: Runtime>(app: AppHandle<R>, id: String, version: i6
         let graphic = change(&app, move |bank| bank.restore(&id, version)).await?;
         return Ok(Restored { graphic, deploy_error: None, bank_error: None });
     }
-    let restored = restore_look(bank(&app), version, |look| {
+    let restored = restore_look(bank(&app), version, |mut look| {
         let app = app.clone();
-        async move { Ok(crate::studio_server::put_preset_on_air(&app, &look).await?.deploy_error()) }
+        async move { Ok(crate::studio_server::put_preset_on_air(&app, &mut look).await?.deploy_error()) }
     })
     .await?;
     changed(&app, Some(looks::LOOK_ID));
@@ -225,4 +251,54 @@ pub async fn bank_undelete<R: Runtime>(app: AppHandle<R>, id: String) -> Result<
 #[tauri::command]
 pub async fn bank_log<R: Runtime>(app: AppHandle<R>, limit: u32) -> Result<Vec<OnAirEntry>, String> {
     run(&app, move |bank| bank.log(limit)).await
+}
+
+/// A picture from a file the operator chose. It goes into the bank and nowhere else.
+#[tauri::command]
+pub async fn bank_import_asset<R: Runtime>(app: AppHandle<R>, path: String) -> Result<Imported, Refusal> {
+    run_upload(&app, move |bank| upload::import_file(bank, Path::new(&path))).await
+}
+
+/// The same for a file that was dropped on the window.
+#[tauri::command]
+pub async fn bank_import_asset_bytes<R: Runtime>(app: AppHandle<R>, name: String, base64: String) -> Result<Imported, Refusal> {
+    run_upload(&app, move |bank| upload::import_base64(bank, &name, &base64)).await
+}
+
+#[tauri::command]
+pub async fn bank_asset_info<R: Runtime>(app: AppHandle<R>, sha256: String) -> Result<Option<Asset>, String> {
+    run(&app, move |bank| bank.asset(&sha256)).await
+}
+
+/// Makes a picture of the bank the station logo; without one, the logo of the look comes back.
+/// The picture reaches CasparCG first, then the choice is saved, then the screens and the page of
+/// the logo hear of it: a failure on the way leaves the logo that was there.
+#[tauri::command]
+pub async fn graphics_set_logo<R: Runtime>(app: AppHandle<R>, sha256: Option<String>) -> Result<StationLogo, Refusal> {
+    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let pages = crate::caspar_config::graphics_pages_dir(&app).await;
+    let logo = run_upload(&app, move |bank| upload::choose(bank, &pages, sha256.as_deref())).await?;
+    crate::studio_server::save_station_logo(&app, &logo).map_err(|why| upload::refusal("look_not_saved", why))?;
+    app.emit(STATION_LOGO_EVENT, &logo)
+        .map_err(|e| upload::refusal("look_not_saved", format!("The logo is saved, but the graphics were not told: {e}")))?;
+    Ok(logo)
+}
+
+/// Asked before the graphics name a picture: is it where CasparCG will look for it? One that is
+/// missing or damaged there is written again.
+#[tauri::command]
+pub async fn graphics_logo_image<R: Runtime>(app: AppHandle<R>, image: String) -> Result<(), Refusal> {
+    in_time(async {
+        let pages = crate::caspar_config::graphics_pages_dir(&app).await;
+        run_upload(&app, move |bank| upload::place(bank, &pages, &image)).await
+    })
+    .await
+}
+
+/// A take may wait for this, and the folder can be on a share that does not answer.
+async fn in_time(look: impl std::future::Future<Output = Result<(), Refusal>>) -> Result<(), Refusal> {
+    tokio::time::timeout(crate::caspar_config::TEMPLATE_DIR_LIMIT, look)
+        .await
+        .unwrap_or_else(|_| Err(upload::refusal("deploy_failed", "The template folder does not answer.")))
 }

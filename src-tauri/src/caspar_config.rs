@@ -424,7 +424,7 @@ pub const TEMPLATE_FONTS: &[(&str, &[u8])] = &[
     ("roboto-mono-latin.woff2", include_bytes!("../../public/templates/playout/fonts/roboto-mono-latin.woff2")),
 ];
 
-fn resolve_caspar_template_dir<R: Runtime>(app: Option<&AppHandle<R>>, explicit: Option<&str>) -> PathBuf {
+pub(crate) fn resolve_caspar_template_dir<R: Runtime>(app: Option<&AppHandle<R>>, explicit: Option<&str>) -> PathBuf {
     if let Some(p) = explicit {
         let trimmed = p.trim();
         if !trimmed.is_empty() {
@@ -479,7 +479,7 @@ fn resolve_caspar_template_dir<R: Runtime>(app: Option<&AppHandle<R>>, explicit:
 
 /// Writes a file and reads it back: a deploy must not say "done" about a file
 /// that CasparCG cannot read, or that something else changed on the way.
-fn write_and_verify(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_and_verify(path: &Path, bytes: &[u8]) -> Result<(), String> {
     crate::atomic_fs::write_atomic(path, bytes)
         .map_err(|e| format!("Failed to write template '{}': {}", path.display(), e))?;
     let written = std::fs::read(path)
@@ -556,6 +556,38 @@ fn write_template_files(
     Ok(TemplateDeployResult { template_dir: target_dir.to_string_lossy().into_owned(), deployed, skipped, failed })
 }
 
+/// The pages, and next to them the station logo when it is a picture. `place` puts it there.
+async fn install_graphics<F>(
+    target_dir: &Path,
+    preset: Option<&serde_json::Value>,
+    logo_image: Option<String>,
+    overwrite: bool,
+    place: impl FnOnce(PathBuf, String) -> F,
+) -> Result<TemplateDeployResult, String>
+where
+    F: std::future::Future<Output = Result<(), String>>,
+{
+    let mut result = write_template_files(
+        target_dir,
+        &ADVISORY_ON_AIR.with_preset(preset),
+        &ADVISORY_LOGO.with_preset(preset),
+        &ADVISORY_STUDIO.with_preset(preset),
+        preset,
+        overwrite,
+    )?;
+    // Without it the pages keep the logo they show, so a failure here is said, not returned.
+    if let Some(image) = logo_image {
+        match place(target_dir.to_path_buf(), image.clone()).await {
+            Ok(()) => result.deployed.push(format!("playout/{image}")),
+            Err(why) => {
+                log::error!("the station logo was not deployed: {why}");
+                result.failed.push(format!("playout/{image} ({why})"));
+            }
+        }
+    }
+    Ok(result)
+}
+
 /// Whether the running engine can show the logo on a layer of its own.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GraphicsTemplates {
@@ -601,22 +633,50 @@ fn check_split_templates(template_dir: &Path) -> GraphicsTemplates {
     GraphicsTemplates { split: true, reason: template_dir.display().to_string() }
 }
 
+/// A take may wait for the engine to say where its templates are, and for that folder, which can be
+/// on a share that does not answer.
+pub(crate) const TEMPLATE_DIR_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Where the running engine loads its templates from, or why it cannot say.
+async fn engine_template_dir(client: &crate::amcp::AmcpClient) -> Result<PathBuf, String> {
+    let reply = client.send("INFO PATHS").await.map_err(|why| format!("INFO PATHS: {why}"))?;
+    if !reply.is_ok() {
+        return Err(format!("INFO PATHS answered {}", reply.code));
+    }
+    template_dir_of(&reply.body).ok_or_else(|| "INFO PATHS names no template folder".into())
+}
+
+/// The folder of the graphics pages that CasparCG loads: the engine that runs knows it. The one of
+/// the settings only when no engine can say.
+pub(crate) async fn graphics_pages_dir<R: Runtime>(app: &AppHandle<R>) -> PathBuf {
+    let asked = async {
+        match app.try_state::<crate::amcp::AmcpClient>() {
+            Some(client) => engine_template_dir(&client).await,
+            None => Err("no connection".into()),
+        }
+    };
+    pages_dir(asked, || resolve_caspar_template_dir(Some(app), None)).await
+}
+
+async fn pages_dir(asked: impl std::future::Future<Output = Result<PathBuf, String>>, of_the_settings: impl FnOnce() -> PathBuf) -> PathBuf {
+    let dir = match tokio::time::timeout(TEMPLATE_DIR_LIMIT, asked).await {
+        Ok(Ok(dir)) => dir,
+        _ => of_the_settings(),
+    };
+    dir.join("playout")
+}
+
 /// Asks the running engine where its templates are and looks at them. Whatever
 /// cannot be read means `split: false`: one page draws everything, as before 4.0.
 #[tauri::command]
 pub async fn caspar_graphics_templates(client: State<'_, crate::amcp::AmcpClient>) -> Result<GraphicsTemplates, String> {
     let no = |reason: String| Ok(GraphicsTemplates { split: false, reason });
-    let reply = match client.send("INFO PATHS").await {
-        Ok(reply) if reply.is_ok() => reply,
-        Ok(reply) => return no(format!("INFO PATHS answered {}", reply.code)),
-        Err(why) => return no(format!("INFO PATHS: {why}")),
+    let dir = match engine_template_dir(&client).await {
+        Ok(dir) => dir,
+        Err(why) => return no(why),
     };
-    let Some(dir) = template_dir_of(&reply.body) else {
-        return no("INFO PATHS names no template folder".into());
-    };
-    // The folder can be on a share that does not answer, and a take may wait for this.
     let look = tokio::task::spawn_blocking(move || check_split_templates(&dir));
-    match tokio::time::timeout(std::time::Duration::from_secs(2), look).await {
+    match tokio::time::timeout(TEMPLATE_DIR_LIMIT, look).await {
         Ok(Ok(found)) => Ok(found),
         Ok(Err(why)) => no(why.to_string()),
         Err(_) => no("the template folder does not answer".into()),
@@ -636,14 +696,9 @@ pub async fn deploy_caspar_templates<R: Runtime>(
 
     // Check if a saved custom default preset exists, and bake it directly into the pages
     let preset = crate::studio_server::load_saved_default_preset(&app);
-    let mut result = write_template_files(
-        &target_dir,
-        &ADVISORY_ON_AIR.with_preset(preset.as_ref()),
-        &ADVISORY_LOGO.with_preset(preset.as_ref()),
-        &ADVISORY_STUDIO.with_preset(preset.as_ref()),
-        preset.as_ref(),
-        overwrite_files,
-    )?;
+    let logo_image = crate::studio_server::station_logo_image(&app, preset.as_ref());
+    let place = |pages, image| crate::graphics::place_logo_image(&app, pages, image);
+    let mut result = install_graphics(&target_dir, preset.as_ref(), logo_image, overwrite_files, place).await?;
 
     // PlayOut fork: the fallback slate (`FALLBACK 1-10 "playout/emergency" LOOP`)
     // lives in the media folder, next to the clips.
@@ -666,7 +721,8 @@ pub async fn deploy_caspar_templates<R: Runtime>(
         None => result.skipped.push("media/playout/emergency.png (no media folder configured)".into()),
     }
 
-    let _ = app.emit("caspar://template-deployed", preset.as_ref());
+    // Read again: a logo that was chosen during the deploy must not go back to the old one on air.
+    let _ = app.emit("caspar://template-deployed", crate::studio_server::load_saved_default_preset(&app));
 
     Ok(result)
 }
@@ -852,7 +908,8 @@ pub async fn read_svg_file(path: String) -> Result<String, String> {
     if !looks_like_svg(&content) {
         return Err("File does not contain an <svg> root element".to_string());
     }
-    Ok(content)
+    // The page parses this as XML, where a byte order mark is not allowed inside a string.
+    Ok(content.trim_start_matches('\u{feff}').to_string())
 }
 
 /// Cheap structural check: after an optional XML declaration / comments /
@@ -1498,6 +1555,39 @@ mod tests {
         for bad in ["", "201 INFO PATHS OK\r\n", "400 ERROR\r\nINFO PATHS", "201 INFO PATHS OK\r\n<paths><template-path>C:/t"] {
             assert_eq!(template_dir_of(bad), None, "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_pages_are_where_the_engine_says_and_else_where_the_settings_say() {
+        let of_the_settings = || PathBuf::from("C:/settings/template");
+        assert_eq!(pages_dir(async { Ok("D:/engine/template".into()) }, of_the_settings).await, Path::new("D:/engine/template/playout"));
+        assert_eq!(pages_dir(async { Err("no connection".into()) }, of_the_settings).await, Path::new("C:/settings/template/playout"));
+        let started = std::time::Instant::now();
+        assert_eq!(pages_dir(std::future::pending(), of_the_settings).await, Path::new("C:/settings/template/playout"));
+        assert!(started.elapsed() < TEMPLATE_DIR_LIMIT * 2);
+    }
+
+    #[tokio::test]
+    async fn a_deploy_puts_the_station_logo_next_to_the_pages() {
+        let dir = TempDir::new("logo");
+        let playout = dir.0.join("playout");
+        let put = |pages: PathBuf, image: String| async move {
+            // The pages are there first: this is the folder that CasparCG reads.
+            assert!(pages.join("logo.html").exists());
+            write_and_verify(&pages.join(&image), b"picture")
+        };
+        let result = install_graphics(&playout, None, Some("assets/a.png".into()), true, put).await.unwrap();
+        assert_eq!(std::fs::read(playout.join("assets/a.png")).unwrap(), b"picture");
+        assert!(result.deployed.contains(&"playout/assets/a.png".to_string()) && result.failed.is_empty());
+
+        let result = install_graphics(&playout, None, Some("assets/b.png".into()), true, |_, _| async { Err("no".to_string()) }).await.unwrap();
+        assert_eq!(result.failed, ["playout/assets/b.png (no)"]);
+        let result = install_graphics(&playout, None, None, true, |_, _| async { panic!("there is no picture") }).await.unwrap();
+        assert!(result.failed.is_empty());
+
+        // The command deploys through it, with the picture that was chosen.
+        let source = include_str!("caspar_config.rs").split("mod tests {").next().unwrap();
+        assert_eq!(source.matches("install_graphics(&target_dir, preset.as_ref(), logo_image, overwrite_files, place)").count(), 1);
     }
 
     #[test]

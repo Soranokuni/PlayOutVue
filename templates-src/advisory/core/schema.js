@@ -239,7 +239,7 @@
     const PASSTHROUGH_PRESET_KEYS = [
       'id', 'name', 'rating', 'warnings', 'tp',
       'fontFamily', 'accentStyle', 'stencilStyle', 'badgeBorderRadiusPx',
-      'customLogoSvgPath', 'customRatingSvgPaths', 'assets', 'meta'
+      'customLogoSvgPath', 'customLogoImage', 'customRatingSvgPaths', 'assets', 'meta'
     ];
 
     /** Clamps and coerces a raw value to what the entry's type promises. */

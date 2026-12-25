@@ -1,10 +1,11 @@
-//! Pictures of the bank, kept by the sha256 of their bytes: `assets/<first 2>/<sha256>`.
+//! Pictures of the bank, kept by the sha256 of their bytes: `assets/<first 2>/<sha256>`, and an
+//! SVG with `.svg` at the end, because the logo is read from there by its path.
 //!
 //! The file is written first and the row after it. A power cut between the two leaves a file
 //! that no row names; the next `put_asset` of the same bytes takes it over.
-#![allow(dead_code)] // The upload of logos calls this.
 
 use super::bank::{now_ms, refuse, write, Bank, BankError, Result};
+use super::upload::SVG_MIME;
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -47,7 +48,7 @@ impl Bank {
     /// make is from not official to official.
     pub fn put_asset(&self, bytes: &[u8], meta: &AssetMeta) -> Result<Asset> {
         let sha = sha256(bytes);
-        let file = self.asset_file(&sha)?;
+        let file = self.asset_file(&sha, &meta.mime)?;
         self.with(|conn| {
             // Also repairs a file that is missing or damaged.
             if !std::fs::read(&file).is_ok_and(|there| sha256(&there) == sha) {
@@ -63,7 +64,7 @@ impl Bank {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(sha256) DO NOTHING",
                 params![
                     sha, meta.mime, meta.width, meta.height, meta.has_alpha, meta.source, meta.official,
-                    format!("assets/{}/{sha}", &sha[..2]), now_ms()
+                    format!("assets/{}/{}", &sha[..2], file_name(&sha, &meta.mime)), now_ms()
                 ],
             )?;
             if meta.official {
@@ -81,10 +82,10 @@ impl Bank {
 
     /// The bytes, only if they still have the hash they are kept by.
     pub fn read_asset(&self, sha: &str) -> Result<Vec<u8>> {
-        let file = self.asset_file(sha)?;
-        if self.asset(sha)?.is_none() {
+        let Some(asset) = self.asset(sha)? else {
             return refuse("The picture is not in the bank.");
-        }
+        };
+        let file = self.asset_file(sha, &asset.mime)?;
         let bytes = std::fs::read(&file).map_err(|e| BankError::Refused(format!("The picture {sha} cannot be read: {e}")))?;
         if sha256(&bytes) != sha {
             return refuse(format!("The file of picture {sha} is damaged. Import it again."));
@@ -92,12 +93,23 @@ impl Bank {
         Ok(bytes)
     }
 
-    pub(super) fn asset_file(&self, sha: &str) -> Result<PathBuf> {
+    /// The bytes of a picture (not of an SVG), as the file alone has them. When a damaged bank was
+    /// replaced, the pictures are still in its folder and the rows are gone.
+    pub(super) fn picture_file(&self, sha: &str) -> Option<Vec<u8>> {
+        let bytes = std::fs::read(self.asset_file(sha, "").ok()?).ok()?;
+        (sha256(&bytes) == sha).then_some(bytes)
+    }
+
+    pub(super) fn asset_file(&self, sha: &str, mime: &str) -> Result<PathBuf> {
         if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             return refuse("This is not the name of a picture in the bank.");
         }
-        Ok(self.dir.join("assets").join(&sha[..2]).join(sha))
+        Ok(self.dir.join("assets").join(&sha[..2]).join(file_name(sha, mime)))
     }
+}
+
+fn file_name(sha: &str, mime: &str) -> String {
+    if mime == SVG_MIME { format!("{sha}.svg") } else { sha.to_string() }
 }
 
 fn find_asset(conn: &rusqlite::Connection, sha: &str) -> Result<Option<Asset>> {

@@ -22,12 +22,13 @@ interface Page {
     builds(): number;
 }
 
-function open(file: string, { engine = false } = {}): Page {
+function open(file: string, { engine = false, deployed = null as object | null } = {}): Page {
     const w = window as any;
     delete w.caspar;
     if (engine) w.caspar = {};
+    const source = deployed ? read(file).replace(/^ {4}let BAKED_DEFAULT_PRESET = [^\r\n]*/m, () => `    let BAKED_DEFAULT_PRESET = ${JSON.stringify(deployed)};`) : read(file);
     // The scripts are taken out here and run below, once the page is in place.
-    const html = new DOMParser().parseFromString(read(file), 'text/html');
+    const html = new DOMParser().parseFromString(source, 'text/html');
     const scripts = [...html.querySelectorAll('script')];
     scripts.forEach((script) => script.remove());
     document.documentElement.className = '';
@@ -95,6 +96,74 @@ describe('who draws the logo', () => {
         page.play();
         expect(el('station-logo-stage').style.display).toBe('none');
         expect(el('advisory-stage').style.display).toBe('none');
+    });
+
+    it('is the station\'s own drawing only while the payload has one', () => {
+        for (const file of ['logo.html', 'advisory.html']) {
+            const page = open(file);
+            const seen = () => Array.from(el('station-logo-container').children).filter((logo) => (logo as HTMLElement).style.display !== 'none');
+            const own = (colour: string) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9"><rect id="sitia-logo-chassis" width="9" height="9" fill="${colour}"/></svg>`;
+            page.update(payload());
+            expect(seen().map((logo) => logo.id)).toEqual(['station-logo-svg']);
+            page.update(payload({ customLogoSvg: own('red') }));
+            const drawn = seen();
+            expect(drawn).toHaveLength(1);
+            expect(drawn[0]!.innerHTML).toContain('red');
+            // The same again is left alone; another one takes its place; one that is no SVG does not.
+            page.update(payload({ customLogoSvg: own('red') }));
+            expect(seen()[0]).toBe(drawn[0]);
+            page.update(payload({ customLogoSvg: own('blue') }));
+            page.update(payload({ customLogoSvg: '<p>' }));
+            page.update(payload({ customLogoImage: 'assets/../x.png' }));
+            expect(seen()).toHaveLength(1);
+            expect(seen()[0]!.innerHTML).toContain('blue');
+            // Gone from the settings: the preset's logo, as the preset is by now.
+            page.update(payload({}, { logoShape: 'circle' }));
+            expect(seen().map((logo) => logo.id)).toEqual(['station-logo-svg']);
+            expect(el('sitia-logo-chassis').localName).toBe('circle');
+            expect(el('station-logo-container').children).toHaveLength(1);
+        }
+    });
+
+    it('changes alone when only the logo was chosen: no badge, no text and no tag begins again', () => {
+        const own = (colour: string) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9"><rect fill="${colour}"/></svg>`;
+        for (const file of ['logo.html', 'advisory.html']) {
+            const page = open(file);
+            const shown = () => el('station-logo-container').lastElementChild!.innerHTML;
+            page.update(payload({ customLogoSvg: own('red') }));
+            page.play();
+            page.pass(5);
+            const { builds, renders } = { builds: page.builds(), renders: (window as any).__cgDebug.subtitleRenders };
+            // The row may have changed meanwhile, so nothing else of it is read.
+            page.update(payload({ customLogoSvg: own('blue'), logo_only: true, rating: '18', show_tag: 'news', content_type: 'news' }, { logoSize: 300 }));
+            expect(shown()).toContain('blue');
+            expect(page.builds()).toBe(builds);
+            expect((window as any).__cgDebug.subtitleRenders).toBe(renders);
+            expect(tag()).toBe('MOVIE TIME');
+            if (file === 'advisory.html') expect(el('stencil-text').textContent).toBe('16');
+        }
+        // A page that has shown nothing yet takes the whole row.
+        const page = open('advisory.html', { engine: true });
+        page.update(payload({ customLogoSvg: own('blue'), logo_only: true }));
+        expect(waits()).toBe(false);
+        expect(el('stencil-text').textContent).toBe('16');
+    });
+
+    it('is the one that is there when the payload says that the file cannot be read now', () => {
+        const own = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9"><rect fill="red"/></svg>';
+        for (const file of ['logo.html', 'advisory.html']) {
+            const page = open(file);
+            const count = () => el('station-logo-container').querySelectorAll('[data-station-logo]').length;
+            // Nothing to keep: the logo of the preset, never none.
+            page.update(payload({ customLogoKeep: true }));
+            expect(count()).toBe(0);
+            expect(el('station-logo-svg').style.display).toBe('');
+            page.update(payload({ customLogoSvg: own }));
+            page.update(payload({ customLogoKeep: true }));
+            expect(count()).toBe(1);
+            page.update(payload());
+            expect(count()).toBe(0);
+        }
     });
 
     it('leaves nothing at all on layer 32 while the channel is idle, and the next row brings its badge', () => {
@@ -228,6 +297,18 @@ describe.each(['advisory.html', 'logo.html'])('the first paint of %s', (file) =>
         expect(badge()).toBe(!isLogoPage);
     });
 
+    it('without data: also a logo that is a picture, as the last deploy left it', () => {
+        const picture = `assets/${'a'.repeat(64)}.png`;
+        const page = open(file, { engine: true, deployed: { ...preset, customLogoImage: picture } });
+        const asked: any[] = [];
+        const update = (window as any).update;
+        (window as any).update = (data: unknown) => { asked.push(data); update(data); };
+        page.play();
+        page.pass(1.1);
+        expect(asked).toHaveLength(1);
+        expect(asked[0]).toMatchObject({ rating: 'none', customLogoImage: picture });
+    });
+
     it('does not wait for the limit when the data comes after play()', () => {
         const page = open(file, { engine: true });
         page.play();
@@ -351,6 +432,8 @@ describe('an update that repeats the one before', () => {
         page.pass(26.5);
         expect(el('slot-primary').style.opacity).toBe('0');
 
+        // Only the logo is another one, which the settings say on this page too.
+        expect(builds({ ...row, styling: { ...preset, customLogoSvgPath: 'C:/a.svg', customLogoImage: 'assets/a.png' } })).toBe(0);
         expect(builds({ ...row, row: 'b' })).toBe(1);
         expect(builds({ ...row, row: 'b', warnings: ['sex'] })).toBe(1);
         expect(builds({ ...row, row: 'b', warnings: ['sex'], styling: { ...preset, badgeSizePx: 60 } })).toBe(1);

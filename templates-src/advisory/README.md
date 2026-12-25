@@ -65,6 +65,23 @@ it, and `logo.html`, in the template folder of the running engine.
 `row` in the payload is the tag of the row on air. The same data with the same
 `row`, sent again while the texts still move, leaves them running.
 
+The station's own logo comes as `customLogoSvg` (markup) or `customLogoImage`
+(`assets/<sha256>.png` or `.webp`, a file next to the page). A picture takes the
+place of the logo that is there when it can be painted, and not before. Without
+either field the logo of the preset comes back with the same update.
+`customLogoKeep: true` in their place is not "no logo": PlayOut cannot read the
+file now, and the page keeps what it shows.
+
+`logo_only: true` says that the operator chose another logo and nothing else
+changed. A page that is on air reads only the three fields above from such an
+update: the badge, its texts and the tag go on. The rest of the row is there for a
+page that has shown nothing yet.
+
+What an SVG says stays inside the logo. The rules in its `<style>` are held to the
+drawing at the weight they had (`keepStylesInside`), `:root` means its own root,
+its animations get names of their own, a font or a `@property` with a name of the
+page is left out, and it is cut at one box around its own box.
+
 In the engine a page stays unpainted (`html.waiting`) until its first data. Told to
 play without data it can read, it shows after 1 s the logo of the last deploy and
 nothing else: a badge that nobody sent must not go on air.

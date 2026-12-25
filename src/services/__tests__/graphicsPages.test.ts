@@ -31,11 +31,25 @@ const engine = {
     hang: null as null | Promise<void>,
     /** The disk with the SVGs answers only then. */
     disk: null as null | Promise<void>,
+    /** The folder of the pages does not answer for a picture. */
+    picture: null as null | Promise<void>,
     /** This command runs at once and is answered only then. */
     late: null as null | { at: RegExp; until: Promise<void> },
     /** `PLAY` is answered, but the clip has no frame yet. */
     slow: false,
     hook: null as null | { at: RegExp; run: () => void },
+    /** The logo picture cannot be put in the template folder. */
+    noPicture: false,
+    /** The files of the drawings cannot be read. */
+    noSvg: false,
+    /** How long the read of a drawing takes, by its path. */
+    slowRead: {} as Record<string, number>,
+    failRead: '',
+    /** The drive of this file does not answer. */
+    hangFile: '',
+    /** How long each call takes. */
+    delay: 0,
+    slowCall: {} as Record<string, number>,
     /** Commands that the engine refuses for as long as this is set. */
     refuse: null as null | RegExp,
     bootInfo: null as any,
@@ -60,7 +74,7 @@ const screen = (): Screen => {
 };
 const look = () => { engine.screens.push(screen()); };
 
-const describeData = (layer: number, data: any) => (layer === 30
+const describeData = (layer: number, data: any) => (data.logo_only ? 'logo only' : layer === 30
     ? data.show_tag
     : layer === 32
         ? `${data.rating}${data.logo_layer === 30 ? '' : ` with logo ${data.show_tag}`}${data.row ? ` row ${data.row}` : ''}`
@@ -85,14 +99,20 @@ function run(verb: 'ADD' | 'UPDATE' | 'CLEAR', layer: number, data?: any, templa
     else if (verb === 'ADD') {
         const missing = template.startsWith('playout/logo') ? engine.files !== 'new' : engine.files === 'none';
         if (missing) return false;
-        engine.layers.set(layer, { template, data, old: engine.files === 'old' || template !== 'playout/advisory' });
+        engine.layers.set(layer, { template, data, old: engine.files === 'old' || !['playout/advisory', 'playout/logo'].includes(template) });
     } else {
         const page = engine.layers.get(layer);
         if (!page) {
             engine.missed.push(text);
             return false;
         }
-        page.data = data;
+        // A page of today reads nothing but the logo of such an update.
+        page.data = data.logo_only && !page.old
+            ? { ...page.data, customLogoSvg: undefined, customLogoImage: undefined, ...Object.fromEntries(Object.entries(data).filter(([key]) => /^customLogo(Svg|Image|Keep)$/.test(key))) }
+            : data.customLogoKeep && !data.customLogoSvg && engine.files === 'new'
+                ? { ...data, customLogoSvg: page.data.customLogoSvg, customLogoImage: page.data.customLogoImage }
+                : data;
+        page.data = JSON.parse(JSON.stringify(page.data));
     }
     return true;
 }
@@ -171,6 +191,7 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
         }
         case 'caspar_fork_item': {
             const { verb, item } = args;
+            meet(`${verb.toUpperCase()} ${item.tag}`);
             engine.log.push(`${verb.toUpperCase()} ${item.tag}`);
             if (engine.refuse?.test(engine.log.at(-1)!)) return { code: 404, body: '404' };
             if (item.expect && item.expect !== engine.foreground) return { code: 409, body: '409' };
@@ -179,6 +200,7 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
             return { code: 202, body: '202 OK' };
         }
         case 'caspar_fork_onair':
+            meet(`ONAIR ${args.tag}`);
             engine.lines.set(args.tag, JSON.parse(JSON.stringify([...(engine.lines.get(args.tag) ?? []), ...args.actions])));
             return args.actions.map(() => ({ code: 202, body: '202 ONAIR OK' }));
         case 'caspar_clear_layer':
@@ -220,6 +242,14 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
             if (args.cmd === 'CLEAR 1-10') engine.foreground = '';
             return '202 OK';
         }
+        case 'graphics_logo_image':
+            engine.log.push(`PICTURE ${args.image}`);
+            if (engine.noPicture) throw { code: 'deploy_failed', detail: 'no' };
+            return null;
+        case 'read_svg_file':
+            engine.log.push(`READ ${args.path}`);
+            if (engine.noSvg) throw new Error('no');
+            return `<svg>${args.path}</svg>`;
         case 'verify_playback_ready':
             return { ready: true, fileExists: true, hasDbEntry: true, hasSidecar: true, qcPassed: true, mezzanineOk: true, warnings: [], durationMs: 10_000, fpsNum: 25, fpsDen: 1, error: '' };
         case 'compute_frame_trim':
@@ -234,11 +264,15 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (cmd: string, args?: any) => {
     if (engine.down && cmd.startsWith('caspar_')) throw new Error('connection lost');
     if (cmd === 'caspar_graphics_templates' && engine.hang) await engine.hang;
-    if (cmd === 'read_svg_file') {
-        await engine.disk;
-        return `<svg id="${args.path}"/>`;
-    }
+    if (cmd === 'read_svg_file') await engine.disk;
+    if (cmd === 'prepare_caspar_media_path' && engine.hangFile === args.path) await new Promise(() => {});
+    if (engine.delay) await new Promise((done) => setTimeout(done, engine.delay));
+    const slow = engine.slowCall[`${cmd} ${args?.path ?? ''}`.trim()];
+    if (slow) await new Promise((done) => setTimeout(done, slow));
+    if (cmd === 'graphics_logo_image') await engine.picture;
     const answer = fakeInvoke(cmd, args);
+    if (cmd === 'read_svg_file' && engine.slowRead[args.path]) await new Promise((done) => setTimeout(done, engine.slowRead[args.path]));
+    if (cmd === 'read_svg_file' && engine.failRead === args.path) throw new Error('not there');
     if (engine.late && /^caspar_(cg_|clear_layer|send)/.test(cmd) && engine.late.at.test(engine.log.at(-1)!)) {
         const { until } = engine.late;
         engine.late = null;
@@ -304,8 +338,8 @@ beforeEach(async () => {
     setActivePinia(createPinia());
     vi.spyOn(console, 'info').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    Object.assign(engine, { refuse: null,
-        mode: 'fork', files: 'new', layers: new Map(), foreground: '', waiting: [], lines: new Map(), log: [], screens: [], fail: [], slow: false, missed: [], down: false, hang: null, disk: null, late: null, hook: null, bootInfo: null, checkpoint: null,
+    Object.assign(engine, { refuse: null, noPicture: false, noSvg: false, slowRead: {}, failRead: '', hangFile: '', delay: 0, slowCall: {},
+        mode: 'fork', files: 'new', layers: new Map(), foreground: '', waiting: [], lines: new Map(), log: [], screens: [], fail: [], slow: false, missed: [], down: false, hang: null, disk: null, picture: null, late: null, hook: null, bootInfo: null, checkpoint: null,
     });
 });
 afterEach(() => {
@@ -656,6 +690,191 @@ describe('the logo on its own layer', () => {
         expect(log.slice(4)).toEqual(['QUEUE CLEAR', 'QUEUE b', 'QUEUE c']);
         for (const layer of [30, 32]) expect(engine.layers.get(layer)!.data.styling.accentColor).toBe('#222222');
         expect(logos()).toEqual([1]);
+    });
+
+    it('a logo picture goes to the logo page alone, and to the rows that wait', async () => {
+        await take('a');
+        clean();
+        const image = `assets/${'a'.repeat(64)}.png`;
+        const choose = async (customLogoImage: string) => {
+            listeners.get('caspar://template-deployed')!({ payload: { customLogoSvgPath: '', customLogoImage } });
+            await pass(500);
+        };
+        await choose(image);
+        expect(sent()).toEqual(['CLEAR 31', 'CLEAR 34', `PICTURE ${image}`, 'UPDATE 30 movie', 'UPDATE 32 16', 'QUEUE CLEAR', 'QUEUE b', 'QUEUE c']);
+        expect(engine.layers.get(30)!.data.customLogoImage).toBe(image);
+        expect(engine.layers.get(32)!.data).not.toHaveProperty('customLogoImage');
+        cut().tell();
+        await pass();
+        expect(engine.layers.get(30)!.data.customLogoImage).toBe(image);
+
+        // One that did not reach the template folder is named all the same: the page keeps the
+        // logo it has until the picture loads. Only one that was removed is not named.
+        engine.noPicture = true;
+        const other = `assets/${'b'.repeat(64)}.png`;
+        await choose(other);
+        expect(engine.layers.get(30)!.data.customLogoImage).toBe(other);
+        engine.noPicture = false;
+        clean();
+        await pass(10_000);
+        cut().tell();
+        await pass(500);
+        expect(sent()).toContain(`PICTURE ${other}`);
+        expect(engine.layers.get(30)!.data.customLogoImage).toBe(other);
+        await choose('');
+        expect(engine.layers.get(30)!.data).not.toHaveProperty('customLogoImage');
+        expect(logos()).toEqual([1]);
+    });
+
+    it('an SVG that cannot be read now never reads as no logo', async () => {
+        settings.setStationLogo({ customLogoSvgPath: 'C:/a.svg', customLogoImage: '' });
+        engine.noSvg = true;
+        await take('a');
+        expect(engine.layers.get(30)!.data).toMatchObject({ customLogoKeep: true });
+        expect(engine.layers.get(30)!.data).not.toHaveProperty('customLogoSvg');
+        engine.noSvg = false;
+        await pass(10_000);
+        cut().tell();
+        await pass(500);
+        expect(engine.layers.get(30)!.data.customLogoSvg).toBe('<svg>C:/a.svg</svg>');
+        expect(engine.layers.get(30)!.data).not.toHaveProperty('customLogoKeep');
+        // A deploy while the share is down.
+        engine.noSvg = true;
+        listeners.get('caspar://template-deployed')!({ payload: { accentColor: '#222222' } });
+        await pass(500);
+        expect(engine.layers.get(30)!.data.customLogoSvg).toBe('<svg>C:/a.svg</svg>');
+    });
+
+    /** `graphics_set_logo` has done its part. */
+    const chooseLogo = async (customLogoImage: string, customLogoSvgPath = '') => {
+        listeners.get('graphics://station-logo')!({ payload: { customLogoSvgPath, customLogoImage } });
+        await pass(500);
+    };
+    const chosen = `assets/${'c'.repeat(64)}.png`;
+
+    it('a logo that was chosen goes to its page alone: the badge and its texts do not hear of it', async () => {
+        await take('a');
+        const badge = engine.layers.get(32)!.data;
+        clean();
+        await chooseLogo(chosen);
+        expect(sent()).toEqual([`PICTURE ${chosen}`, 'UPDATE 30 logo only', 'QUEUE CLEAR', 'QUEUE b', 'QUEUE c']);
+        expect(engine.layers.get(30)!.data).toMatchObject({ customLogoImage: chosen, show_tag: 'movie' });
+        expect(engine.layers.get(32)!.data).toBe(badge);
+        expect(settings.cgAdvisoryConfig.customLogoImage).toBe(chosen);
+        cut().tell();
+        await pass();
+        expect(engine.layers.get(30)!.data.customLogoImage).toBe(chosen);
+        await chooseLogo('', 'C:/a.svg');
+        expect(engine.layers.get(30)!.data).toMatchObject({ customLogoSvg: '<svg>C:/a.svg</svg>' });
+        expect(engine.layers.get(30)!.data).not.toHaveProperty('customLogoImage');
+        expect(logos()).toEqual([1]);
+    });
+
+    it('a logo that was chosen while the drawing of the one before was still being read: that one does not come back', async () => {
+        await take('a');
+        engine.slowRead = { 'C:/old.svg': 1500 };
+        listeners.get('caspar://template-deployed')!({ payload: { customLogoSvgPath: 'C:/old.svg', customLogoImage: '' } });
+        await pass(500);
+        clean();
+        await chooseLogo('', 'C:/new.svg');
+        expect(engine.layers.get(30)!.data.customLogoSvg).toBe('<svg>C:/new.svg</svg>');
+        await pass(700);
+        // The draw that waited goes on as soon as it did before, with the logo of now.
+        expect(sent()).toEqual(expect.arrayContaining(['UPDATE 30 logo only', 'UPDATE 30 movie', 'UPDATE 32 16']));
+        expect(engine.layers.get(30)!.data.customLogoSvg).toBe('<svg>C:/new.svg</svg>');
+    });
+
+    it('a drawing that is not read yet does not hold up a draw, and the logo on air stays', async () => {
+        await chooseLogo('', 'C:/old.svg');
+        await take('a');
+        engine.slowRead = { 'C:/K.svg': 1500, 'C:/new.svg': 1900 };
+        listeners.get('caspar://template-deployed')!({ payload: { customLogoSvgPath: 'C:/old.svg', customLogoImage: '', customRatingSvgPaths: { K: 'C:/K.svg' } } });
+        await pass(500);
+        clean();
+        await chooseLogo('', 'C:/new.svg');
+        await pass(700);
+        expect(sent()).toEqual(expect.arrayContaining(['UPDATE 30 movie', 'UPDATE 32 16']));
+        expect(engine.layers.get(30)!.data).toMatchObject({ customLogoKeep: true });
+        await pass(1000);
+        expect(engine.layers.get(30)!.data.customLogoSvg).toBe('<svg>C:/new.svg</svg>');
+    });
+
+    it('a logo that was chosen while a draw waits for the engine and a row cuts in: the row is drawn with it', async () => {
+        await take('a');
+        let answer = () => {};
+        engine.late = { at: /^UPDATE 30 movie/, until: new Promise((done) => { answer = done; }) };
+        void aether.casparPlayoutService.applyComplianceForItem!(show()[0]);
+        await pass();
+        cut().tell();
+        await chooseLogo('', 'C:/new.svg');
+        clean();
+        answer();
+        await pass();
+        expect(sent()).toContain('UPDATE 30 news');
+        expect(engine.layers.get(30)!.data.customLogoSvg).toBe('<svg>C:/new.svg</svg>');
+    });
+
+    it('a take whose first frame comes right after the logo that was chosen: its lines had the one before', async () => {
+        await take('a');
+        engine.slow = true;
+        const items = show();
+        const playing = aether.casparPlayoutService.play(items, 1);
+        await pass(50);
+        await playing;
+        await chooseLogo('', 'C:/new.svg');
+        firstFrame(engine.foreground);
+        expect(engine.layers.get(30)!.data).not.toHaveProperty('customLogoSvg');
+        event('onair', engine.foreground, 'take');
+        await pass();
+        expect(engine.layers.get(30)!.data).toMatchObject({ customLogoSvg: '<svg>C:/new.svg</svg>', show_tag: 'news' });
+    });
+
+    it('a logo that was chosen while nothing plays, and one whose page is gone', async () => {
+        await stop();
+        clean();
+        await chooseLogo(chosen);
+        expect(sent()).toEqual([`PICTURE ${chosen}`, 'UPDATE 30 logo only']);
+        await take('a');
+        engine.layers.delete(30);
+        clean();
+        await chooseLogo('');
+        const log = sent();
+        // The page of the badge gets the same row again, and lets its texts go on.
+        expect(log.slice(0, 6)).toEqual(['UPDATE 30 logo only', 'CLEAR 31', 'CLEAR 34', 'CLEAR 30', 'UPDATE 32 16 row a', 'ADD 30 movie']);
+        expect(screen()).toEqual({ logos: 1, tag: 'movie', rating: '16' });
+    });
+
+    it('a logo that was chosen while it is turned off for an idle channel waits for the take', async () => {
+        settings.updateSettings({ cg: { stationIdEnabled: false } });
+        await take('a');
+        await stop();
+        clean();
+        await chooseLogo(chosen);
+        expect(screen().logos).toBe(0);
+        await take('a');
+        expect(engine.layers.get(30)!.data.customLogoImage).toBe(chosen);
+    });
+
+    it('a logo that was chosen with one page for everything: it is told to change nothing else, also after a cut', async () => {
+        await stop();
+        engine.files = 'old';
+        await start();
+        engine.layers.clear();
+        await start();
+        await take('a');
+        engine.files = 'new';
+        const reloading = aether.casparPlayoutService.reloadComplianceTemplate!();
+        await pass(500);
+        await reloading;
+        expect(on(30, 32)).toEqual([null, 'playout/advisory']);
+        clean();
+        await chooseLogo(chosen);
+        expect(sent()).toEqual([`PICTURE ${chosen}`, 'UPDATE 32 logo only', 'QUEUE CLEAR', 'QUEUE b', 'QUEUE c']);
+        expect(engine.layers.get(32)!.data).toMatchObject({ customLogoImage: chosen, rating: '16' });
+        // The engine cuts to b right before the command arrives: b keeps its rating.
+        engine.hook = { at: /logo only/, run: () => cut() };
+        await chooseLogo('');
+        expect(screen()).toMatchObject({ logos: 1, rating: '12' });
     });
 
     it('a reload brings both pages from the disk again', async () => {
@@ -1043,6 +1262,23 @@ describe('after an upgrade', () => {
         expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
     });
 
+    it('a logo that is chosen during the change: the old page does not go before the new one has that logo', async () => {
+        legacy();
+        await start();
+        await stop();
+        for (let i = 0; i < 40 && !engine.log.includes('ADD 30 none'); i += 1) await pass(10);
+        clean();
+        const chosen = `assets/${'c'.repeat(64)}.png`;
+        let logoAtTheChange;
+        engine.hook = { at: /^CLEAR 32/, run: () => { logoAtTheChange = engine.layers.get(30)?.data.customLogoImage; } };
+        listeners.get('graphics://station-logo')!({ payload: { customLogoSvgPath: '', customLogoImage: chosen } });
+        await pass(3000);
+        expect(logoAtTheChange).toBe(chosen);
+        expect(on(30, 32)).toEqual(['playout/logo', 'playout/advisory']);
+        expect(engine.layers.get(30)!.data.customLogoImage).toBe(chosen);
+        expect(logos()).not.toContain(0);
+    });
+
     it('a logo page that does not load leaves the old one alone', async () => {
         legacy();
         await start();
@@ -1168,6 +1404,21 @@ describe('a restart', () => {
         await pass();
         expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
         expect(Math.max(...logos())).toBe(1);
+    });
+
+    it('of both, with a logo picture: it is put in place before the first page names it', async () => {
+        await start({ connect: false });
+        const image = `assets/${'a'.repeat(64)}.webp`;
+        settings.updateCgAdvisoryFromDeployedPreset({ customLogoImage: image });
+        const connected = aether.casparPlayoutService.connect();
+        await pass(500);
+        await connected;
+        await pass(3000);
+        await take('a');
+        const log = sent();
+        expect(log.filter((line) => line.startsWith('PICTURE'))).toEqual([`PICTURE ${image}`]);
+        expect(log.indexOf(`PICTURE ${image}`)).toBeLessThan(log.findIndex((line) => line.startsWith('ADD 30')));
+        expect(engine.layers.get(30)!.data.customLogoImage).toBe(image);
     });
 
     it.each(['once', 'always'] as const)('of Aether, and the engine does not answer about 30 (%s): still one logo', async (how) => {
@@ -1299,7 +1550,7 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
     const drawnLogo = () => (engine.layers.get(30) ?? engine.layers.get(32))?.data.customLogoSvg;
     const never = new Promise<void>(() => {});
     /** Resolves to how long the STOP took, on the clock of the test. */
-    const timedStop = async (ms: number, atMost = 50) => {
+    const timedStop = async (ms: number, atMost = 50, endsBy = 350) => {
         const from = Date.now();
         let videoOff = -1;
         let done = -1;
@@ -1309,7 +1560,7 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         expect(videoOff).toBeGreaterThanOrEqual(0);
         expect(videoOff).toBeLessThanOrEqual(atMost);
         expect(done).toBeGreaterThanOrEqual(videoOff);
-        expect(done).toBeLessThanOrEqual(350);
+        expect(done).toBeLessThanOrEqual(endsBy);
     };
     /** Aether with the first logo read and row `a` on air, then a change that makes it read again. */
     const onAir = async (files: Files, change: 'path' | 'deploy') => {
@@ -1319,7 +1570,7 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         await aether.casparPlayoutService.connect();
         await pass(3000);
         await take('a');
-        expect(drawnLogo()).toBe('<svg id="first.svg"/>');
+        expect(drawnLogo()).toBe('<svg>first.svg</svg>');
         clean();
         return change === 'path' ? () => logo('second.svg') : () => { void aether.casparPlayoutService.reloadComplianceTemplate!(); };
     };
@@ -1337,7 +1588,7 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         if (change === 'path') {
             // The logo of before stays, in both modes, and never two of them.
             expect(screen().logos).toBe(1);
-            expect(drawnLogo()).toBe('<svg id="first.svg"/>');
+            expect(drawnLogo()).toBe('<svg>first.svg</svg>');
             expect(logos()).toEqual([1]);
         }
     });
@@ -1351,7 +1602,7 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         answer();
         await pass(3000);
         expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
-        expect(drawnLogo()).toBe('<svg id="second.svg"/>');
+        expect(drawnLogo()).toBe('<svg>second.svg</svg>');
         expect(on(32)).toEqual(['playout/advisory']);
         expect(logos()).toEqual([1]);
     });
@@ -1369,11 +1620,11 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         answer();
         await pass(3000);
         expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
-        expect(drawnLogo()).toBe('<svg id="second.svg"/>');
+        expect(drawnLogo()).toBe('<svg>second.svg</svg>');
         cut().tell();
         await pass();
         expect(screen()).toEqual({ logos: 1, tag: 'kids', rating: '' });
-        expect(drawnLogo()).toBe('<svg id="second.svg"/>');
+        expect(drawnLogo()).toBe('<svg>second.svg</svg>');
         expect(logos()).toEqual([1]);
         expect(engine.missed).toEqual([]);
     });
@@ -1393,7 +1644,7 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         expect(out).toBeGreaterThanOrEqual(0);
         expect(out).toBeLessThanOrEqual(300);
         expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
-        expect(drawnLogo()).toBe('<svg id="first.svg"/>');
+        expect(drawnLogo()).toBe('<svg>first.svg</svg>');
         expect(engine.waiting).toHaveLength(2);
         expect(logos()).toEqual([1]);
     });
@@ -1414,23 +1665,26 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         expect(logos()).toEqual([1]);
     });
 
-    it('a take when nothing was ever read does not empty the queue while it waits', async () => {
+    it('a take when nothing was ever read waits for a moment with the queue as it is, and the logo stays', async () => {
         await onAir('new', 'path');
         engine.disk = never;
         aether.isCasparConnected.value = false;
         await start({ connect: false });
         logo('first.svg');
         void aether.casparPlayoutService.connect();
-        await pass(3000);
+        await pass(500);
         const waiting = [...engine.waiting];
         expect(waiting.length).toBeGreaterThan(0);
-        void aether.casparPlayoutService.play(show(), 3);
+        void aether.casparPlayoutService.play(show(), 1);
+        await pass(500);
+        expect([engine.foreground, engine.waiting]).toEqual(['a', waiting]);
         await pass(3000);
-        expect(engine.waiting).toEqual(waiting);
-        expect(engine.foreground).toBe('a');
+        expect(engine.foreground).toMatch(/^b/);
+        expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
+        expect(drawnLogo()).toBe('<svg>first.svg</svg>');
     });
 
-    it('a deploy while such a take waits, and only the read before it ends: the queue is still there', async () => {
+    it('a deploy while such a take waits, and only the read before it ends: it goes out all the same, with the logo', async () => {
         await onAir('new', 'path');
         let answer = () => {};
         engine.disk = new Promise((resolve) => { answer = resolve; });
@@ -1438,7 +1692,7 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         await start({ connect: false });
         logo('first.svg');
         void aether.casparPlayoutService.connect();
-        await pass(3000);
+        await pass(200);
         const waiting = [...engine.waiting];
         expect(waiting.length).toBeGreaterThan(0);
         void aether.casparPlayoutService.play(show(), 3);
@@ -1447,9 +1701,10 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         void aether.casparPlayoutService.reloadComplianceTemplate!();
         await pass(500);
         answer();
-        await pass(2000);
-        expect(engine.waiting).toEqual(waiting);
-        expect(engine.foreground).toBe('a');
+        await pass(3000);
+        expect(engine.foreground).toMatch(/^d/);
+        expect(screen().logos).toBe(1);
+        expect(drawnLogo()).toBe('<svg>first.svg</svg>');
     });
 
     it.each([['fork', 'idle'], ['stock', 'idle'], ['stock', 'on air']] as const)('a disk that does, one page for both, and the first order to a new Aether is STOP: the logo stays all along (%s, %s)', async (mode, state) => {
@@ -1465,7 +1720,7 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         await timedStop(2000);
         expect(logos()).toEqual([1]);
         expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
-        expect(drawnLogo()).toBe('<svg id="first.svg"/>');
+        expect(drawnLogo()).toBe('<svg>first.svg</svg>');
     });
 
     it.each(['new', 'old'] as const)('a disk that comes after Aether has connected: the first take has the logo (%s files)', async (files) => {
@@ -1479,7 +1734,425 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         engine.disk = null;
         await take('a');
         expect(screen()).toEqual({ logos: 1, tag: 'movie', rating: '16' });
-        expect(drawnLogo()).toBe('<svg id="first.svg"/>');
+        expect(drawnLogo()).toBe('<svg>first.svg</svg>');
+    });
+
+    describe('for longer than any payload waits', () => {
+        const badges = (paths: Record<string, string>) => settings.updateSettings({ cgAdvisoryConfig: { ...settings.cgAdvisoryConfig, customRatingSvgPaths: paths } });
+        const HANGS = 1e9;
+
+        it('the row on air gets the new logo when it is read, without a cut', async () => {
+            const again = await onAir('new', 'path');
+            engine.slowRead = { 'second.svg': 5000 };
+            again();
+            void aether.casparPlayoutService.play(store.playlists[0].items, 1);
+            await pass(400);
+            event('onair', engine.foreground, 'take');
+            await pass(50);
+            expect(engine.foreground).toMatch(/^b/);
+            expect(drawnLogo()).toBe('<svg>first.svg</svg>');
+            await pass(6000);
+            expect(engine.foreground).toMatch(/^b/);
+            expect(drawnLogo()).toBe('<svg>second.svg</svg>');
+            expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
+            expect(logos()).toEqual([1]);
+        });
+
+        it('with one page for everything the logo waits for the next row, and nothing is drawn over this one', async () => {
+            const again = await onAir('old', 'path');
+            engine.slowRead = { 'second.svg': 5000 };
+            again();
+            aether.forkGraphicsChanged();
+            await pass(4000);
+            clean();
+            await pass(2000);
+            expect(sent().filter((line) => /^(ADD|UPDATE|CLEAR) /.test(line))).toEqual([]);
+            expect(screen()).toEqual({ logos: 1, tag: 'movie', rating: '16' });
+            cut().tell();
+            await pass(500);
+            expect(drawnLogo()).toBe('<svg>second.svg</svg>');
+            expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
+        });
+
+        it.each(['new', 'old'] as const)('a rating that was sent after a STOP stays when the logo is read, or fails (%s files)', async (files) => {
+            for (const failRead of ['', 'second.svg']) {
+                const again = await onAir(files, 'path');
+                Object.assign(engine, { slowRead: { 'second.svg': 4000 }, failRead });
+                again();
+                void stop();
+                await pass(2500);
+                // As from the panel, over a live programme or with nothing on air.
+                void aether.casparPlayoutService.applyComplianceForItem!(show()[0]);
+                await pass(500);
+                expect(screen()).toEqual({ logos: 1, tag: 'movie', rating: '16' });
+                await pass(4000);
+                expect(screen()).toEqual({ logos: 1, tag: 'movie', rating: '16' });
+            }
+        });
+
+        it('a logo that is chosen while a row is on air comes too, and the badge does not hear of it', async () => {
+            const again = await onAir('new', 'path');
+            engine.slowRead = { 'second.svg': 5000 };
+            again();
+            listeners.get('graphics://station-logo')?.({ payload: { customLogoSvgPath: 'second.svg', customLogoImage: '' } });
+            await pass(4000);
+            clean();
+            await pass(3000);
+            expect(drawnLogo()).toBe('<svg>second.svg</svg>');
+            expect(screen()).toEqual({ logos: 1, tag: 'movie', rating: '16' });
+        });
+
+        it('the first take on a new engine: the logo comes as soon as it is read', async () => {
+            await start({ connect: false });
+            logo('first.svg');
+            engine.slowRead = { 'first.svg': 4000 };
+            void aether.casparPlayoutService.connect();
+            void aether.casparPlayoutService.play(show(), 0);
+            await pass(3500);
+            if (engine.foreground) event('onair', engine.foreground, 'take');
+            await pass(1500);
+            expect(engine.foreground).toMatch(/^a/);
+            expect(drawnLogo()).toBe('<svg>first.svg</svg>');
+            expect(screen()).toEqual({ logos: 1, tag: 'movie', rating: '16' });
+        });
+
+        it('the rows that wait have the new logo as soon as it is read', async () => {
+            const again = await onAir('new', 'path');
+            engine.slowRead = { 'second.svg': 5000 };
+            again();
+            aether.forkGraphicsChanged();
+            await pass(4900);
+            const logoInWait = () => engine.lines.get(engine.waiting[0]!)!.find((action) => action.layer === 30)!.data.customLogoSvg;
+            expect(logoInWait()).not.toBe('<svg>second.svg</svg>');
+            await pass(1000);
+            expect(logoInWait()).toBe('<svg>second.svg</svg>');
+        });
+
+        it('a row that the engine cut to, and the ones behind it, get it too', async () => {
+            const again = await onAir('new', 'path');
+            cut().tell();
+            await pass(1000);
+            expect(engine.foreground).toMatch(/^b/);
+            engine.slowRead = { 'second.svg': 5000 };
+            again();
+            aether.forkGraphicsChanged();
+            await pass(4000);
+            expect(drawnLogo()).toBe('<svg>first.svg</svg>');
+            clean();
+            await pass(2000);
+            expect(drawnLogo()).toBe('<svg>second.svg</svg>');
+            expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
+            // Its texts may be over. The page of the badge does not hear of it.
+            expect(sent().filter((line) => /^(ADD|UPDATE|CLEAR) /.test(line))).toEqual([expect.stringMatching(/^UPDATE 30 .*logo only/)]);
+            expect(engine.lines.get(engine.waiting[0]!)!.find((action) => action.layer === 30)!.data.customLogoSvg).toBe('<svg>second.svg</svg>');
+        });
+
+        it('a picture that comes late is drawn over the row on air', async () => {
+            const [first, second] = [`assets/${'a'.repeat(64)}.png`, `assets/${'b'.repeat(64)}.png`];
+            await start();
+            settings.updateCgAdvisoryFromDeployedPreset({ customLogoImage: first });
+            await take('a');
+            expect(engine.layers.get(30)!.data.customLogoImage).toBe(first);
+            let arrive = () => {};
+            engine.picture = new Promise((done) => { arrive = done; });
+            settings.updateCgAdvisoryFromDeployedPreset({ customLogoImage: second });
+            aether.forkGraphicsChanged();
+            await pass(4000);
+            expect(engine.layers.get(30)!.data.customLogoImage).toBe(first);
+            arrive();
+            await pass(1000);
+            expect(engine.layers.get(30)!.data.customLogoImage).toBe(second);
+            expect(screen()).toEqual({ logos: 1, tag: 'movie', rating: '16' });
+        });
+
+        it.each(['new', 'old'] as const)('a logo that is read between the take and its first frame does not bring the rating of the row before (%s files)', async (files) => {
+            const again = await onAir(files, 'path');
+            engine.slowRead = { 'second.svg': 400 };
+            again();
+            void aether.casparPlayoutService.play(store.playlists[0].items, 1);
+            await pass(600);
+            expect(engine.foreground).toMatch(/^b/);
+            event('onair', engine.foreground, 'take');
+            await pass(5000);
+            expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
+            expect(drawnLogo()).toBe('<svg>second.svg</svg>');
+        });
+
+        it('nor does it take the rating off the first row of a new engine', async () => {
+            await start({ connect: false });
+            logo('first.svg');
+            engine.slowRead = { 'first.svg': 2300 };
+            void aether.casparPlayoutService.connect();
+            void aether.casparPlayoutService.play(show(), 0);
+            await pass(2250);
+            clean();
+            await pass(500);
+            expect(sent().filter((line) => /^(ADD|CLEAR) /.test(line))).toEqual([]);
+            event('onair', engine.foreground, 'take');
+            await pass(1000);
+            expect(screen()).toEqual({ logos: 1, tag: 'movie', rating: '16' });
+            expect(drawnLogo()).toBe('<svg>first.svg</svg>');
+        });
+
+        it('nor when the engine has cut and did not say so yet', async () => {
+            const again = await onAir('new', 'path');
+            engine.slowRead = { 'second.svg': 5000 };
+            again();
+            aether.forkGraphicsChanged();
+            await pass(4950);
+            const { tell } = cut();
+            await pass(200);
+            tell();
+            await pass(2000);
+            expect(engine.foreground).toMatch(/^b/);
+            expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
+            expect(drawnLogo()).toBe('<svg>second.svg</svg>');
+        });
+
+        it('a page that STOP took off for the station stays off', async () => {
+            await start({ connect: false });
+            settings.updateSettings({ cgExplanationTemplate: 'station/own' });
+            logo('first.svg');
+            await aether.casparPlayoutService.connect();
+            await pass(3000);
+            await take('a');
+            engine.slowRead = { 'second.svg': 4000 };
+            logo('second.svg');
+            aether.forkGraphicsChanged();
+            await pass(500);
+            void stop();
+            await pass(2000);
+            expect(on(30, 32)).toEqual([null, null]);
+            clean();
+            await pass(4000);
+            expect(on(30, 32)).toEqual([null, null]);
+            expect(sent().filter((line) => /^(ADD|UPDATE) /.test(line))).toEqual([]);
+        });
+
+        it('a logo and badges that come one after another after a STOP load the page once', async () => {
+            const again = await onAir('new', 'path');
+            let answer = () => {};
+            engine.disk = new Promise((done) => { answer = done; });
+            badges({ k: 'k.svg', '16': '16.svg' });
+            again();
+            await timedStop(3000);
+            clean();
+            answer();
+            await pass(3000);
+            expect(on(30, 32)).toEqual(['playout/logo', 'playout/advisory']);
+            expect(sent().filter((line) => /^ADD /.test(line))).toHaveLength(1);
+            expect(drawnLogo()).toBe('<svg>second.svg</svg>');
+        });
+
+        it('after a STOP a badge that fails does nothing while the logo is still read', async () => {
+            const again = await onAir('new', 'path');
+            engine.slowRead = { 'second.svg': HANGS, 'k.svg': 4000 };
+            engine.failRead = 'k.svg';
+            badges({ k: 'k.svg' });
+            again();
+            await timedStop(3000);
+            clean();
+            await pass(5000);
+            expect(sent().filter((line) => /^(ADD|UPDATE|CLEAR) /.test(line))).toEqual([]);
+        });
+
+        it('a badge that was read does not stand for a logo that was not: the first take waits for it', async () => {
+            await start({ connect: false });
+            logo('first.svg');
+            badges({ '16': 'k.svg' });
+            engine.slowRead = { 'first.svg': 1500 };
+            const seen: unknown[] = [];
+            void aether.casparPlayoutService.connect();
+            void aether.casparPlayoutService.play(show(), 0);
+            for (let i = 0; i < 40; i += 1) {
+                await pass(50);
+                if (engine.foreground && engine.layers.has(30)) seen.push(drawnLogo());
+            }
+            expect(new Set(seen)).toEqual(new Set(['<svg>first.svg</svg>']));
+        });
+
+        it('a badge that never comes holds back neither the new logo of the rows that wait nor that of a STOP', async () => {
+            const again = await onAir('new', 'path');
+            engine.slowRead = { 'k.svg': HANGS, 'second.svg': 1000 };
+            badges({ k: 'k.svg' });
+            again();
+            aether.forkGraphicsChanged();
+            await pass(6000);
+            const lines = engine.lines.get(engine.waiting[0]!)!;
+            expect(lines.find((action) => action.layer === 30)!.data.customLogoSvg).toBe('<svg>second.svg</svg>');
+            await timedStop(5000, 50, 2100);
+            expect(drawnLogo()).toBe('<svg>second.svg</svg>');
+            expect(on(32)).toEqual(['playout/advisory']);
+            expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
+        });
+
+        it('a read that fails late ends the STOP all the same', async () => {
+            const again = await onAir('new', 'path');
+            let fail = (_: Error) => {};
+            engine.disk = new Promise((_, reject) => { fail = reject; });
+            again();
+            await timedStop(3000);
+            expect(on(32)).toEqual([null]);
+            fail(new Error('gone'));
+            await pass(3000);
+            expect(on(30, 32)).toEqual(['playout/logo', 'playout/advisory']);
+            expect(drawnLogo()).toBe('<svg>first.svg</svg>');
+        });
+
+        it('a station with only a picture: a take waits 300 ms for the next one, not longer', async () => {
+            await start();
+            settings.updateCgAdvisoryFromDeployedPreset({ customLogoImage: `assets/${'a'.repeat(64)}.png` });
+            await take('a');
+            engine.picture = never;
+            settings.updateCgAdvisoryFromDeployedPreset({ customLogoImage: `assets/${'b'.repeat(64)}.png` });
+            const from = Date.now();
+            let out = -1;
+            engine.hook = { at: /^PLAY 1-10$/, run: () => { out = Date.now() - from; } };
+            void aether.casparPlayoutService.play(show(), 1);
+            await pass(3000);
+            expect(out).toBeGreaterThanOrEqual(0);
+            expect(out).toBeLessThanOrEqual(350);
+        });
+    });
+
+    it.each([/^QUEUE CLEAR/, /^LOADBG/, /^ONAIR/])('the row on air is taken again, and its queue is not filled before it plays (at %s)', async (at) => {
+        await onAir('new', 'path');
+        clean();
+        let asked = false;
+        engine.hook = { at, run: () => { asked = true; aether.forkGraphicsChanged(); } };
+        await take('a');
+        await pass(1000);
+        expect(asked).toBe(true);
+        expect(engine.foreground).toMatch(/^a:t/);
+        expect(screen()).toEqual({ logos: 1, tag: 'movie', rating: '16' });
+        const orders = sent().filter((line) => /^(QUEUE CLEAR|QUEUE 1-10|LOADBG|PLAY)/.test(line)).map((line) => line.split(' ')[0]);
+        expect(orders.slice(0, 3)).toEqual(['QUEUE', 'LOADBG', 'PLAY']);
+        expect(engine.waiting.map((tag) => tag.split(':')[0])).toEqual(['b', 'c']);
+    });
+
+    it.each([0, 3, 6, 12, 20])('nor by one that was asked for just before, and waits for the same file (after %i ms)', async (after) => {
+        const again = await onAir('new', 'path');
+        engine.slowRead = { 'second.svg': 100 };
+        engine.delay = 8;
+        again();
+        void aether.casparPlayoutService.play(store.playlists[0].items, 0);
+        await pass(after);
+        aether.forkGraphicsChanged();
+        await pass(1500);
+        expect(engine.foreground).toMatch(/^a:t/);
+        expect(engine.waiting.map((tag) => tag.split(':')[0])).toEqual(['b', 'c']);
+    });
+
+    it('a take whose file hangs does not keep the queue of the row that a reconnect finds', async () => {
+        await onAir('new', 'path');
+        engine.hangFile = 'D:/media/a.mp4';
+        void aether.casparPlayoutService.play(store.playlists[0].items, 0);
+        await pass(1000);
+        aether.isCasparConnected.value = false;
+        engine.down = true;
+        await pass(3000);
+        engine.down = false;
+        engine.hangFile = '';
+        void aether.casparPlayoutService.connect();
+        await pass(8000);
+        const [a, b, , d] = store.playlists[0].items;
+        store.playlists[0].items = [a, d, b];
+        void aether.casparPlayoutService.refreshQueue!(store.playlists[0].items);
+        await pass(3000);
+        expect(engine.foreground).toMatch(/^a/);
+        expect(engine.waiting.map((tag) => tag.split(':')[0])).toEqual(['d', 'b']);
+    });
+
+    it('a take of the row on air that hangs does not leave a row in the queue that was taken out', async () => {
+        await onAir('new', 'path');
+        engine.hangFile = 'D:/media/a.mp4';
+        void aether.casparPlayoutService.play(store.playlists[0].items, 0);
+        await pass(500);
+        const [a, , c, d] = store.playlists[0].items;
+        store.playlists[0].items = [a, c, d];
+        void aether.casparPlayoutService.refreshQueue!(store.playlists[0].items);
+        await pass(5000);
+        expect(engine.waiting.map((tag) => tag.split(':')[0])).toEqual(['c', 'd']);
+    });
+
+    it.each([
+        ['the preparation', 'prepare_caspar_media_path D:/media/a.mp4', [2800, 2900, 2940, 2950, 2960, 2970, 2980, 2990, 3000, 3020, 3100]],
+        ['what follows its LOADBG', 'caspar_fork_onair', [2500, 3500, 8000]],
+    ])('a slow take of the row on air goes out after an edit, also when %s takes about as long as the hold', async (_, call, times) => {
+        for (const ms of times) {
+            await onAir('new', 'path');
+            engine.delay = 8;
+            engine.slowCall = { [call]: ms };
+            void aether.casparPlayoutService.play(store.playlists[0].items, 0);
+            await pass(500);
+            aether.forkGraphicsChanged();
+            await pass(ms + 100);
+            engine.slowCall = {};
+            await pass(3000);
+            expect(engine.foreground, `${ms}`).toMatch(/^a:t/);
+            aether.isCasparConnected.value = false;
+            Object.assign(engine, { delay: 0, foreground: '', waiting: [] });
+        }
+    });
+
+    it('a take that hangs does not hold back the queue of the row that came by itself', async () => {
+        await onAir('new', 'path');
+        engine.hangFile = 'D:/media/a.mp4';
+        void aether.casparPlayoutService.play(store.playlists[0].items, 0);
+        await pass(500);
+        cut().tell();
+        await pass(1500);
+        expect(engine.foreground).toMatch(/^b/);
+        expect(engine.waiting.map((tag) => tag.split(':')[0])).toEqual(['c', 'd']);
+    });
+
+    it.each([20, 40, 60, 80, 100])('a take while Aether connects, with a logo that was never read, goes out (after %i ms)', async (after) => {
+        await onAir('old', 'path');
+        aether.isCasparConnected.value = false;
+        await start({ connect: false });
+        settings.updateSettings({ cgAdvisoryConfig: { ...settings.cgAdvisoryConfig, customLogoSvgPath: 'first.svg' } });
+        engine.slowRead = { 'first.svg': 800 };
+        engine.delay = 10;
+        void aether.casparPlayoutService.connect();
+        await pass(after);
+        void aether.casparPlayoutService.play(show(), 2);
+        await pass(6000);
+        expect(engine.foreground).toMatch(/^c/);
+    });
+
+    it('a new badge that is slow holds a take for 300 ms, not longer', async () => {
+        await onAir('new', 'path');
+        settings.updateSettings({ cgAdvisoryConfig: { ...settings.cgAdvisoryConfig, customRatingSvgPaths: { '16': 'k.svg' } } });
+        engine.slowRead = { 'k.svg': 1500 };
+        const from = Date.now();
+        let out = -1;
+        engine.hook = { at: /^PLAY 1-10$/, run: () => { out = Date.now() - from; } };
+        void aether.casparPlayoutService.play(store.playlists[0].items, 1);
+        await pass(2000);
+        expect(out).toBeGreaterThanOrEqual(0);
+        expect(out).toBeLessThanOrEqual(350);
+    });
+
+    it('a take whose file hangs does not hold back the queue of the next take', async () => {
+        await onAir('new', 'path');
+        engine.hangFile = 'D:/media/a.mp4';
+        void aether.casparPlayoutService.play(store.playlists[0].items, 0);
+        await pass(1000);
+        engine.hangFile = '';
+        await take('b');
+        await pass(1000);
+        expect(engine.foreground).toMatch(/^b/);
+        expect(engine.waiting.map((tag) => tag.split(':')[0])).toEqual(['c', 'd']);
+    });
+
+    it('a take that is refused for good leaves the queue of the row on air filled', async () => {
+        await onAir('new', 'path');
+        engine.refuse = /^LOADBG a/;
+        engine.hook = { at: /^LOADBG/, run: () => aether.forkGraphicsChanged() };
+        void aether.casparPlayoutService.play(store.playlists[0].items, 0).catch(() => {});
+        await pass(8000);
+        expect(engine.foreground).toMatch(/^a/);
+        expect(engine.waiting.map((tag) => tag.split(':')[0])).toEqual(['b', 'c']);
     });
 
     it.each(['new', 'old'] as const)('a take right behind the STOP: its clip is not cleared (%s files)', async (files) => {
@@ -1506,11 +2179,11 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         aether.forkGraphicsChanged();
         await pass(1000);
         const logoOf = (tag: string) => engine.lines.get(tag)!.find((action) => action.layer === 30)!.data.customLogoSvg;
-        expect(logoOf(engine.waiting[0]!)).toBe('<svg id="first.svg"/>');
+        expect(logoOf(engine.waiting[0]!)).toBe('<svg>first.svg</svg>');
         answer();
         await pass(3000);
         expect(engine.foreground).toBe('a');
-        expect(logoOf(engine.waiting[0]!)).toBe('<svg id="second.svg"/>');
+        expect(logoOf(engine.waiting[0]!)).toBe('<svg>second.svg</svg>');
     });
 
     it.each(['new', 'old'] as const)('STOP when nothing was ever read: no badge stays, and no logo that is not ours comes (%s files)', async (files) => {
@@ -1527,7 +2200,7 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         expect(screen().rating).toBe('');
         // One page for both has to go, the logo on its own stays.
         expect(screen().logos).toBe(files === 'new' ? 1 : 0);
-        if (files === 'new') expect(drawnLogo()).toBe('<svg id="first.svg"/>');
+        if (files === 'new') expect(drawnLogo()).toBe('<svg>first.svg</svg>');
     });
 });
 
