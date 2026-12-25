@@ -172,6 +172,7 @@ The graphics lines (section 7) are also covered by `npx vitest run --config vite
 - [ ] C12 Graphics: open the Studio, deploy templates, open their folder, station ID, advisory and crawl template files.
 - [ ] C13 QC sensitivity. Debug tools, reset of panel sizes.
 - [ ] C14 Performance: Light, Normal and Full, with the one that fits this PC suggested. Light keeps every feature; it drops blur and motion in the window.
+- [ ] C15 The token and the AI key are in Windows Credential Manager. Settings shows only that there is one, and can replace or remove it.
 
 ## 10. Running, safety and logs
 
