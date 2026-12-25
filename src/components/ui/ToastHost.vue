@@ -32,19 +32,24 @@ let cameFrom: HTMLElement | null = null;
 const onFocusIn = ({ relatedTarget }: FocusEvent) => {
   if (relatedTarget instanceof HTMLElement && !host.value?.contains(relatedTarget)) cameFrom = relatedTarget;
 };
+const onFocusOut = ({ relatedTarget }: FocusEvent) => {
+  if (relatedTarget && !host.value?.contains(relatedTarget as Node)) cameFrom = null;
+};
 
 // Before the toast leaves the page: with it in the page nothing falls to <body>.
 watch(toasts, (now, before) => {
   const holder = host.value?.contains(document.activeElement) ? document.activeElement!.closest('.toast') : null;
   const gone = before.find((toast) => String(toast.id) === holder?.getAttribute('data-toast-id'));
   if (!gone || now.some((toast) => toast.id === gone.id)) return;
-  if (!moveFocus(cameFrom)) gone.focusAfter?.();
+  const back = cameFrom;
+  cameFrom = null;
+  if (!moveFocus(back)) gone.focusAfter?.();
 });
 </script>
 
 <template>
   <Teleport to="body">
-    <div ref="host" class="toast-host" role="status" aria-live="polite" @focusin="onFocusIn">
+    <div ref="host" class="toast-host" role="status" aria-live="polite" @focusin="onFocusIn" @focusout="onFocusOut">
       <TransitionGroup name="toast">
         <div v-for="toast in toasts" :key="toast.id" class="toast" :data-toast-id="toast.id" :class="`tone-${toast.tone}`">
           <AppIcon class="toast-icon" :name="ICONS[toast.tone]" />

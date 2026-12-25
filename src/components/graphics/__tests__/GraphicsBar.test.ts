@@ -492,6 +492,21 @@ describe('the graphics bar', () => {
       }
     });
 
+    it('does not go to a place from an earlier visit to the messages', async () => {
+      await open();
+      mount(ToastHost, { attachTo: document.body });
+      await take(2);
+      const before = card(1).element as HTMLElement;
+      before.focus();
+      toastButton('action').focus();
+      (card(3).element as HTMLElement).focus();
+      focused().blur();
+      toastButton('dismiss').focus();
+      toastButton('dismiss').click();
+      await settle();
+      expect(focused()).toBe(header());
+    });
+
     it('goes to the button of the header when that place is gone, and not for a message about something else', async () => {
       await open();
       mount(ToastHost, { attachTo: document.body });
