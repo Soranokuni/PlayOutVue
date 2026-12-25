@@ -159,8 +159,8 @@ to `https://api.anthropic.com`; the key never reaches CasparCG or the browser.
 > (`com.playout.client/aiApiKey`, `com.playout.client/ingestorApiToken`), not in Aether's files. Settings shows
 > only whether a key is saved. An upgrade from 3.x moves them at the first start. If Windows refuses, Aether says
 > so, keeps the old copy and tries again at the next start.
-> Traces of the old copy can stay in the WebView2 files (`EBWebView`) until WebView2 cleans them up by itself. If other
-> people use the PC, make new keys after the upgrade.
+> The old copy can stay readable in the WebView2 files (`EBWebView\Default\Local Storage\leveldb`) until WebView2
+> cleans them up by itself, so **change the token and the API key after the upgrade**. New ones never go to a file.
 
 ---
 
@@ -266,4 +266,5 @@ After any engine, config or Aether change, run the test in
 - A file outside the media folders still plays on air, but has no preview.
 - The rating and its explanation come only from the row. A fixed text or badge in a CG Studio design is for its preview.
 - The monthly AI cap now stops new generations.
-- The two keys move to Windows Credential Manager. After a return to 3.x, type them again.
+- The two keys move to Windows Credential Manager. **Change both after the upgrade** (see section 5): the old ones can
+  stay in the WebView2 files for a while. After a return to 3.x, type them again.
