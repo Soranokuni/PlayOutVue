@@ -235,6 +235,283 @@ describe('fork mode playout', () => {
         expect(engine.waiting).toEqual(['b', 'c']);
     });
 
+    /** The styling in the graphics of a waiting row, as the engine will show it at the cut. */
+    const queuedAccent = (tag: string) => {
+        const call = vi.mocked(invoke).mock.calls.filter(([cmd, args]: any) => cmd === 'caspar_fork_onair' && args.tag === tag).at(-1) as any;
+        return call[1].actions.at(-1).data.styling?.accentColor;
+    };
+
+    it('a new design reaches the rows already in the queue', async () => {
+        const settings = useSettingsStore();
+        settings.updateCgAdvisoryFromDeployedPreset({ accentColor: '#111111' });
+        await startOn([item('a'), item('b'), item('c')]);
+        expect([queuedAccent('b'), queuedAccent('c')]).toEqual(['#111111', '#111111']);
+        engine.log = [];
+
+        settings.updateCgAdvisoryFromDeployedPreset({ accentColor: '#222222' });
+        await casparPlayoutService.reloadComplianceTemplate!();
+        await settle();
+
+        expect(engine.waiting).toEqual(['b', 'c']);
+        expect([queuedAccent('b'), queuedAccent('c')]).toEqual(['#222222', '#222222']);
+        expect(engine.foreground, 'the clip on air is left alone').toBe('a');
+        expect(engine.log.some((line) => line.startsWith('PLAY') || line === 'CLEAR 1-10')).toBe(false);
+    });
+
+    it('a new design leaves the next clip alone close to the cut, and reaches it on air', async () => {
+        const settings = useSettingsStore();
+        settings.updateCgAdvisoryFromDeployedPreset({ accentColor: '#111111' });
+        await startOn([item('a'), item('b', { complianceRating: '16' }), item('c')]);
+        const { durationMs } = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'caspar_register_playback').at(-1)![1] as any;
+        expect(durationMs).toBeGreaterThan(3_000);
+        engine.log = [];
+        const now = Date.now;
+        let ahead = durationMs - 1_000;
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + ahead);
+        try {
+            settings.updateCgAdvisoryFromDeployedPreset({ accentColor: '#222222' });
+            await casparPlayoutService.reloadComplianceTemplate!();
+            await settle();
+
+            // Queued again now, `b` could not be ready in time: `a` would freeze on its last frame.
+            expect(engine.log.filter((line) => /^(CLEAR|QUEUE)/.test(line))).toEqual(['CLEAR AFTER b EXPECT a', 'QUEUE c AUTO EXPECT a']);
+            expect(engine.waiting).toEqual(['b', 'c']);
+            expect([queuedAccent('b'), queuedAccent('c')]).toEqual(['#111111', '#222222']);
+            vi.mocked(invoke).mockClear();
+
+            engineCut();
+            await settle();
+            const drawn = vi.mocked(invoke).mock.calls.filter(([cmd]) => /cg_(add|update)/.test(cmd)) as any[];
+            expect(drawn).toHaveLength(1);
+            expect(drawn[0][1].data).toMatchObject({ rating: '16', styling: { accentColor: '#222222' } });
+
+            // `c` was queued with the new design: nothing to draw again.
+            ahead += durationMs;
+            vi.mocked(invoke).mockClear();
+            engineCut();
+            await settle();
+            expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => /cg_(add|update)/.test(cmd))).toEqual([]);
+        } finally {
+            clock.mockRestore();
+        }
+    });
+
+    it.each(['trim', 'rating'])('a new %s still reaches the next clip at once close to the cut, with the new design', async (what) => {
+        const settings = useSettingsStore();
+        settings.updateCgAdvisoryFromDeployedPreset({ accentColor: '#111111' });
+        const items = [item('a'), item('b'), item('c')];
+        await startOn(items);
+        engine.log = [];
+        const now = Date.now;
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + 9_000);
+        try {
+            settings.updateCgAdvisoryFromDeployedPreset({ accentColor: '#222222' });
+            await casparPlayoutService.refreshQueue!([items[0], item('b', what === 'trim' ? { trim_out_ms: 8_000 } : { complianceRating: '18' }), items[2]]);
+            await settle();
+            expect(engine.log.slice(0, 2)).toEqual(['CLEAR EXPECT a', 'QUEUE b AUTO EXPECT a']);
+            expect(queuedAccent('b')).toBe('#222222');
+        } finally {
+            clock.mockRestore();
+        }
+    });
+
+    it('a STOP right after the cut is not undone by drawing the new design', async () => {
+        const settings = useSettingsStore();
+        settings.updateCgAdvisoryFromDeployedPreset({ accentColor: '#111111' });
+        await startOn([item('a'), item('b'), item('c')]);
+        const now = Date.now;
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + 9_000);
+        try {
+            settings.updateCgAdvisoryFromDeployedPreset({ accentColor: '#222222' });
+            await casparPlayoutService.reloadComplianceTemplate!();
+            await settle();
+            vi.mocked(invoke).mockClear();
+            engineCut();
+            await casparPlayoutService.stop();
+            await settle();
+            expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => /cg_(add|update)/.test(cmd))).toEqual([]);
+        } finally {
+            clock.mockRestore();
+        }
+    });
+
+    describe('a cut while the graphics are drawn again', () => {
+        const rated = () => [item('a', { complianceRating: '8' }), item('b', { complianceRating: '16' }), item('c')];
+        /** The rating the viewer is left with: the last one sent, by us or by the row's own `ONAIR` lines. */
+        let onScreen: string[] = [];
+        const lines = (tag: string) => vi.mocked(invoke).mock.calls.filter(([cmd, args]: any) => cmd === 'caspar_fork_onair' && args.tag === tag).at(-1) as any;
+        const watch = (at: (cmd: string, args: any) => boolean, cut: () => void) => {
+            const real = vi.mocked(invoke).getMockImplementation()!;
+            let done = false;
+            vi.mocked(invoke).mockImplementation(((cmd: string, args: any) => {
+                if (!done && at(cmd, args)) { done = true; cut(); }
+                if (/cg_(add|update)/.test(cmd)) onScreen.push(args.data.rating);
+                return real(cmd, args);
+            }) as any);
+            return () => { expect(done).toBe(true); vi.mocked(invoke).mockImplementation(real); };
+        };
+        const cut = () => { onScreen.push(lines('b')[1].actions.at(-1).data.rating); engineCut(); };
+        beforeEach(() => { onScreen = []; });
+
+        it.each([['its layers are cleared', 'caspar_clear_layer'], ['its command is on the way', 'caspar_cg_update']])('ends on the new row (%s)', async (_what, command) => {
+            const items = rated();
+            await startOn(items);
+            const restore = watch((cmd) => cmd === command, cut);
+            await casparPlayoutService.applyComplianceForItem!(items[0]);
+            await settle();
+            restore();
+            expect(onScreen.at(-1)).toBe('16');
+        });
+
+        it.each(['caspar_clear_layer', 'caspar_cg_add'])('ends on the new row after a deploy (at %s)', async (command) => {
+            await startOn(rated());
+            let clears = 0;
+            // The second clear is past the point where the row to draw was chosen.
+            const restore = watch((cmd) => cmd === command && (command !== 'caspar_clear_layer' || ++clears === 2), cut);
+            await casparPlayoutService.reloadComplianceTemplate!();
+            await settle();
+            restore();
+            expect(onScreen.at(-1)).toBe('16');
+        });
+
+        it('ends on the new row when the engine says so only after our command', async () => {
+            const items = rated();
+            await startOn(items);
+            const restore = watch((cmd) => cmd === 'caspar_cg_update', () => onScreen.push('16'));
+            await casparPlayoutService.applyComplianceForItem!(items[0]);
+            restore();
+            expect(onScreen.at(-1), 'ours went last').toBe('8');
+            vi.mocked(invoke).mockClear();
+            engineCut();
+            await settle();
+            const drawn = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'caspar_cg_update') as any[];
+            expect(drawn.map((call) => call[1].data.rating)).toEqual(['16']);
+        });
+
+        it('a STOP while the template is loaded again keeps the graphics off', async () => {
+            await startOn(rated());
+            let stopping: Promise<unknown> | undefined;
+            let clears = 0;
+            const restore = watch((cmd, args) => cmd === 'caspar_clear_layer' && args.layer === 32 && ++clears === 2, () => { stopping = casparPlayoutService.stop(); });
+            await casparPlayoutService.reloadComplianceTemplate!();
+            await stopping;
+            await settle();
+            restore();
+            expect(onScreen).toEqual([]);
+        });
+
+        it('a STOP meanwhile keeps the graphics off', async () => {
+            const items = rated();
+            await startOn(items);
+            let stopping: Promise<unknown> | undefined;
+            const restore = watch((cmd) => cmd === 'caspar_clear_layer', () => { stopping = casparPlayoutService.stop(); });
+            await casparPlayoutService.applyComplianceForItem!(items[0]);
+            await stopping;
+            await settle();
+            restore();
+            expect(onScreen).toEqual([]);
+        });
+    });
+
+    it('the same design leaves the queue alone, whatever the order of its keys', async () => {
+        const settings = useSettingsStore();
+        settings.cgAdvisoryConfig = { accentColor: '#111111', logoOffset: { x: 1, y: 2 } } as any;
+        const items = [item('a'), item('b'), item('c')];
+        await startOn(items);
+        engine.log = [];
+
+        settings.cgAdvisoryConfig = { logoOffset: { y: 2, x: 1 }, accentColor: '#111111' } as any;
+        await casparPlayoutService.refreshQueue!(items);
+        await settle();
+
+        expect(engine.log.filter((line) => /^(CLEAR|QUEUE)/.test(line))).toEqual([]);
+    });
+
+    it('has the next clip ready before it empties the queue', async () => {
+        const items = [item('a'), item('b'), item('c')];
+        await startOn(items);
+        vi.mocked(invoke).mockClear();
+
+        await casparPlayoutService.refreshQueue!([items[0], item('b', { trim_out_ms: 8_000 }), items[2]]);
+        await settle();
+
+        const calls = vi.mocked(invoke).mock.calls.map(([cmd]) => cmd);
+        const cleared = calls.indexOf('caspar_fork_queue_clear');
+        expect(calls.indexOf('verify_playback_ready')).toBeGreaterThan(-1);
+        expect(calls.indexOf('verify_playback_ready')).toBeLessThan(cleared);
+        expect(calls[cleared + 1]).toBe('caspar_fork_item');
+        expect(engine.waiting).toEqual(['b', 'c']);
+    });
+
+    it.each([['ended', 'fallback'], ['fallback', 'ended']])('takes the next row when the clip ends while its queue is rebuilt (%s first)', async (first) => {
+        const items = [item('a'), item('b'), item('c')];
+        await startOn(items);
+        engine.log = [];
+
+        // The clip ends after the CLEAR and before the QUEUE: nothing waits.
+        engine.beforeNext = () => {
+            engine.beforeNext = () => {
+                engine.foreground = 'fallback';
+                if (first === 'ended') event('ended', 'a', 'ended');
+                event('onair', 'fallback', 'ended');
+                if (first !== 'ended') event('ended', 'a', 'ended');
+            };
+        };
+        await casparPlayoutService.refreshQueue!([items[0], item('b', { trim_out_ms: 8_000 }), items[2]]);
+        await settle();
+        await settle();
+
+        expect(engine.log.slice(0, 2)).toEqual(['CLEAR EXPECT a', 'QUEUE b AUTO EXPECT a']);
+        expect(fork.state().currentKey).toBe('b');
+        expect(engine.foreground).toBe('b');
+        expect(engine.log.filter((line) => line === 'PLAY 1-10')).toHaveLength(1);
+    });
+
+    it('a row the operator takes again while the queue is rebuilt stays on air', async () => {
+        const items = [item('a'), item('b'), item('c')];
+        await startOn(items);
+
+        let taking: Promise<unknown> | undefined;
+        engine.beforeNext = () => {
+            engine.beforeNext = () => {
+                engine.foreground = 'fallback';
+                event('onair', 'fallback', 'ended');
+                event('ended', 'a', 'ended');
+                taking = casparPlayoutService.play(items, 0);
+            };
+        };
+        await casparPlayoutService.refreshQueue!([items[0], item('b', { trim_out_ms: 8_000 }), items[2]]);
+        await settle();
+        await taking;
+        await settle();
+
+        expect(engine.foreground).toMatch(/^a(:t\d+)?$/);
+        expect(fork.state().currentKey).toBe('a');
+    });
+
+    it('takes a live row once when the clip before it ends on the fallback', async () => {
+        await startOn([item('a'), item('live', { type: 'live', path: 'DECKLINK 1' }), item('c')]);
+        engine.foreground = 'fallback';
+        event('onair', 'fallback', 'ended');
+        event('ended', 'a', 'ended');
+        await settle();
+        expect(fork.state().currentKey).toBe('live');
+        expect(engine.log.filter((line) => line === 'PLAY 1-20 DECKLINK 1')).toHaveLength(1);
+    });
+
+    it('ignores a late "ended" of an earlier play of the row', async () => {
+        const items = [item('a'), item('b')];
+        await startOn(items);
+        await casparPlayoutService.play(items, 0);
+        await settle();
+        event('onair', engine.foreground, 'take');
+        await settle();
+        event('ended', 'a', 'ended');
+        await settle();
+        expect(fork.state().currentKey).toBe('a');
+        expect(engine.foreground).toMatch(/^a:t\d+$/);
+    });
+
     it('a cut during an edit is refused (409) and the queue is rebuilt behind the new item', async () => {
         const items = [item('a'), item('b'), item('c'), item('d'), item('e')];
         await startOn(items);
@@ -365,6 +642,22 @@ describe('fork mode playout', () => {
         const cleared = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'caspar_clear_layer').map(([, args]: any) => args.layer);
         expect(cleared).toContain(32);
         expect(cleared).not.toContain(30);
+    });
+
+    // It cleared the crawl from the air but kept it as active: the button said CRAWL ON AIR,
+    // starting it again took two clicks, and a reconnect put it back by itself.
+    it('STOP turns the crawl off, also while the engine is away', async () => {
+        const settings = useSettingsStore();
+        await startOn([item('a')]);
+        settings.updateSettings({ cgCrawlActive: true, cgCrawlText: 'ΕΚΤΑΚΤΟ' });
+        await casparPlayoutService.stop();
+        expect(settings.cgCrawlActive).toBe(false);
+        expect(settings.cgCrawlText).toBe('ΕΚΤΑΚΤΟ');
+
+        settings.updateSettings({ cgCrawlActive: true });
+        isCasparConnected.value = false;
+        await casparPlayoutService.stop();
+        expect(settings.cgCrawlActive).toBe(false);
     });
 
     it('F1: also when the fallback reaches air before the ended event', async () => {
@@ -532,6 +825,13 @@ describe('fork mode playout', () => {
         // Unknown waiting tags are never trusted: cleared and queued again.
         expect(engine.log).toContain('CLEAR EXPECT b:2');
         expect(engine.waiting).toEqual(['c', 'd']);
+
+        // 2 s are left: a new design now leaves the next clip alone here too.
+        engine.log = [];
+        useSettingsStore().updateCgAdvisoryFromDeployedPreset({ accentColor: '#222222' });
+        await casparPlayoutService.refreshQueue!(items);
+        await settle();
+        expect(engine.log[0]).toBe('CLEAR AFTER c EXPECT b:2');
     });
 
     it('does not adopt the fallback or an empty layer', async () => {

@@ -192,6 +192,29 @@ describe('syncForkQueue', () => {
         expect(engine.waiting).toEqual(['b']);
     });
 
+    it('prepares the first row before a clear that leaves nothing waiting', async () => {
+        const { engine, deps, cutBefore } = fakeEngine({ foreground: 'a', waiting: ['b', 'c'] });
+        const prepare = async (index: number) => { engine.log.push(`PREPARE ${index}`); return true; };
+        cutBefore(() => { engine.log.push('(cut refused once)'); });
+        const result = await syncForkQueue('a', [row('b', 'new'), row('c')], known({ b: 'fp-b', c: 'fp-c' }), { ...deps, prepare });
+        expect(result.status).toBe('ok');
+        expect(engine.log).toEqual(['INFO', 'PREPARE 0', '(cut refused once)', 'CLEAR - EXPECT a', 'QUEUE b EXPECT a', 'QUEUE c EXPECT a']);
+    });
+
+    it('leaves the queue alone when that row cannot be prepared', async () => {
+        const { engine, deps } = fakeEngine({ foreground: 'a', waiting: ['b', 'c'] });
+        const result = await syncForkQueue('a', [row('b', 'new'), row('c')], known({ b: 'fp-b', c: 'fp-c' }), { ...deps, prepare: async () => false });
+        expect(result).toMatchObject({ status: 'failed', failedIndex: 0 });
+        expect(engine.waiting).toEqual(['b', 'c']);
+    });
+
+    it('takes a removed row out first: it must not air while the next one is prepared', async () => {
+        const { engine, deps } = fakeEngine({ foreground: 'a', waiting: ['b', 'c'] });
+        const prepare = async (index: number) => { engine.log.push(`PREPARE ${index}`); return true; };
+        await syncForkQueue('a', [row('c')], known({ b: 'fp-b', c: 'fp-c' }), { ...deps, prepare });
+        expect(engine.log).toEqual(['INFO', 'CLEAR - EXPECT a', 'QUEUE c EXPECT a']);
+    });
+
     it('does nothing once stale', async () => {
         const { engine, deps } = fakeEngine({ foreground: 'a', waiting: [] });
         const result = await syncForkQueue('a', [row('b')], known({}), { ...deps, isStale: () => true });
