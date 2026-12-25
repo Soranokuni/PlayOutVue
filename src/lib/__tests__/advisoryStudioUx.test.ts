@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, vi } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -51,6 +51,7 @@ interface StudioHarness {
     enhanceControlRail: () => void;
     STUDIO_ICONS: Record<string, string>;
     renderAiStatus: (status: unknown) => void;
+    saveCurrentActivePreset: () => Promise<void>;
 }
 
 /** Loads the template in studio mode and runs the two chrome upgrades. */
@@ -70,7 +71,7 @@ function loadStudio(): StudioHarness {
     let harness: StudioHarness | undefined;
     for (const code of blocks) {
         const exported = code.includes('const CONTROL_SCHEMA')
-            ? code + '\n;return { CONTROL_SCHEMA, hydrateStudioIcons, enhanceControlRail, STUDIO_ICONS, renderAiStatus };'
+            ? code + '\n;return { CONTROL_SCHEMA, hydrateStudioIcons, enhanceControlRail, STUDIO_ICONS, renderAiStatus, saveCurrentActivePreset };'
             : code;
         // eslint-disable-next-line no-new-func -- evaluating the template under test
         const result = new Function(exported).call(globalThis);
@@ -206,6 +207,27 @@ describe('CG advisory: studio UX', () => {
         const deployEnd = presets.indexOf('\n    /**', deployStart);
         const deployBody = presets.slice(deployStart, deployEnd);
         expect(deployBody).not.toContain('PLAYOUT_DEFAULT_PRESET_ID');
+    });
+
+    it('says Deployed only when the engine has it', async () => {
+        sessionStorage.setItem('PLAYOUT_STUDIO_BRIDGE_TOKEN', 'test');
+        const answer = (status: number, body: unknown) => ({ ok: status === 200, status, json: async () => body });
+        const save = async (deployed: boolean) => {
+            vi.stubGlobal('fetch', vi.fn(async (url: string) => (url.endsWith('/api/deploy')
+                ? answer(500, { success: false })
+                : answer(200, { success: true, deployed, error: deployed ? null : 'the template folder is read-only' }))));
+            await h.saveCurrentActivePreset();
+            return [document.getElementById('deploy-state')!.textContent!.trim(), document.getElementById('studio-toast')!.textContent];
+        };
+        try {
+            const [pill, toast] = await save(false);
+            expect(pill).not.toBe('Deployed');
+            expect(toast).toContain('the template folder is read-only');
+            expect((await save(true))[0]).toBe('Deployed');
+        } finally {
+            vi.unstubAllGlobals();
+            sessionStorage.clear();
+        }
     });
 
     it('replaces the blind hold sliders with a timeline bar', () => {
