@@ -46,6 +46,29 @@ describe('templates that were not installed', () => {
     wrapper.unmount();
   });
 
+  const PARTIAL = `playout/advisory_studio.html (${WHY})`;
+  const partial = { template_dir: 'D:/caspar/template/playout', deployed: ['playout/advisory.html'], skipped: ['playout/crawl.html', PARTIAL] };
+
+  it('are named when only a file CasparCG does not read is missing: Settings', async () => {
+    answers.deploy_caspar_templates = partial;
+    const wrapper = mount(SettingsModal, { props: { isOpen: true, initialSection: 'graphics' }, attachTo: document.body });
+    await nextTick();
+    await (wrapper.vm as any).deployTemplatesFromSettings();
+    await flushPromises();
+    expect(toasts.value.map((t) => [t.tone, t.detail])).toEqual([['error', PARTIAL]]);
+    wrapper.unmount();
+  });
+
+  it('are named when only a file CasparCG does not read is missing: DeckLink wizard', async () => {
+    answers.deploy_caspar_templates = partial;
+    const wrapper = mount(DeckLinkWizard, { props: { isOpen: true }, attachTo: document.body });
+    const vm = wrapper.vm as any;
+    await vm.deployTemplates();
+    expect(vm.statusMessage).toContain('1 installed, 1 existing');
+    expect(vm.errorMessage).toContain(PARTIAL);
+    wrapper.unmount();
+  });
+
   it.each([[WHY, true], [null, false]])('are reported by the DeckLink wizard, which stays open to say it: %s', async (template_error, stays) => {
     vi.useFakeTimers();
     try {

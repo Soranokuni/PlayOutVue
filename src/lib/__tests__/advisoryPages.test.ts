@@ -124,6 +124,20 @@ function unguardedElements(html: string, code: string): string[] {
     return lint(code, { 'page/elements': 'error' }, { page: { rules: { elements: rule } } } as any);
 }
 
+describe('a key of an imported preset', () => {
+    it('is written where it says, and never into a prototype', () => {
+        const [, main] = scripts(studio);
+        const from = main!.indexOf('function writePresetPath(');
+        // eslint-disable-next-line no-new-func -- evaluating the template under test
+        const write = new Function(`${main!.slice(from, main!.indexOf('\n    }', from) + 6)}; return writePresetPath;`)();
+        const preset: any = {};
+        write(preset, 'logo.colors.text', '#fff');
+        for (const key of ['__proto__.bad', 'constructor.prototype.bad', 'logo.__proto__.bad']) write(preset, key, 1);
+        expect(preset).toEqual({ logo: { colors: { text: '#fff' } } });
+        expect(({} as any).bad).toBeUndefined();
+    });
+});
+
 describe('the page CasparCG loads', () => {
     const [, main] = scripts(onAir);
 
