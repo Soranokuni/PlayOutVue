@@ -70,12 +70,11 @@ From a source checkout, `scripts/download-ffmpeg.ps1` fetches a build into `Requ
 
 ### Supervision
 
-Aether is the engine's supervisor when it launched it (or when **Server location** is set and the engine is
-stopped at launch).
+Aether is the engine's supervisor when it launched it.
 
 | Setting (Playout engine › Supervision) | Default | Effect |
 |---|---|---|
-| Start the server when Aether launches | off | Start the engine at launch. A *configured but stopped* engine is started at launch regardless. |
+| Start the server when Aether launches | off; on after an upgrade from 3.x | Start the engine at launch. Off = a stopped engine stays stopped until somebody starts it. 3.x started it whatever the setting said, so the first start after the upgrade turns it on. From then on Aether keeps what you choose. |
 | Leave the server running when Aether exits | on | 24/7 continuity. Off = the engine is tied to Aether and dies with it. |
 | Relaunch the server after a crash | on | Backoff 0.5 s → 2 s → 5 s. More than 3 crashes in 60 s trips the breaker (**Crash loop**); clear it with **Relaunch & Reset** on the connection chip. |
 | Resume the clip from its crash-time position | on | After a relaunch, Aether resumes the on-air clip at its position, or takes the next row if it had ended. |
@@ -151,7 +150,8 @@ The fork's as-run log is written to `recovery\asrun-YYYY-MM-DD.jsonl` (UTC days)
 ### AI designer (optional)
 
 CG Studio can generate style variants with Claude. Configure it in **Settings › Media & ingest › AI designer**:
-API key (empty = off), model, effort and an advisory monthly cap (not enforced). Calls go from the Aether backend
+API key (empty = off), model, effort and a monthly cap in dollars. Once the month's cost reaches the cap, nothing
+more is generated until the cap is raised or the month changes. Calls go from the Aether backend
 to `https://api.anthropic.com`; the key never reaches CasparCG or the browser.
 
 > The API key and the PlayoutTranscode token are stored in plain text in `runtime_config.json` and in the
@@ -229,7 +229,7 @@ CasparCG config. Rundowns live in WebView storage, so also export them before re
 | *Wrong media root* / takes fail with `[media-root]` | Local media path vs the transcoder's media root; **Verify**, then **Fix CasparCG media path** |
 | Rows grey after restart | Media deleted or moved in PlayoutTranscode; re-add from the library |
 | *Fallback broken / not local* | Fallback clip or filler folder missing, or on a network share |
-| Preview shows *File not found on disk* | Path not reachable from this PC; check the media root |
+| Preview shows *File not found on disk* | Path not reachable from this PC; check the media root. A file outside the media folders has no preview, but plays on air |
 | Waveform *Audio scan failed* | ffmpeg not found — see [ffmpeg and ffprobe](#ffmpeg-and-ffprobe) |
 | AI designer *No AI API key configured* | Settings › Media & ingest › AI designer |
 
@@ -247,5 +247,14 @@ After any engine, config or Aether change, run the test in
 1. Stop playout at a safe point (or run the upgrade on a standby machine).
 2. Save every playlist to `.plx`.
 3. Run the new installer; settings and rundowns are kept.
-4. **Settings › Graphics (CG) › Deploy templates** to update the graphics.
+4. **Settings › Graphics (CG) › Deploy templates** to update the graphics. What is on air keeps the old ones until it is
+   loaded again (STOP and a new take).
 5. Run the reliability verification.
+
+### From 3.x to 4
+
+- The engine keeps starting with Aether, as before: **Start the server when Aether launches** turns on by itself once.
+  Turn it off if something else starts the engine.
+- A file outside the media folders still plays on air, but has no preview.
+- The rating and its explanation come only from the row. A fixed text or badge in a CG Studio design is for its preview.
+- The monthly AI cap now stops new generations.

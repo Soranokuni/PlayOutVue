@@ -234,6 +234,21 @@ describe('CG advisory: control schema', () => {
         expect(h.stateGet('banner.accent.mid')).toBe('#ff0066');
     });
 
+    it('keeps every blueprint the operator can pick', () => {
+        // Four of the six turned into "frosted" on save, because the schema had
+        // a list of its own with other names.
+        const cards = Array.from(document.querySelectorAll('.studio-theme-card')).map((c) => c.getAttribute('data-theme')!);
+        expect(cards).toHaveLength(6);
+
+        const look = h.CONTROL_SCHEMA.find((e) => e.key === 'look.theme')!;
+        expect([...look.options!].sort()).toEqual([...cards].sort());
+        for (const card of cards) {
+            h.stateFromPreset({ themeName: card });
+            expect(h.stateToPreset().themeName).toBe(card);
+        }
+        expect(h.coerceValue(look, 'newsroom')).toBe('frosted');
+    });
+
     it('writes both the canonical key and every legacy alias', () => {
         // PlayOut's updateCgAdvisoryFromDeployedPreset reads the flat names, so
         // dropping them here would break the app without breaking this template.

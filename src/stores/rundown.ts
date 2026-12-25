@@ -1209,6 +1209,18 @@ export const useRundownStore = defineStore('rundown', () => {
         let affectedFilename = '';
         let updatedCount = 0;
 
+        // The rows are not the only copy: the library and the last snapshot,
+        // which is replayed at the next advance, hold the old trim too.
+        if (isServerIdentity(identifier.uuid)) {
+            const uuid = identifier.uuid;
+            const savedIn = Math.max(0, Math.round(inMs));
+            const savedOut = Math.max(savedIn, Math.round(outMs));
+            lastLibrarySnapshot = lastLibrarySnapshot.map((asset) => asset.uuid === uuid
+                ? { ...asset, trim_in_ms: savedIn, trim_out_ms: savedOut }
+                : asset);
+            useMediaLibraryStore().noteSavedTrim(uuid, savedIn, savedOut);
+        }
+
         for (const playlist of playlists.value) {
             const newItems = [...playlist.items];
             let playlistModified = false;

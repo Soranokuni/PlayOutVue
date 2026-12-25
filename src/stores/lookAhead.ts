@@ -19,6 +19,21 @@ export const LOOK_AHEAD_INTERVAL_MS = 30_000;
  * Pre-flight the rows due next (AE-3). Problems show on the row as "will fail
  * at HH:MM" with Skip / Hold; nothing here ever blocks or delays a take.
  */
+/**
+ * The asset whose file a sub-clip plays: the first of its parents, since a
+ * sub-clip can be cut from another sub-clip. Undefined for a whole clip.
+ */
+function fileOwner(assets: ReadonlyArray<{ uuid: string; parent_uuid?: string | null }>, uuid: string): string | undefined {
+    const seen = new Set([uuid]);
+    let owner: string | undefined;
+    for (let at = uuid; ;) {
+        const parent = assets.find((asset) => asset.uuid === at)?.parent_uuid;
+        if (!parent || seen.has(parent)) return owner;
+        seen.add(parent);
+        owner = at = parent;
+    }
+}
+
 export const useLookAheadStore = defineStore('lookAhead', () => {
     const issues = ref<Record<string, PreflightIssue>>({});
     const lastRunAt = ref(0);
@@ -45,7 +60,7 @@ export const useLookAheadStore = defineStore('lookAhead', () => {
                 Number(settings.lookAheadRows) || 5,
                 Number(settings.lookAheadMinutes) || 30,
                 advertisedRoot !== '',
-                (uuid) => library.assets.find((asset) => asset.uuid === uuid)?.parent_uuid,
+                (uuid) => fileOwner(library.assets, uuid),
             );
             if (rows.length === 0) {
                 issues.value = {};

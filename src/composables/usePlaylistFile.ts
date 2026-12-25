@@ -135,16 +135,24 @@ export function usePlaylistFile() {
   };
 
   const clearRundown = async () => {
+    if (store.isRundownLocked) {
+      setStatus('The rundown is locked. Unlock it to clear the list.', 'error');
+      return;
+    }
     if (!store.activeItems.length) {
       setStatus('Playlist is already empty');
       return;
     }
 
+    const onAir = store.isCurrentPlaylistOnAir && isPlayoutPlaying.value;
+    const count = `${store.activeItems.length} item${store.activeItems.length === 1 ? '' : 's'}`;
     const confirmed = await ask(
-      `Clear ${store.activeItems.length} item${store.activeItems.length === 1 ? '' : 's'} from ${store.currentPlaylistName}?`,
+      onAir
+        ? `"${store.currentPlaylistName}" is ON AIR. If you clear its ${count}, nothing follows the clip that is playing. Clear it?`
+        : `Clear ${count} from ${store.currentPlaylistName}?`,
       { title: 'Clear Playlist', kind: 'warning' }
     );
-    if (!confirmed) return;
+    if (!confirmed || store.isRundownLocked) return;
 
     store.clearRundown();
     setStatus(`Cleared ${store.currentPlaylistName}`);

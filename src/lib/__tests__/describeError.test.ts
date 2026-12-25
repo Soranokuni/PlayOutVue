@@ -27,6 +27,16 @@ describe('UI F-15 · describeError', () => {
     expect(describeError('request failed: 403 Forbidden').kind).toBe('auth');
   });
 
+  it('names the real cause of the three refusals that are not about permissions', () => {
+    const page = describeError('Ingestor took this for a web page (HTTP 403, client_header_required)');
+    expect(page.message).toContain('proxy');
+    expect(page.message).not.toContain('token');
+    expect(describeError('Ingestor does not answer to this computer name (HTTP 421)').message).toContain('IP address');
+    const wait = describeError('Ingestor is refusing requests after too many wrong API tokens (HTTP 429)');
+    expect(wait.kind).toBe('auth');
+    expect(wait.message).toContain('accepted at once');
+  });
+
   it('maps unreachable services and timeouts', () => {
     expect(describeError('error sending request for url (http://localhost:8080)').kind).toBe('network');
     expect(describeError('ECONNREFUSED 127.0.0.1:8080').message).toContain('Could not reach the Ingestor');

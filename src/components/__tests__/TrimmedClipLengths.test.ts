@@ -189,11 +189,14 @@ describe('the TRIM column at the end of the file', () => {
   it('takes an OUT on the last whole frame as the end', () => {
     // 1,000 frames of 25 fps in a file of 40.021 s.
     expect(column({ duration_ms: 40_021, trim_in_ms: 0, trim_out_ms: 40_000, fps: 25 })).toBe('FULL');
+    expect(column({ duration_ms: 40_039, trim_in_ms: 0, trim_out_ms: 40_000, fps: 25 })).toBe('FULL');
     expect(column({ duration_ms: 40_000, trim_in_ms: 0, trim_out_ms: 39_960, fps: 25 })).toBe('0:00→0:39');
   });
 
   it('says what it knows when the length of the file is not known yet', () => {
     expect(column({ duration_ms: 0 })).toBe('FULL');
+    // One frame cut from the end, at 29.97.
+    expect(column({ duration_ms: 40_040, trim_in_ms: 0, trim_out_ms: 40_007, fps: 30000 / 1001 })).not.toBe('FULL');
     expect(column({ duration_ms: 0, trim_in_ms: 2_000, trim_out_ms: 12_000 })).toBe('0:02→0:12');
   });
 });

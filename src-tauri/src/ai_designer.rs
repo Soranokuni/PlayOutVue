@@ -407,7 +407,7 @@ pub enum AiEvent {
     /// The parsed Style Package.
     Result(serde_json::Value),
     /// Input/output token counts, for the running spend readout.
-    Usage { input: u64, output: u64, cache_read: u64 },
+    Usage { input: u64, output: u64, cache_read: u64, cache_write: u64 },
     /// The whole fallback chain declined.
     Refusal { category: String, explanation: String },
     Error(String),
@@ -426,6 +426,7 @@ pub struct SseAccumulator {
     usage_input: u64,
     usage_output: u64,
     usage_cache_read: u64,
+    usage_cache_write: u64,
 }
 
 impl SseAccumulator {
@@ -501,6 +502,9 @@ impl SseAccumulator {
         if let Some(n) = usage.get("cache_read_input_tokens").and_then(|v| v.as_u64()) {
             self.usage_cache_read = n;
         }
+        if let Some(n) = usage.get("cache_creation_input_tokens").and_then(|v| v.as_u64()) {
+            self.usage_cache_write = n;
+        }
     }
 
     pub fn usage_event(&self) -> AiEvent {
@@ -508,6 +512,7 @@ impl SseAccumulator {
             input: self.usage_input,
             output: self.usage_output,
             cache_read: self.usage_cache_read,
+            cache_write: self.usage_cache_write,
         }
     }
 
@@ -620,11 +625,16 @@ where
     let mut buffer = String::new();
     let mut stream = response;
 
-    while let Some(chunk) = stream
-        .chunk()
-        .await
-        .map_err(|e| format!("the response stream failed: {}", e))?
-    {
+    loop {
+        let chunk = match stream.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(e) => {
+                // What was used before the line dropped is still billed.
+                on_event(acc.usage_event());
+                return Err(format!("the response stream failed: {}", e));
+            }
+        };
         buffer.push_str(&String::from_utf8_lossy(&chunk));
 
         // SSE frames are separated by a blank line, but each `data:` line is
@@ -645,14 +655,119 @@ where
     Ok(())
 }
 
+/// US dollars per million tokens: input, output and reading the cache, as
+/// published on 2026-12-25. The dearest comes first.
+const RATES_PER_MTOK: &[(&str, f64, f64, f64)] = &[
+    ("claude-opus-4-1", 15.0, 75.0, 1.5),
+    ("claude-opus-4", 15.0, 75.0, 1.5),
+    ("claude-fable-5", 10.0, 50.0, 1.0),
+    ("claude-mythos-5", 10.0, 50.0, 1.0),
+    ("claude-fable-5-1", 10.0, 50.0, 0.25),
+    ("claude-mythos-5-1", 10.0, 50.0, 0.25),
+    ("claude-fable-5-2", 8.0, 40.0, 0.2),
+    ("claude-mythos-5-2", 8.0, 40.0, 0.2),
+    ("claude-opus-5", 5.0, 25.0, 0.5),
+    ("claude-opus-4-8", 5.0, 25.0, 0.5),
+    ("claude-opus-4-7", 5.0, 25.0, 0.5),
+    ("claude-opus-4-6", 5.0, 25.0, 0.5),
+    ("claude-opus-4-5", 5.0, 25.0, 0.5),
+    ("claude-opus-5-6", 4.0, 20.0, 0.2),
+    ("claude-opus-5-5", 4.0, 20.0, 0.2),
+    ("claude-sonnet-4-6", 3.0, 15.0, 0.3),
+    ("claude-sonnet-4-5", 3.0, 15.0, 0.3),
+    ("claude-sonnet-4", 3.0, 15.0, 0.3),
+    ("claude-sonnet-5", 2.0, 10.0, 0.2),
+    ("claude-sonnet-5-6", 2.0, 10.0, 0.1),
+    ("claude-sonnet-5-5", 2.0, 10.0, 0.1),
+    ("claude-haiku-4-5", 1.0, 5.0, 0.1),
+    // Its price for prompts over 100,000 tokens; shorter ones cost a fifth.
+    ("claude-haiku-5-5", 0.5, 2.5, 0.05),
+];
+
+/// A model this build does not know gets the dearest rate: the cap may then
+/// stop early, never late.
+fn rates_per_mtok(model: &str) -> (f64, f64, f64) {
+    let (_, input, output, cache_read) = RATES_PER_MTOK
+        .iter()
+        .find(|(name, ..)| {
+            // The name alone, or with its date: `claude-opus-4-5-20251101`.
+            model.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with("-20"))
+        })
+        .unwrap_or(&RATES_PER_MTOK[0]);
+    (*input, *output, *cache_read)
+}
+
+/// What one generation cost. Writing the cache costs a quarter more than
+/// plain input.
+pub fn cost_usd(model: &str, input: u64, output: u64, cache_read: u64, cache_write: u64) -> f64 {
+    let (rate_in, rate_out, rate_cache_read) = rates_per_mtok(model);
+    (input as f64 * rate_in
+        + cache_read as f64 * rate_cache_read
+        + cache_write as f64 * rate_in * 1.25
+        + output as f64 * rate_out)
+        / 1e6
+}
+
+/// The running total of one calendar month, kept on disk so that restarting
+/// PlayOut or reopening CG Studio does not start the count again.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MonthSpend {
+    month: String,
+    usd: f64,
+}
+
+impl MonthSpend {
+    pub fn load(path: &std::path::Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+            .filter(|s| s.usd.is_finite() && s.usd >= 0.0)
+            .unwrap_or_default()
+    }
+
+    pub fn usd_in(&self, month: &str) -> f64 {
+        if self.month == month { self.usd } else { 0.0 }
+    }
+
+    /// Adds `usd` to `month` and writes it. Returns the month's new total.
+    pub fn add(path: &std::path::Path, month: &str, usd: f64) -> Result<f64, String> {
+        let next = MonthSpend {
+            month: month.to_string(),
+            usd: Self::load(path).usd_in(month) + usd.max(0.0),
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let raw = serde_json::to_string(&next).map_err(|e| e.to_string())?;
+        crate::atomic_fs::write_atomic(path, raw.as_bytes()).map_err(|e| e.to_string())?;
+        Ok(next.usd)
+    }
+}
+
+pub fn current_month() -> String {
+    chrono::Local::now().format("%Y-%m").to_string()
+}
+
+/// Why this generation may not start, or `None`. A cap of 0 means no cap.
+pub fn over_cap(cap_usd: f64, spent_usd: f64) -> Option<String> {
+    (cap_usd > 0.0 && spent_usd >= cap_usd).then(|| {
+        format!(
+            "This month's AI spending (${spent_usd:.2}) has reached the cap of ${cap_usd:.2}. \
+             Raise it in PlayOut \u{203A} Settings \u{203A} Media & ingest, or wait for next month."
+        )
+    })
+}
+
 /// What `/api/ai/status` reports. Deliberately has no field for the key.
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AiStatus {
     pub configured: bool,
     pub provider: String,
     pub model: String,
     pub effort: String,
     pub monthly_cap_usd: f64,
+    pub month_spent_usd: f64,
 }
 
 #[cfg(test)]
@@ -773,7 +888,7 @@ mod tests {
     #[test]
     fn sse_accumulates_deltas_into_a_parsed_package() {
         let mut acc = SseAccumulator::new();
-        acc.push_data(r#"{"type":"message_start","message":{"usage":{"input_tokens":7000,"cache_read_input_tokens":6800}}}"#);
+        acc.push_data(r#"{"type":"message_start","message":{"usage":{"input_tokens":7000,"cache_read_input_tokens":6800,"cache_creation_input_tokens":120}}}"#);
 
         for chunk in [r#"{"variants":["#, r#"{"name":"Gold","rationale":"warm","preset":{}}"#, "]}"] {
             let payload = serde_json::json!({
@@ -788,7 +903,7 @@ mod tests {
 
         assert_eq!(
             acc.usage_event(),
-            AiEvent::Usage { input: 7000, output: 3200, cache_read: 6800 }
+            AiEvent::Usage { input: 7000, output: 3200, cache_read: 6800, cache_write: 120 }
         );
         match acc.finish() {
             AiEvent::Result(v) => {
@@ -840,6 +955,55 @@ mod tests {
     }
 
     #[test]
+    fn a_generation_is_priced_by_its_model() {
+        let m = 1_000_000;
+        assert!((cost_usd("claude-opus-5", m, m, m, m) - (5.0 + 25.0 + 0.5 + 6.25)).abs() < 1e-9);
+        assert!((cost_usd("claude-sonnet-5", m, m, m, m) - (2.0 + 10.0 + 0.2 + 2.5)).abs() < 1e-9);
+        assert!((cost_usd("claude-opus-5-6", m, m, m, m) - (4.0 + 20.0 + 0.2 + 5.0)).abs() < 1e-9);
+        assert!((cost_usd("claude-fable-5-1", m, m, m, m) - (10.0 + 50.0 + 0.25 + 12.5)).abs() < 1e-9);
+        assert_eq!(cost_usd("claude-opus-5", 0, 0, 0, 0), 0.0);
+        // A dated name is the same model, and a longer version is another one.
+        assert_eq!(rates_per_mtok("claude-opus-4-5-20251101"), (5.0, 25.0, 0.5));
+        assert_eq!(rates_per_mtok("claude-opus-4-20250514"), (15.0, 75.0, 1.5));
+    }
+
+    #[test]
+    fn an_unknown_model_gets_the_dearest_rate() {
+        for model in ["claude-sonnet-9", "claude-opus-5-9", "something-else", ""] {
+            let (input, output, cache_read) = rates_per_mtok(model);
+            for (name, i, o, c) in RATES_PER_MTOK {
+                assert!(input >= *i && output >= *o && cache_read >= *c, "{model} is cheaper than {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_month_total_survives_a_restart_and_starts_again_next_month() {
+        let dir = std::env::temp_dir().join(format!("aether-ai-spend-{}", std::process::id()));
+        let path = dir.join("ai_spend.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(MonthSpend::load(&path).usd_in("2026-12"), 0.0, "no file yet");
+        MonthSpend::add(&path, "2026-12", 1.25).unwrap();
+        assert_eq!(MonthSpend::add(&path, "2026-12", 0.75).unwrap(), 2.0);
+        assert_eq!(MonthSpend::load(&path).usd_in("2026-12"), 2.0);
+        assert_eq!(MonthSpend::load(&path).usd_in("2027-01"), 0.0);
+        assert_eq!(MonthSpend::add(&path, "2027-01", 0.5).unwrap(), 0.5);
+
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(MonthSpend::load(&path), MonthSpend::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_cap_stops_the_next_generation() {
+        assert!(over_cap(0.0, 900.0).is_none(), "0 means no cap");
+        assert!(over_cap(25.0, 24.99).is_none());
+        let why = over_cap(25.0, 25.0).expect("the cap is reached");
+        assert!(why.contains("$25.00") && why.contains("Settings"), "{why}");
+    }
+
+    #[test]
     fn status_cannot_carry_the_key() {
         let status = AiStatus {
             configured: true,
@@ -847,8 +1011,12 @@ mod tests {
             model: "claude-opus-5".to_string(),
             effort: "medium".to_string(),
             monthly_cap_usd: 25.0,
+            month_spent_usd: 1.5,
         };
         let json = serde_json::to_string(&status).unwrap();
+        // The page reads these two by exactly these names.
+        assert!(json.contains("\"monthlyCapUsd\":25.0"), "{json}");
+        assert!(json.contains("\"monthSpentUsd\":1.5"), "{json}");
         assert!(!json.contains("key"), "AiStatus must have no key field at all");
         assert!(json.contains("\"configured\":true"));
     }
