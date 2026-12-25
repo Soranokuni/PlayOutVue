@@ -163,7 +163,7 @@ The graphics lines (section 7) are also covered by `npx vitest run --config vite
 
 ## 9. Settings
 
-- [ ] C1 Eight sections, `Find a setting…`, one Save with checks, a question before losing changes.
+- [ ] C1 Nine sections, `Find a setting…`, one Save with checks, a question before losing changes.
 - [ ] C2 Appearance: six themes and three densities, seen before saving.
 - [ ] C3 Playout engine: server location and config file, start, stop, restart, and which engine is connected.
 - [ ] C4 Supervision: start with Aether, leave running on exit, relaunch after a crash, resume the clip.
@@ -179,6 +179,7 @@ The graphics lines (section 7) are also covered by `npx vitest run --config vite
 - [ ] C14 Performance: Light, Normal and Full, with the one that fits this PC suggested. Light keeps every feature; it drops blur and motion in the window.
 - [ ] C15 The token and the AI key are in Windows Credential Manager. Settings shows only that there is one, and can replace or remove it.
 - [ ] C16 Appearance, at once and without Save: language (Greek or English; for now the graphics bar and its settings) and graphics bar (off, names, pictures). Both are kept per PC and never touch what is on air.
+- [ ] C17 Brand Kit: the logos of the station (official, they can be hidden but not changed), colours, fonts and safe areas; import and export of a folder. Logos, import and restore happen at once; colours, fonts and positions wait for their own Save.
 
 ## 10. Running, safety and logs
 
@@ -202,7 +203,7 @@ right-click menu (today they are only in the inspector).
 
 **Graphics bank and Brand Kit.** The bank (`graphics/bank.db` and `graphics/assets/` in the data folder) keeps graphics
 with all their versions and their pictures. Since 4.0 it also holds the Brand Kit of the station: official logos, colours,
-fonts and safe areas (3.5 % and 5 %, EBU R 95, until the station says otherwise). It has no screen yet, and nothing on air
-reads it. The kit travels as a plain folder: `kit.json` and the pictures in `logos/`. A folder with only pictures is taken
+fonts and safe areas (3.5 % and 5 %, EBU R 95, until the station says otherwise). Settings › Brand Kit shows and changes
+it, and nothing on air reads it. The kit travels as a plain folder: `kit.json` and the pictures in `logos/`. A folder with only pictures is taken
 too, and an import is all or nothing. A logo of the kit is official for good: Aether never changes or deletes its picture,
 and taking it out of the kit only hides it. The kit is data of the station and never goes into this repository.
