@@ -236,10 +236,12 @@ describe('the artwork that the settings name', () => {
             isDown = true;
             cache.invalidate();
             expect(await cache.get(settings)).toEqual(read);
-            // Another path has nothing to do with that markup.
-            expect(await cache.get(withLogo({ customLogoSvgPath: 'C:/other.svg' }))).toEqual({ customLogoSvg: null, customLogos: {}, keepLogo: true });
-            // And none is none.
+            // Another one that cannot be read: the logo of before, which is the one on air.
+            const other = { customLogoSvgPath: 'C:/other.svg' };
+            expect(await cache.get(withLogo(other))).toEqual({ customLogoSvg: read.customLogoSvg, customLogos: {}, keepLogo: true });
+            // And none is none, also for what comes after it.
             expect(await cache.get(withLogo({ customLogoSvgPath: '' }))).toEqual(NO_ADVISORY_SVGS);
+            expect(await cache.get(withLogo(other))).toEqual({ customLogoSvg: null, customLogos: {}, keepLogo: true });
         });
 
         it('holds the first payload for 2 s at most, all files together, and the next ones hardly', async () => {
