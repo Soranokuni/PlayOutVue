@@ -136,7 +136,7 @@ The graphics lines (section 7) are also covered by `npx vitest run --config vite
 - [ ] G4 The logo is always on, also when nothing plays and after a STOP (then without its tag). **[air]**
 - [ ] G5 The show tag enters dot → line → text, changes and leaves with its own movement. Live comes before type, type before ΤΠ. Spot, promo and jingle run without a tag unless switched on. **[air]**
 - [ ] G6 The next row updates the same graphics; the logo does not blink. After an upgrade, Deploy templates and the next STOP give the logo its own layer. **[air]**
-- [ ] G7 Crawl on layer 33: start, stop, change the text on air. **[air]**
+- [ ] G7 Crawl on layer 33: start, stop, change the text on air. The text goes on from where it is when it changes. **[air]**
 - [ ] G8 With `Keep the station ID bug on air` off, Stop also takes the logo off (layer 30).
 
 ## 8. CG Studio
@@ -191,5 +191,5 @@ The graphics lines (section 7) are also covered by `npx vitest run --config vite
 Not promises, but not to be deleted in passing either: decide on each one when its area is worked on. OBS as an engine;
 `Stream` and `SDI OUT` buttons; pause and cue; moving several rows with the keyboard; trimmer opened from a rundown row;
 restoring a whole folder from the bin; custom logo and rating SVG files (read for air, no control sets them); badge text,
-speed and emergency style of the crawl; as-run viewer; the history of recoveries; ready-made rating presets in the
-right-click menu (today they are only in the inspector).
+speed and emergency style of the crawl (sent to its page when they are set, no control sets them yet); as-run viewer;
+the history of recoveries; ready-made rating presets in the right-click menu (today they are only in the inspector).
