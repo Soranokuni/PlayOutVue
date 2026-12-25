@@ -71,6 +71,9 @@ struct Held {
 pub struct SecretsState {
     vault: Box<dyn Vault>,
     held: Mutex<[Held; 2]>,
+    /// Held while a key goes from one place to another, so that an old key which is being moved
+    /// cannot land on top of one that was just typed or deleted.
+    moving: Mutex<()>,
 }
 
 /// What the window may know about a key.
@@ -94,7 +97,7 @@ impl SecretsState {
     }
 
     fn open_with(vault: Box<dyn Vault>, settings: &RuntimeSettingsState) -> Self {
-        let state = Self { vault, held: Mutex::default() };
+        let state = Self { vault, held: Mutex::default(), moving: Mutex::default() };
         for secret in Secret::ALL {
             match state.vault.read(&secret.target()) {
                 Ok(found) => state.hold(secret, Held { value: found.unwrap_or_default(), problem: None }),
@@ -110,15 +113,25 @@ impl SecretsState {
 
     /// Also after a save of the settings: a file that was locked at start-up gives its keys then.
     pub(crate) fn move_out_of_the_file(&self, settings: &RuntimeSettingsState) {
+        let _moving = self.moving.lock();
+        self.move_the_rest(settings);
+    }
+
+    fn move_the_rest(&self, settings: &RuntimeSettingsState) {
         for (secret, value) in settings.keys_in_the_file() {
             // The file only holds a key when 3.x wrote it, so it is the newer of the two.
-            let _ = self.take_over(secret, &value, settings);
+            let _ = self.keep(secret, &value, settings);
         }
     }
 
     /// Keep a key from an old place, then remove the copy of it in the settings file. `Err`: an
     /// old copy is still there, and the status says so.
     fn take_over(&self, secret: Secret, value: &str, settings: &RuntimeSettingsState) -> Result<(), String> {
+        let _moving = self.moving.lock();
+        self.keep(secret, value, settings)
+    }
+
+    fn keep(&self, secret: Secret, value: &str, settings: &RuntimeSettingsState) -> Result<(), String> {
         let value = value.trim();
         if value.is_empty() {
             return Ok(());
@@ -155,6 +168,7 @@ impl SecretsState {
     fn set(&self, secret: Secret, value: &str, settings: &RuntimeSettingsState) -> Result<(), String> {
         let value = value.trim();
         check(value)?;
+        let _moving = self.moving.lock();
         let before = self.vault.read(&secret.target());
         let saved = write_and_verify(&*self.vault, &secret.target(), value)
             .and_then(|()| settings.forget_key_in_the_file(secret));
@@ -169,12 +183,18 @@ impl SecretsState {
             return Err(error);
         }
         self.hold(secret, Held { value: value.to_string(), problem: None });
+        // A file that was locked until now may have given the other key.
+        self.move_the_rest(settings);
         Ok(())
     }
 
-    fn delete(&self, secret: Secret) -> Result<(), String> {
+    fn delete(&self, secret: Secret, settings: &RuntimeSettingsState) -> Result<(), String> {
+        let _moving = self.moving.lock();
+        // The old place first: if that fails, nothing was deleted.
+        settings.forget_key_in_the_file(secret)?;
         self.vault.delete(&secret.target())?;
         self.hold(secret, Held::default());
+        self.move_the_rest(settings);
         Ok(())
     }
 
@@ -204,8 +224,8 @@ pub fn secrets_status(state: State<'_, SecretsState>) -> SecretsStatus {
     state.status()
 }
 
-/// A key the operator typed.
-#[tauri::command]
+/// A key the operator typed. These three write to the disk: not on the main thread.
+#[tauri::command(async)]
 pub fn secret_set(
     secret: Secret,
     value: String,
@@ -216,20 +236,18 @@ pub fn secret_set(
     Ok(state.status())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn secret_delete(
     secret: Secret,
     state: State<'_, SecretsState>,
     settings: State<'_, RuntimeSettingsState>,
 ) -> Result<SecretsStatus, String> {
-    // The old place first: if that fails, nothing was deleted.
-    settings.forget_key_in_the_file(secret)?;
-    state.delete(secret)?;
+    state.delete(secret, &settings)?;
     Ok(state.status())
 }
 
 /// A key that 3.x left in the window's localStorage. `Err`: keep it there.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn secret_adopt(
     secret: Secret,
     value: String,
@@ -362,10 +380,11 @@ mod tests {
     #[derive(Default)]
     struct Shelf {
         kept: Mutex<HashMap<String, String>>,
-        /// Fails to write; keeps something else than it was given; fails to read.
+        /// Fails to write; keeps something else than it was given; fails to read; takes its time.
         refuses: Mutex<bool>,
         garbles: Mutex<bool>,
         blind: Mutex<bool>,
+        slow: Mutex<bool>,
     }
 
     struct Fake(Arc<Shelf>);
@@ -380,6 +399,9 @@ mod tests {
         fn write(&self, target: &str, value: &str) -> Result<(), String> {
             if *self.0.refuses.lock() {
                 return Err("cannot write".into());
+            }
+            if *self.0.slow.lock() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
             let value = if *self.0.garbles.lock() { "something else" } else { value };
             self.0.kept.lock().insert(target.into(), value.into());
@@ -548,7 +570,7 @@ mod tests {
             assert!(secrets.set(AI, bad, &settings).is_err());
         }
         assert_eq!(secrets.get(AI), "key-1");
-        secrets.delete(AI).unwrap();
+        secrets.delete(AI, &settings).unwrap();
         assert_eq!((secrets.get(AI), pc.kept(AI)), (String::new(), None));
         assert!(!secrets.status().ai_api_key.exists);
     }
@@ -602,17 +624,61 @@ mod tests {
         let lock = pc.lock_the_file();
         let (secrets, settings) = pc.start();
         assert_eq!((secrets.get(TOKEN), secrets.get(AI)), (String::new(), String::new()));
-        secrets.set(TOKEN, "token-2", &settings).unwrap();
+        // Nobody can take the old key out of the file now, so a new one is not accepted either.
+        assert!(secrets.set(TOKEN, "token-2", &settings).is_err());
+        assert!(secrets.delete(TOKEN, &settings).is_err());
+        assert_eq!(pc.kept(TOKEN), None);
         // The window had no copy of the other key: that says nothing about the file.
         secrets.take_over(AI, "", &settings).unwrap();
 
+        // No save of the settings in between.
         drop(lock);
-        settings.apply_from_window_for_test(&serde_json::json!({ "aiEffort": "low" }));
-        secrets.move_out_of_the_file(&settings);
+        secrets.set(TOKEN, "token-2", &settings).unwrap();
         assert_eq!((secrets.get(TOKEN), secrets.get(AI)), ("token-2".into(), "key-1".into()));
         assert!(!pc.disk().contains("token-1") && !pc.disk().contains("key-1"), "{}", pc.disk());
         let (secrets, _) = pc.start();
         assert_eq!((secrets.get(TOKEN), secrets.get(AI)), ("token-2".into(), "key-1".into()));
+    }
+
+    /// First locked, then readable but not replaceable, then free.
+    #[cfg(windows)]
+    #[test]
+    fn a_save_that_fails_halfway_does_not_lose_the_key() {
+        for damaged in [false, true] {
+            let pc = Pc::new(if damaged { "halfway_damaged" } else { "halfway_locked" });
+            pc.run_3x("token-1", "");
+            if damaged {
+                std::fs::write(&pc.file, r#"{"ingestorApiToken": "token-1", "aiEff"#).unwrap();
+            }
+            let lock = pc.lock_the_file();
+            let (secrets, settings) = pc.start();
+            drop(lock);
+            let hold = pc.hold_the_file();
+            assert!(secrets.delete(AI, &settings).is_err());
+            drop(hold);
+            settings.apply_from_window_for_test(&serde_json::json!({ "aiEffort": "low" }));
+            secrets.move_out_of_the_file(&settings);
+            assert_eq!((secrets.get(TOKEN), pc.kept(TOKEN)), ("token-1".into(), Some("token-1".into())));
+            assert!(!pc.disk().contains("token-1"), "{}", pc.disk());
+        }
+    }
+
+    /// A slow Windows: the old key is on its way to its new place while the operator types one.
+    #[test]
+    fn a_key_that_is_typed_while_the_old_one_moves_is_the_one_that_stays() {
+        let pc = Pc::new("race");
+        *pc.shelf.refuses.lock() = true;
+        pc.run_3x("token-1", "key-1");
+        let (secrets, settings) = pc.start();
+        *pc.shelf.refuses.lock() = false;
+        *pc.shelf.slow.lock() = true;
+        std::thread::scope(|threads| {
+            threads.spawn(|| secrets.move_out_of_the_file(&settings));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            secrets.set(AI, "key-2", &settings).unwrap();
+        });
+        assert_eq!((secrets.get(AI), pc.kept(AI)), ("key-2".into(), Some("key-2".into())));
+        assert_eq!(secrets.get(TOKEN), "token-1");
     }
 
     #[test]

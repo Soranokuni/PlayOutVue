@@ -150,9 +150,6 @@ pub struct RuntimeSettingsState {
     writing: Mutex<u64>,
     /// The file could not be read. `Unsaved` until a copy of it is safe.
     unreadable: Mutex<Option<Unreadable>>,
-    /// Keys that have a newer home since Aether opened: what a file that was locked until now
-    /// still says about them is old.
-    moved: Mutex<Vec<Secret>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,7 +185,7 @@ impl RuntimeSettingsState {
                 (settings, Some(kept))
             }
         };
-        Self { values: Mutex::new(values), path, writing: Mutex::new(0), unreadable: Mutex::new(unreadable), moved: Mutex::default() }
+        Self { values: Mutex::new(values), path, writing: Mutex::new(0), unreadable: Mutex::new(unreadable) }
     }
 
     pub fn snapshot(&self) -> RuntimeSettings {
@@ -204,15 +201,16 @@ impl RuntimeSettingsState {
             .collect()
     }
 
-    /// Only for a key that is safe somewhere else.
+    /// Only for a key that is safe somewhere else. `Err` also when nobody can tell whether the
+    /// file holds one: the next start would take it for the newer of the two.
     pub(crate) fn forget_key_in_the_file(&self, secret: Secret) -> Result<(), String> {
-        if self.snapshot().key_in_the_file(secret).is_some() {
+        let unseen = matches!(*self.unreadable.lock(), Some(Unreadable::Unsaved { .. }));
+        if unseen || self.snapshot().key_in_the_file(secret).is_some() {
             self.change(|settings| {
                 *settings.key_in_the_file(secret) = None;
                 Ok(())
             })?;
         }
-        self.moved.lock().push(secret);
         Ok(())
     }
 
@@ -243,31 +241,34 @@ impl RuntimeSettingsState {
     }
 
     fn change_locked(&self, edit: impl FnOnce(&mut RuntimeSettings) -> Result<(), String>) -> Result<RuntimeSettings, String> {
-        let mut next = self.snapshot();
+        let (mut next, unreadable) = self.starting_point()?;
         edit(&mut next)?;
-        self.save_the_unreadable_file(&mut next)?;
         save_settings(&self.path, &next)?;
         *self.values.lock() = next.clone();
+        *self.unreadable.lock() = unreadable;
         Ok(next)
     }
 
-    /// A file that could not be read is never written over before there is a copy of it.
-    fn save_the_unreadable_file(&self, next: &mut RuntimeSettings) -> Result<(), String> {
-        let mut unreadable = self.unreadable.lock();
-        let Some(Unreadable::Unsaved { reason }) = unreadable.clone() else { return Ok(()) };
-        let kept = keep_a_copy(&self.path, reason, next);
-        for secret in self.moved.lock().iter() {
-            *next.key_in_the_file(*secret) = None;
+    /// What a change starts from. A file that could not be read before is looked at again: it may
+    /// only have been locked, and then it holds the settings of this PC. One that is damaged is
+    /// never written over before there is a copy of it.
+    fn starting_point(&self) -> Result<(RuntimeSettings, Option<Unreadable>), String> {
+        let known = self.unreadable.lock().clone();
+        if !matches!(known, Some(Unreadable::Unsaved { .. })) {
+            return Ok((self.snapshot(), known));
         }
-        let failed = matches!(kept, Unreadable::Unsaved { .. });
-        *unreadable = Some(kept);
-        if failed {
-            return Err(format!(
+        let reason = match read_settings(&self.path) {
+            Ok(found) => return Ok((found.unwrap_or_else(|| self.snapshot()), None)),
+            Err(reason) => reason,
+        };
+        let mut settings = self.snapshot();
+        match keep_a_copy(&self.path, reason, &mut settings) {
+            Unreadable::Unsaved { .. } => Err(format!(
                 "The settings were not saved: '{}' cannot be read, and no copy of it could be made.",
                 self.path.display()
-            ));
+            )),
+            kept => Ok((settings, Some(kept))),
         }
-        Ok(())
     }
 
     /// What to tell the operator about a settings file that could not be read.
@@ -399,7 +400,7 @@ pub async fn set_app_profile<R: Runtime>(
     profile: Option<Profile>,
     modules: Option<Modules>,
 ) -> Result<AppProfile, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    let saved = tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<RuntimeSettingsState>();
         state.change(|settings| {
             settings.profile = profile.or(settings.profile);
@@ -409,7 +410,11 @@ pub async fn set_app_profile<R: Runtime>(
         Ok(describe_profile(&state))
     })
         .await
-        .map_err(|e| format!("settings save task failed: {}", e))?
+        .map_err(|e| format!("settings save task failed: {}", e))??;
+    if !saved.modules.studio {
+        crate::studio_server::stop_studio_server().await;
+    }
+    Ok(saved)
 }
 
 pub fn get_modules<R: Runtime>(app: &AppHandle<R>) -> Modules {
@@ -642,7 +647,7 @@ mod tests {
             values: Mutex::new(RuntimeSettings::default()),
             path: path.clone(),
             writing: Mutex::new(0),
-            unreadable: Mutex::new(None), moved: Mutex::default(),
+            unreadable: Mutex::new(None),
         };
         let set = |s: &mut RuntimeSettings| { s.debug_enabled = true; Ok(()) };
         assert!(state.change_in_order(2, set).is_err());
@@ -718,17 +723,43 @@ mod tests {
         let path = temp_file("no_copy");
         let state = RuntimeSettingsState {
             values: Mutex::new(RuntimeSettings::default()),
-            // The file is gone by now, so a copy cannot be made.
             path: path.clone(),
             writing: Mutex::new(0),
-            unreadable: Mutex::new(Some(Unreadable::Unsaved { reason: "locked".into() })), moved: Mutex::default(),
+            unreadable: Mutex::new(Some(Unreadable::Unsaved { reason: "locked".into() })),
         };
+        // A folder in its place: it can be neither read nor copied.
+        std::fs::create_dir(&path).unwrap();
         assert!(state.change(|_| Ok(())).is_err());
-        assert!(!path.exists());
+        assert!(path.is_dir());
+        std::fs::remove_dir(&path).unwrap();
         std::fs::write(&path, "{").unwrap();
         state.change(|_| Ok(())).unwrap();
         assert_eq!(std::fs::read_to_string(&copies(&path)[0]).unwrap(), "{");
         assert_eq!(on_disk(&path)["casparcgConfigFilename"], "casparcg.config");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_was_only_locked_keeps_what_it_says() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = temp_file("locked");
+        let mut file = file_of_3x();
+        file["profile"] = json!("light");
+        file["modules"] = json!({ "studio": false });
+        std::fs::write(&path, file.to_string()).unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let state = RuntimeSettingsState::open(path.clone());
+        assert!(state.problem().is_some());
+        assert!(state.change(|s| merge_window_settings(s, &json!({ "aiEffort": "low" }))).is_err());
+
+        drop(lock);
+        state.change(|s| merge_window_settings(s, &json!({ "aiEffort": "low" }))).unwrap();
+        assert_eq!(state.problem(), None);
+        assert!(copies(&path).is_empty());
+        for settings in [state.snapshot(), RuntimeSettingsState::open(path).snapshot()] {
+            assert_eq!((settings.profile, settings.modules.studio), (Some(Profile::Light), false));
+            assert_eq!((settings.ai_effort.as_str(), settings.caspar_auto_start), ("low", true));
+        }
     }
 
     #[test]
