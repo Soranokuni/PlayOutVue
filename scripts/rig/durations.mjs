@@ -15,8 +15,8 @@ const [, scan, rate] = /(\d+)$/.test(videoMode) ? videoMode.match(/([ip])(\d+)$/
 const channelFps = { 2398: 24000 / 1001, 2997: 30000 / 1001, 5994: 60000 / 1001 }[rate] ?? Number(rate) / 100
 const fps = scan.toLowerCase() === 'i' ? channelFps / 2 : channelFps
 
-// In at 2 s, out at 7 s of 10. The two known faults read an out point from the end of the file, so
-// the out points here are chosen to be wrong when that happens.
+// In at 2 s, out at 7 s of 10. An out point read from the end of the file has happened before, so
+// the out points here are chosen to be wrong when it does.
 const TRIM = [2000, 7000]
 const SUB = [1000, 4000]
 
@@ -32,10 +32,6 @@ function check(name, ok, detail = '', known = '', same = false) {
   const text = { mended: `mended, remove the mark "${known}"`, known: `KNOWN, ${known}` }[status]
   console.log(`${status === 'FAIL' ? 'FAIL ' : status === 'ok' ? 'ok   ' : '~    '} ${name}${detail ? `: ${detail}` : ''}${text ? `  (${text})` : ''}`)
 }
-const WAITS_DRAG = 'waits for A1: a dragged clip gets a wrong OUT until the library is read again (MediaLibrary.vue, onAssetPointerDown)'
-const WAITS_TRIM = 'waits for A1: the TRIM column writes a wrong OUT (RundownRow.vue, trimDisplay)'
-
-const WAITS_SUB = "waits for A1: a sub-clip is called broken because its file carries the uuid of the whole clip (preflight.rs, check of the sidecar)"
 
 const clock = (ms) => `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}`
 const seconds = (text) => text.replace('-', '').split(':').map(Number).reduce((sum, n) => sum * 60 + n, 0)
@@ -139,13 +135,12 @@ try {
       if (landed !== now.length - 1) throw new Error(`${item.name} landed at row ${landed + 1} of ${now.length}, not at the end`)
       const row = { ...item, ...{ id: now[landed].id }, way }
       const got = now[landed]
-      const cut = item.in > 0
-      check(`${way}, ${item.name}: enters with the right trim`, got.in === item.in && got.out === item.out, `${got.in}-${got.out} ms, right is ${item.in}-${item.out}`, way === 'drag' && cut ? WAITS_DRAG : '', got.in === item.in && got.out === item.file - item.out)
+      check(`${way}, ${item.name}: enters with the right trim`, got.in === item.in && got.out === item.out, `${got.in}-${got.out} ms, right is ${item.in}-${item.out}`)
       rows.push(row)
     }
   }
 
-  // ---- Reading the library again puts the dragged rows right. From here on all must be right.
+  // ---- And they stay right when the library is read again.
   await refresh()
   const settled = await until('the rows to be put right', 45, async () => {
     const list = await rowsNow()
@@ -157,7 +152,7 @@ try {
     check(`${label}: trim after the library is read`, got.in === row.in && got.out === row.out, `${got.in}-${got.out} ms`)
     const whole = row.in === 0
     const want = whole ? 'FULL' : `${clock(row.in)}→${clock(row.out)}`
-    check(`${label}: TRIM column`, whole ? ['FULL', `0:00→END`, `0:00→${clock(row.out)}`].includes(got.trim) : got.trim === want, `"${got.trim}", right is "${want}"`, WAITS_TRIM, got.trim === `${clock(row.in)}→${clock(row.file - row.out)}`)
+    check(`${label}: TRIM column`, got.trim === want, `"${got.trim}", right is "${want}"`)
     check(`${label}: length in the row`, seconds(got.total) === Math.floor((row.out - row.in) / 1000), `${got.total}, right is ${(row.out - row.in) / 1000} s`)
   })
   const sum = rows.reduce((ms, r) => ms + r.out - r.in, 0)
@@ -201,7 +196,7 @@ try {
   // Every clip here is good and plays, so any "will fail" on a row is a false alarm.
   const warned = (sub) => rows.filter((r) => r.name.endsWith('sub-clip') === sub && warnings.has(r.id)).map((r) => `${r.name}: ${warnings.get(r.id)}`)
   check('no "will fail" on whole and trimmed clips', !warned(false).length, warned(false)[0])
-  check('no "will fail" on sub-clips', !warned(true).length, warned(true).length ? `${warned(true).length} rows, first ${warned(true)[0]}` : '', WAITS_SUB, warned(true).every((w) => w.includes('the file belongs to asset')))
+  check('no "will fail" on sub-clips', !warned(true).length, warned(true).length ? `${warned(true).length} rows, first ${warned(true)[0]}` : '')
 
   rows.slice(0, -1).forEach((row, n) => {
     const label = `row ${n + 1}, ${row.name} (${row.way})`
