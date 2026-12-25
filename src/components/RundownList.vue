@@ -34,6 +34,12 @@ import RenderIsland from './ui/RenderIsland.vue';
 import { RUNDOWN_LIVE_PROGRESS } from '../lib/rundownLiveProgress';
 import DangerConfirm from './ui/DangerConfirm.vue';
 import { showToast } from '../lib/toasts';
+import { lazyComponent } from '../lib/lazyComponent';
+import { toggleGraphicsBar } from '../composables/graphicsBarControl';
+import { t } from '../i18n';
+
+// Closed, nothing of the graphics bar is loaded.
+const { component: GraphicsBar } = lazyComponent('GraphicsBar', () => import('./graphics/GraphicsBar.vue'));
 
 const store = useRundownStore();
 const settings = useSettingsStore();
@@ -494,7 +500,7 @@ watch(
 );
 
 const stopPlayback = async () => {
-  await getActivePlayoutService().stop();
+  await getActivePlayoutService().stop({ lowerGraphics: true });
   store.clearOnAirState();
 };
 
@@ -1427,6 +1433,18 @@ onUnmounted(() => {
           Ticker
           <span v-if="settings.cgCrawlActive" class="crawl-active-dot" title="Crawl is on air"></span>
         </BaseButton>
+        <BaseButton
+          class="rw-graphics-toggle-btn"
+          variant="ghost"
+          size="sm"
+          icon="graphic"
+          :class="{ 'is-active': settings.graphicsBarView !== 'closed' }"
+          :aria-pressed="settings.graphicsBarView !== 'closed'"
+          v-tooltip="{ text: t('bar.title'), shortcut: 'Ctrl+G' }"
+          @click="toggleGraphicsBar"
+        >
+          {{ t('bar.button') }}
+        </BaseButton>
 
 <!-- UI F-14: the NTP lock dot was hard-coded to "synchronized" and
              nothing could ever turn it off, so it claimed a clock-sync state the
@@ -1782,6 +1800,8 @@ onUnmounted(() => {
       />
     </div>
 
+    <GraphicsBar v-if="settings.graphicsBarView !== 'closed'" />
+
     <!-- Fixed Overlay Drop Indicator -->
     <Teleport to="body">
       <div
@@ -1835,6 +1855,7 @@ onUnmounted(() => {
    words are clipped rather than removed, so the buttons keep their names. */
 @container rundown-panel (max-width: 900px) {
   .rw-ticker-toggle-btn :deep(.btn-label),
+  .rw-graphics-toggle-btn :deep(.btn-label),
   .rw-live-block-btn :deep(.btn-label),
   .rw-header-stop-btn :deep(.btn-label) {
     position: absolute;
@@ -1958,6 +1979,10 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   gap: var(--space-2);
+}
+.rw-graphics-toggle-btn.is-active {
+  background: var(--bg-active);
+  color: var(--text-primary);
 }
 .rw-ticker-toggle-btn.is-active {
   background: color-mix(in srgb, var(--accent-blue) 20%, transparent);

@@ -56,10 +56,24 @@ for (const name of ['setTimeout', 'setInterval', 'requestAnimationFrame']) {
 }
 </script>`
 
+/**
+ * The crawl of 3.x moved itself, frame by frame, by the clock of the page. Here both are
+ * driven by hand (`move` in host.js), 50 frames a second. `/live/` leaves them alone.
+ */
+const FRAMES = `<script>
+window.__timers = []
+window.__frames = { now: 0, asked: 0, waiting: new Map() }
+performance.now = () => __frames.now
+window.requestAnimationFrame = (run) => (__frames.waiting.set(++__frames.asked, run), __frames.asked)
+window.cancelAnimationFrame = (id) => __frames.waiting.delete(id)
+window.Date = class extends Date { constructor() { super(2026, 0, 1, 12, 34) } }
+</script>`
+
 function answer(request, response) {
   const url = decodeURIComponent(new URL(request.url, 'http://x').pathname)
+  const watch = !url.endsWith('/crawl.html') ? WATCH : url.startsWith('/live/') ? '' : FRAMES
   const send = (type, body) => {
-    if (type === TYPES['.html'] && url !== '/host.html') body = String(body).replace(/<head[^>]*>/, (head) => head + WATCH)
+    if (type === TYPES['.html'] && url !== '/host.html') body = String(body).replace(/<head[^>]*>/, (head) => head + watch)
     response.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' }).end(body)
   }
   if (url === '/host.html') return send(TYPES['.html'], HOST)
@@ -189,8 +203,8 @@ function pixelsOf(base64) {
   return { out, size }
 }
 
-/** Largest difference of one colour value, and how many pixels differ. */
-export function pixelDifference(a, b) {
+/** Largest difference of one colour value, and how many pixels differ by more than `slight`. */
+export function pixelDifference(a, b, slight = 0) {
   const [x, y] = [pixelsOf(a), pixelsOf(b)]
   if (x.size !== y.size || x.out.length !== y.out.length) return { pixels: Infinity, most: 255 }
   let pixels = 0
@@ -198,8 +212,30 @@ export function pixelDifference(a, b) {
   for (let i = 0; i < x.out.length; i += x.size) {
     let d = 0
     for (let c = 0; c < x.size; c++) d = Math.max(d, Math.abs(x.out[i + c] - y.out[i + c]))
-    if (d) pixels++
+    if (d > slight) pixels++
     if (d > most) most = d
   }
   return { pixels, most }
+}
+
+/** How many pixels both pictures paint: an alpha of `least` of 255 or more counts. */
+export function paintedByBoth(a, b, least = 8) {
+  const [x, y] = [pixelsOf(a), pixelsOf(b)]
+  if (x.size !== 4 || y.size !== 4 || x.out.length !== y.out.length) throw new Error('Pictures of two sizes, or without transparency')
+  let pixels = 0
+  for (let i = 3; i < x.out.length; i += 4) if (x.out[i] >= least && y.out[i] >= least) pixels++
+  return pixels
+}
+
+/** The rows and columns a picture paints, as [left, top, right, bottom]. `null` for an empty one. */
+export function paintedBox(png, width = 1920, least = 8) {
+  const { out, size } = pixelsOf(png)
+  if (size !== 4) throw new Error('A picture without transparency')
+  let box = null
+  for (let i = 3; i < out.length; i += 4) {
+    if (out[i] < least) continue
+    const [px, py] = [((i - 3) / 4) % width, Math.floor((i - 3) / 4 / width)]
+    box = box ? [Math.min(box[0], px), box[1], Math.max(box[2], px + 1), py + 1] : [px, py, px + 1, py + 1]
+  }
+  return box
 }

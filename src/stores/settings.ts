@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia';
 import type { PlayoutEngine } from '../services/playout';
+import type { GraphicsBarView } from '../composables/graphicsBarControl';
 import { DEFAULT_THEME_ID, THEME_IDS, type ThemeId } from '../config/themes';
 import { keepStartingAfterUpgrade } from '../lib/engineStartup';
 
@@ -85,6 +86,9 @@ const ENUM_FIELDS: Record<string, readonly string[]> = {
     decklinkLatency: ['normal', 'low', 'default'],
     decklinkKeyer: ['external', 'external_separate_device', 'internal', 'default'],
     playoutProfile: ['PAL_1080I50', 'PAL_1080P25'],
+    locale: ['el', 'en'],
+    graphicsBarView: ['closed', 'names', 'pictures'],
+    graphicsBarOpensWith: ['names', 'pictures'],
 };
 
 const INT_FIELDS: Record<string, { min: number; max: number }> = {
@@ -105,6 +109,7 @@ const INT_FIELDS: Record<string, { min: number; max: number }> = {
     mediaRootVerifiedAt: { min: 0, max: Number.MAX_SAFE_INTEGER },
     lookAheadRows: { min: 1, max: 50 },
     lookAheadMinutes: { min: 1, max: 720 },
+    cgCrawlSpeed: { min: 0, max: 1000 },
 };
 
 /** A media-relative engine clip name. */
@@ -166,7 +171,7 @@ export function sanitizeSettingsState<T extends Record<string, any>>(state: T, d
     }
     // Free-text strings must never carry control characters (CRLF would
     // split an AMCP command); the backend rejects them, but fix the store too.
-    for (const key of ['liveInputSourceName', 'cgCrawlText', 'decklinkOutputName'] as const) {
+    for (const key of ['liveInputSourceName', 'cgCrawlText', 'cgCrawlBadge', 'decklinkOutputName'] as const) {
         if (typeof state[key] !== 'string') {
             (state as any)[key] = defaults[key];
         } else if (/[\u0000-\u001f\u007f]/.test(state[key])) {
@@ -199,7 +204,7 @@ export function sanitizeSettingsState<T extends Record<string, any>>(state: T, d
     for (const key of ['forkFillerShuffle', 'forkFillOnDry'] as const) {
         if (typeof state[key] !== 'boolean') (state as any)[key] = key in defaults ? defaults[key] : true;
     }
-    for (const key of ['trimmerAudioMuted', 'trimmerScrubAudio', 'playoutAutoRestart'] as const) {
+    for (const key of ['trimmerAudioMuted', 'trimmerScrubAudio', 'playoutAutoRestart', 'cgCrawlEmergency'] as const) {
         if (typeof state[key] !== 'boolean') (state as any)[key] = defaults[key];
     }
     const cap = Number((state as any).aiMonthlyCapUsd);
@@ -242,6 +247,13 @@ export const useSettingsStore = defineStore('settings', {
 
         // UI Scale ('standard' | 'comfortable' | 'large')
         uiScale: 'comfortable' as 'standard' | 'comfortable' | 'large',
+
+        // Language of the app, never of what goes on air.
+        locale: 'el' as 'el' | 'en',
+
+        // Graphics bar under the rundown, and what its button and Ctrl+G open it with.
+        graphicsBarView: 'closed' as GraphicsBarView,
+        graphicsBarOpensWith: 'pictures' as Exclude<GraphicsBarView, 'closed'>,
 
         // Recycle Bin & Auto-Purge Policy ('disabled' | '1week' | '2weeks' | '3weeks' | '1month')
         recycleBinAutoPurge: 'disabled' as 'disabled' | '1week' | '2weeks' | '3weeks' | '1month',
@@ -333,6 +345,10 @@ export const useSettingsStore = defineStore('settings', {
         cgCrawlTemplate: 'playout/crawl',
         cgCrawlText: '',
         cgCrawlActive: false,
+        // Not set ('' and 0): the page shows LIVE and moves at 120 px/s.
+        cgCrawlBadge: '',
+        cgCrawlSpeed: 0,
+        cgCrawlEmergency: false,
         cgExplanationTemplate: 'playout/advisory',
 
         // Universal CG Advisory Template Customizer Configuration

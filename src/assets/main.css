@@ -319,7 +319,7 @@
      chips and their text above 4.5:1. */
   --status-ready: #15803d;
   --status-processing: #0369a1;
-  --status-warning: #b45309;
+  --status-warning: #a84c08;
   --status-error: #be123c;
   --status-offline: #64748b;
   --status-onair: #be123c;
@@ -667,7 +667,7 @@
 
   --status-ready: #15803d;
   --status-processing: #1d4ed8;
-  --status-warning: #b45309;
+  --status-warning: #a84c08;
   --status-error: #b91c1c;
   --status-offline: #78716c;
   --status-onair: #b91c1c;
@@ -842,6 +842,14 @@ body {
   --glow-onair: 0 0 0 1px color-mix(in srgb, var(--status-onair) 55%, transparent), 0 0 16px var(--onair-glow);
   --glow-armed: 0 0 0 1px color-mix(in srgb, var(--status-armed) 55%, transparent), 0 0 12px color-mix(in srgb, var(--status-armed) 35%, transparent);
   --glow-accent: 0 0 0 1px color-mix(in srgb, var(--accent-primary) 45%, transparent), 0 0 12px color-mix(in srgb, var(--accent-primary) 30%, transparent);
+}
+
+/* Behind the small pictures of graphics: television, so the same in every theme. */
+:root {
+  --still: linear-gradient(170deg, #7c8794 0%, #56606c 55%, #343b44 100%);
+  --still-scrim: rgba(0, 0, 0, 0.45);
+  --still-text: #ffffff;
+  --still-text-shadow: 0 1px 3px #000000;
 }
 
 /* ==========================================================================

@@ -28,6 +28,7 @@ import {
 } from '../lib/forkQueue';
 import casparLayers from '../lib/casparLayers.json';
 import { STATION_LOGO_EVENT, type StationLogo } from './graphicsBank';
+import { crawlPayload, type CrawlPayload } from '../lib/crawlPayload';
 import { advisoryStyleKey, advisoryTemplateName, buildAdvisoryCgData, createAdvisorySvgCache, type AdvisorySvgs } from '../lib/advisoryPayload';
 import {
     ADVISORY_TEMPLATE,
@@ -1914,7 +1915,8 @@ const startHeartbeat = () => {
     if (heartbeatTimer) return;
     heartbeatTimer = setInterval(() => {
         if (!isCasparConnected.value || reconnectInFlight) return;
-        sendRawCommand('INFO').catch(() => {});
+        // An answer also tells Rust that the graphics of the bar are still on air.
+        sendRawCommand('INFO').then(() => invoke('graphics_seen')).catch(() => {});
     }, HEARTBEAT_INTERVAL_MS);
 };
 
@@ -2741,6 +2743,8 @@ const ensureFeedbackListener = async () => {
                     debounceTimer = null;
                     if (!isCasparConnected.value) return;
 
+                    reconcileBarGraphics();
+
                     // 2. Refresh the graphics on air:
                     // If the page is already running, prefer in-place update (via CG UPDATE)
                     // so CasparCG updates shapes/fonts dynamically without destroying the CEF instance or blinking!
@@ -3556,16 +3560,31 @@ async function reconcileGraphicsLayers(freshEngine: boolean): Promise<{ isBadgeU
         const crawl = await probeLayerOccupancy(CASPAR_LAYERS.crawl);
         if (crawl === 'empty' || (freshEngine && crawl !== 'present')) {
             console.info('[CasparCG] Restoring the crawl on layer', CASPAR_LAYERS.crawl);
+            crawlTold = crawlPayload(settings);
             await invoke('caspar_cg_add', {
                 channel: PROGRAM_CHANNEL,
                 layer: CASPAR_LAYERS.crawl,
                 template: settings.cgCrawlTemplate || 'playout/crawl',
                 play: true,
-                data: { text: settings.cgCrawlText || '' }
+                data: crawlTold
             }).catch((error: unknown) => console.warn('[CasparCG] Failed to restore the crawl', error));
         }
+        // It was on air before this Aether opened, with the settings as they were saved.
+        crawlTold ??= crawlPayload(settings);
     }
     return { isBadgeUnknown: badge.occupancy === 'unknown' && !isIdle };
+}
+
+/// The graphics of the bar (36 to 38) belong to Rust (`graphics/air.rs`), which puts back what a new
+/// engine does not have and follows a badge that moved. Nothing here waits for them.
+function reconcileBarGraphics(): void {
+    invoke('graphics_reconcile').catch((error) => console.warn('[CasparCG] The graphics of the bar were not checked', error));
+}
+
+/// Not awaited: the picture must not wait for them to leave. With the engine away they are
+/// forgotten, and a reconnect does not bring them back.
+function lowerBarGraphics(): void {
+    invoke('graphics_all_down', { stop: true }).catch((error) => console.warn('[CasparCG] The graphics of the bar did not come down', error));
 }
 
 /// Release the interrupted playback without touching the engine (nothing of
@@ -3693,6 +3712,7 @@ const performHandshake = async () => {
     engineRestartSuspected = false;
     engineExitObserved = false;
     const { isBadgeUnknown } = await reconcileGraphicsLayers(freshEngine);
+    reconcileBarGraphics();
     await synchronizeOnAirState();
     // What is on air was not one of our rows. A badge that may be there with it, and
     // that the engine did not answer about, is not replaced by an empty page.
@@ -4765,7 +4785,7 @@ export const casparPlayoutService: PlayoutService = {
         clearReconnectTimer();
         stopHeartbeat();
         reconnectAttempt = 0;
-        await this.stop();
+        await this.stop({ lowerGraphics: true });
         isCasparConnected.value = false;
         await disposeFeedbackListener();
     },
@@ -4841,7 +4861,7 @@ export const casparPlayoutService: PlayoutService = {
         }
     },
 
-    async stop() {
+    async stop({ lowerGraphics = false } = {}) {
         const token = ++playToken;
         fenceForkNaturalCuts();
         forkPendingTakeTag = null;
@@ -4872,6 +4892,7 @@ export const casparPlayoutService: PlayoutService = {
             }
             await takeBadgeOff();
         }
+        if (lowerGraphics) lowerBarGraphics();
         await this.clearOverlays?.();
         try {
             if (isCasparConnected.value) {
@@ -5214,7 +5235,7 @@ export const casparPlayoutService: PlayoutService = {
         forkGraphicsChanged();
     },
 
-    /// Clears the on-demand crawl layer (33). (plan §B / §3.2)
+    /// STOP: clears the on-demand crawl layer (33). The graphics of the bar are not of a row: see `stop`.
     async clearOverlays() {
         // Also while the engine is away: a reconnect puts an active crawl back.
         if (getSettingsSnapshot().cgCrawlActive) useSettingsStore().updateSettings({ cgCrawlActive: false });
@@ -5277,6 +5298,9 @@ function cancelCrawlClear() {
     crawlClearTimer = null;
 }
 
+/// What the page on layer 33 has had from us, see `crawlPayload`.
+let crawlTold: CrawlPayload | null = null;
+
 /// Toggle the on-demand crawl (layer 33, CG template). Uses the typed CG commands
 /// so the payload is serde-serialized (fixes the broken hand-rolled `escapeJson`
 /// that corrupted crawls with quotes/newlines/emoji — plan §B). No MIXER on the
@@ -5287,26 +5311,30 @@ export const toggleCrawlTicker = async () => {
     const settings = getSettingsSnapshot();
     const crawlLayer = CASPAR_LAYERS.crawl;
 
+    // The state changes before the engine answers: a STOP or another click meanwhile has to see it.
     if (settings.cgCrawlActive) {
+        settings.updateSettings({ cgCrawlActive: false });
+        pushCheckpoint('crawl-off');
         await invoke('caspar_cg_stop', { channel: PROGRAM_CHANNEL, layer: crawlLayer }).catch(() => {});
+        if (settings.cgCrawlActive) return;
+        cancelCrawlClear();
         crawlClearTimer = setTimeout(async () => {
             crawlClearTimer = null;
             await invoke('caspar_clear_layer', { channel: PROGRAM_CHANNEL, layer: crawlLayer }).catch(() => {});
         }, 1000);
-        settings.updateSettings({ cgCrawlActive: false });
-        pushCheckpoint('crawl-off');
     } else {
+        settings.updateSettings({ cgCrawlActive: true });
+        pushCheckpoint('crawl-on');
+        crawlTold = crawlPayload(settings);
         await invoke('caspar_cg_add', {
             channel: PROGRAM_CHANNEL,
             layer: crawlLayer,
             template: settings.cgCrawlTemplate || 'playout/crawl',
             play: true,
-            data: { text: settings.cgCrawlText || '' }
+            data: crawlTold
         }).catch((e: any) => {
             console.warn('[CasparCG] Failed to add crawl CG', e);
         });
-        settings.updateSettings({ cgCrawlActive: true });
-        pushCheckpoint('crawl-on');
     }
 };
 
@@ -5315,10 +5343,11 @@ export const updateCrawlTickerText = async () => {
     const settings = getSettingsSnapshot();
     const crawlLayer = CASPAR_LAYERS.crawl;
     if (settings.cgCrawlActive) {
+        crawlTold = crawlPayload(settings, crawlTold);
         await invoke('caspar_cg_update', {
             channel: PROGRAM_CHANNEL,
             layer: crawlLayer,
-            data: { text: settings.cgCrawlText || '' }
+            data: crawlTold
         }).catch((e: any) => {
             console.warn('[CasparCG] Failed to update crawl CG', e);
         });

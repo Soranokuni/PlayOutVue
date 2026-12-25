@@ -42,6 +42,9 @@ export const SETTINGS_INDEX: SettingsIndexEntry[] = [
   { section: 'appearance', title: 'Theme', terms: ['colour', 'color', 'broadcast midnight', 'graphite', 'engineering dark', 'ember', 'studio light', 'paper', 'dark mode', 'light mode'] },
   { section: 'appearance', title: 'Density', terms: ['ui scale', 'size', 'compact', 'standard', 'comfortable', 'large', 'row height', 'font size', 'zoom'] },
 
+  { section: 'appearance', title: 'Γλώσσα / Language', terms: ['ελληνικά', 'αγγλικά', 'english', 'greek', 'locale', 'translation'] },
+  { section: 'appearance', title: 'Μπάρα γραφικών / Graphics bar', terms: ['κλειστή', 'ονόματα', 'εικόνες', 'names', 'pictures', 'off', 'favourites', 'lower third', 'ctrl+g'] },
+
   { section: 'playout', title: 'CasparCG server', terms: ['server location', 'executable', 'casparcg.exe', 'config filename', 'casparcg.config', 'validate', 'engine'] },
   { section: 'playout', title: 'Supervision', terms: ['start the server when aether launches', 'auto start', 'leave the server running', 'keep alive', '24/7', 'relaunch after a crash', 'crash loop', 'resume the clip'] },
   { section: 'playout', title: 'PlayOut fork engine', terms: ['fork', 'queue depth', 'queued rows', 'fallback clip', 'emergency', 'slate', 'stall', 'engine mode', 'fillers', 'filler folder', 'shuffle', 'end of rundown', 'fill on dry'] },

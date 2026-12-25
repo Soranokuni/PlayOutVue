@@ -25,7 +25,9 @@ export interface PlayoutService {
     disconnect(): Promise<void>;
     play(items: PlayoutItem[], startIndex: number, resumeSeekMs?: number): Promise<void>;
     pause?(): Promise<void>;
-    stop(): Promise<void>;
+    /// `lowerGraphics` is for the STOP of the operator and for a disconnect. Every other end of a
+    /// playback, such as a take from another playlist or the last row, leaves the graphics of the bar.
+    stop(options?: { lowerGraphics?: boolean }): Promise<void>;
     cue?(item: PlayoutItem): Promise<void>;
     take?(): Promise<void>;
     clear(): Promise<void>;
