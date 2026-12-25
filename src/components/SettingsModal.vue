@@ -313,7 +313,6 @@ const localState = ref({
     // CG Templates & Crawl
     cgCrawlTemplate: 'playout/crawl',
     cgCrawlText: '',
-    cgCrawlActive: false,
     cgExplanationTemplate: 'playout/advisory',
     cgAdvisoryConfig: { ...DEFAULT_CG_ADVISORY_CONFIG } as CgAdvisoryTemplateConfig
 });
@@ -440,7 +439,6 @@ const mapLocalState = () => {
         // CG Templates & Crawl
         cgCrawlTemplate: settings.cgCrawlTemplate || 'playout/crawl',
         cgCrawlText: settings.cgCrawlText || '',
-        cgCrawlActive: settings.cgCrawlActive || false,
         cgExplanationTemplate: (settings.cgExplanationTemplate && settings.cgExplanationTemplate !== 'testdada' && settings.cgExplanationTemplate !== 'playout/explanation')
             ? settings.cgExplanationTemplate
             : 'playout/advisory',
