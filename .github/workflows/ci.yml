@@ -35,6 +35,22 @@ jobs:
       - run: ./scripts/suite-selftest.ps1
         shell: powershell
 
+  # The rating graphics against the look the owner approved, in the runner's own
+  # Chrome. That same browser draws both sides, so what differs is the template
+  # and not the machine.
+  graphics:
+    name: Graphics (approved look)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npx vitest run --config vitest.graphics.config.ts
+
   backend:
     name: Backend (clippy, tests)
     runs-on: windows-latest
