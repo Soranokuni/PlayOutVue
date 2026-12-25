@@ -32,8 +32,9 @@ let cameFrom: HTMLElement | null = null;
 const onFocusIn = ({ relatedTarget }: FocusEvent) => {
   if (relatedTarget instanceof HTMLElement && !host.value?.contains(relatedTarget)) cameFrom = relatedTarget;
 };
+/** Also without one, when the window still has the focus: a click on an empty place. */
 const onFocusOut = ({ relatedTarget }: FocusEvent) => {
-  if (relatedTarget && !host.value?.contains(relatedTarget as Node)) cameFrom = null;
+  if (relatedTarget ? !host.value?.contains(relatedTarget as Node) : document.hasFocus()) cameFrom = null;
 };
 
 // Before the toast leaves the page: with it in the page nothing falls to <body>.
