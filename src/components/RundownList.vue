@@ -142,6 +142,7 @@ const disarmDelete = () => {
  * remove from the library toolbar; it is not going to be reintroduced here.
  */
 const deleteDisabledReason = computed(() => {
+  if (store.isRundownLocked) return 'The rundown is locked. Unlock it to delete the playlist';
   if (store.activePlaylistId === store.onAirPlaylistId) {
     return "Can't delete the ON AIR playlist — stop playout or switch tabs";
   }
@@ -208,7 +209,7 @@ const requestDeletePlaylist = () => {
 const confirmDeletePlaylist = () => {
   pendingDeleteConfirm.value = false;
   const playlistId = store.activePlaylistId;
-  if (playlistId) performDeletePlaylist(playlistId);
+  if (playlistId && !deleteDisabledReason.value) performDeletePlaylist(playlistId);
 };
 
 // Switching tabs, clicking elsewhere or pressing Escape all mean "not that
@@ -1027,7 +1028,7 @@ const commitRenamePlaylistTab = () => {
  * confirmations.
  */
 const closePlaylistTab = (playlist: RundownPlaylist) => {
-  if (playlist.items.length > 0) return;
+  if (playlist.items.length > 0 || store.isRundownLocked) return;
   store.closePlaylist(playlist.id);
 };
 
@@ -1556,7 +1557,14 @@ onUnmounted(() => {
               <span>Duplicate playlist</span>
             </button>
             <div class="popover-divider" role="separator" />
-            <button class="rw-overflow-item popover-item popover-item--danger" role="menuitem" @click="runClearRundown">
+            <button
+              class="rw-overflow-item popover-item popover-item--danger"
+              role="menuitem"
+              data-testid="rundown-clear-all"
+              :disabled="store.isRundownLocked"
+              :title="store.isRundownLocked ? 'The rundown is locked' : undefined"
+              @click="runClearRundown"
+            >
               <AppIcon class="rw-overflow-icon" name="broom" :size="14" />
               <span>Clear all items…</span>
             </button>

@@ -443,6 +443,11 @@ pub fn get_ai_config<R: Runtime>(app: &AppHandle<R>) -> (String, String, String,
         })
 }
 
+/// Where the AI designer keeps this month's running cost.
+pub fn ai_spend_path() -> PathBuf {
+    config_path().with_file_name("ai_spend.json")
+}
+
 fn config_path() -> PathBuf {
     dirs_next::data_dir()
         .unwrap_or_else(|| PathBuf::from("."))

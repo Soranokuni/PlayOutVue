@@ -215,7 +215,9 @@ export async function dispatchPlay(
         rundownItemId: intent?.rundownItemId || item.id,
         playbackInstanceId: undefined,
         trimRevision: intent?.trimRevision || 0,
-        trimOutMs: item.trim_out_ms || (durationMs > 0 ? durationMs : undefined)
+        // The end of what will really play, not the stored OUT: that one can lie
+        // past the end of the file, and Rust lets no clip end before it.
+        trimOutMs: (item.trim_in_ms || 0) + (resumeSeekMs > 0 ? resumeSeekMs : 0) + durationMs
     });
     if (isStale?.()) {
         await invoke('caspar_clear_playback_if_uuid', { uuid: item.id }).catch(() => {});

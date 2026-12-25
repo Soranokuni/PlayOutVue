@@ -372,16 +372,33 @@ pub fn caspar_children_of(procs: &[CasparProcEntry], parent_pid: u32) -> Vec<u32
         .collect()
 }
 
-pub fn find_caspar_process_pid() -> Option<u32> {
-    select_engine_pid(&enumerate_caspar_processes())
+/// The processes that can be *our* engine. One started from another folder (a
+/// second channel, a test engine) is not: taking it for ours left this
+/// channel without an engine after Restart, and the next Stop ended the other.
+fn from_our_install(
+    procs: Vec<CasparProcEntry>,
+    configured: Option<&Path>,
+    image_of: impl Fn(u32) -> Option<PathBuf>,
+) -> Vec<CasparProcEntry> {
+    let Some(configured) = configured else { return procs };
+    procs
+        .into_iter()
+        // A path that cannot be read says nothing: keep it, as before.
+        .filter(|p| image_of(p.pid).map(|image| same_executable(&image, configured)).unwrap_or(true))
+        .collect()
 }
 
 /// The engine serving `port`: the `casparcg.exe` that owns the AMCP listener,
-/// else (still booting) the root `casparcg.exe` in the process table.
-pub fn find_engine_pid(port: u16) -> Option<u32> {
-    find_pid_listening_on_port(port)
-        .filter(is_casparcg_pid)
-        .or_else(find_caspar_process_pid)
+/// else (still booting) the root `casparcg.exe` of our install.
+pub fn find_engine_pid(port: u16, executable: &str) -> Option<u32> {
+    find_pid_listening_on_port(port).filter(is_casparcg_pid).or_else(|| {
+        let configured = resolve_caspar_executable(executable);
+        select_engine_pid(&from_our_install(
+            enumerate_caspar_processes(),
+            configured.as_deref(),
+            process_image_path,
+        ))
+    })
 }
 
 /// Terminate the CEF helpers a dead engine left behind. They hold GPU and
@@ -718,11 +735,19 @@ pub fn resolve_caspar_cwd(exe_path: &Path) -> PathBuf {
 /// PERF R-1: the Toolhelp snapshot walk is a blocking Win32 call; keep it
 /// off the async runtime worker so a slow process table cannot stall AMCP or
 /// OSC handling that shares the executor.
-pub async fn find_engine_pid_async(port: u16) -> Option<u32> {
-    match tauri::async_runtime::spawn_blocking(move || find_engine_pid(port)).await {
+pub async fn find_engine_pid_async(port: u16, settings: &RuntimeSettings) -> Option<u32> {
+    let executable = settings.casparcg_executable_path.clone();
+    match tauri::async_runtime::spawn_blocking(move || find_engine_pid(port, &executable)).await {
         Ok(pid) => pid,
-        Err(_) => find_engine_pid(port),
+        Err(_) => find_engine_pid(port, &settings.casparcg_executable_path),
     }
+}
+
+/// Any `casparcg.exe`, also from another folder: it may be about to open our port.
+async fn any_engine_process() -> bool {
+    tauri::async_runtime::spawn_blocking(|| !enumerate_caspar_processes().is_empty())
+        .await
+        .unwrap_or(false)
 }
 
 /// Crash-loop protection: more than this many unexpected exits inside
@@ -826,7 +851,7 @@ impl CasparProcessSupervisor {
     pub async fn get_status(&self, settings: &RuntimeSettings) -> CasparProcessStatus {
         let port = self.amcp_port;
         let port_open = is_port_listening(port).await;
-        let detected_pid = find_engine_pid_async(port).await;
+        let detected_pid = find_engine_pid_async(port, settings).await;
         self.get_status_with(settings, port_open, detected_pid).await
     }
 
@@ -971,20 +996,21 @@ impl CasparProcessSupervisor {
 
         let port = self.amcp_port;
         let mut port_open = is_port_listening(port).await;
-        let mut detected_pid = find_engine_pid_async(port).await;
+        let mut detected_pid = find_engine_pid_async(port, settings).await;
 
         // A casparcg.exe without the AMCP port is an engine still booting or a
         // CEF helper outliving a dead engine. Adopting a helper "succeeds",
         // then reports a crash a moment later when the helper exits, and no
         // engine is ever started. Wait until the port opens or the process
         // goes away before choosing between adopt and spawn.
-        if !port_open && detected_pid.is_some() {
+        // One from another folder is waited for too, but not adopted without the port.
+        if !port_open && any_engine_process().await {
             let waited_since = Instant::now();
             while waited_since.elapsed() < ADOPT_BOOT_GRACE {
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 port_open = is_port_listening(port).await;
-                detected_pid = find_engine_pid_async(port).await;
-                if port_open || detected_pid.is_none() {
+                detected_pid = find_engine_pid_async(port, settings).await;
+                if port_open || !any_engine_process().await {
                     break;
                 }
             }
@@ -1266,7 +1292,9 @@ impl CasparProcessSupervisor {
         app: &AppHandle<R>,
         settings: &RuntimeSettings,
     ) -> Result<(), String> {
-        self.stop(app, settings, true).await?;
+        // EXIT first, as with Stop; an engine that does not answer is ended
+        // after GRACEFUL_STOP_TIMEOUT.
+        self.stop(app, settings, false).await?;
         tokio::time::sleep(Duration::from_millis(1000)).await;
         self.crash_history.lock().clear();
         self.start(app, settings).await
@@ -1359,7 +1387,7 @@ async fn run_adopted_process_watchdog<R: Runtime>(
                     return;
                 }
                 let port_open = is_port_listening(port).await;
-                let revived = find_engine_pid_async(port).await;
+                let revived = find_engine_pid_async(port, &live_settings).await;
                 if port_open || revived.is_some() {
                     crate::diagnostics::push_caspar_process_log(
                         "INFO",
@@ -1733,7 +1761,7 @@ pub async fn caspar_process_get_status<R: Runtime>(
     let settings = settings_state.snapshot();
     let port = supervisor.amcp_port;
     let port_open = is_port_listening(port).await;
-    let detected_pid = find_engine_pid_async(port).await;
+    let detected_pid = find_engine_pid_async(port, &settings).await;
     if (port_open || detected_pid.is_some()) && supervisor.is_primary() {
         supervisor.ensure_adopted_watchdog(&app, &settings, port, detected_pid).await;
     }
@@ -1749,7 +1777,7 @@ pub async fn caspar_process_adopt<R: Runtime>(
     let settings = settings_state.snapshot();
     let port = supervisor.amcp_port;
     let port_open = is_port_listening(port).await;
-    let detected_pid = find_engine_pid_async(port).await;
+    let detected_pid = find_engine_pid_async(port, &settings).await;
     if port_open || detected_pid.is_some() {
         {
             let mut inner = supervisor.inner.lock().await;
@@ -1918,6 +1946,29 @@ mod tests {
         ];
         assert_eq!(caspar_children_of(&procs, 100), vec![200, 201]);
         assert_eq!(select_engine_pid(&[]), None);
+    }
+
+    #[test]
+    fn an_engine_of_another_folder_is_not_ours() {
+        let image_of = |pid: u32| match pid {
+            100 | 101 => Some(PathBuf::from(r"D:\second-channel\casparcg.exe")),
+            200 => Some(PathBuf::from("c:/casparcg/CasparCG.exe")),
+            _ => None,
+        };
+        let entry = |pid, parent_pid| CasparProcEntry { pid, parent_pid };
+        let other = vec![entry(100, 4), entry(101, 100)];
+        let ours = Path::new(r"C:\CasparCG\casparcg.exe");
+
+        let only_other = from_our_install(other.clone(), Some(ours), image_of);
+        assert_eq!(select_engine_pid(&only_other), None);
+
+        let mut both = other.clone();
+        both.push(entry(200, 4));
+        assert_eq!(select_engine_pid(&from_our_install(both, Some(ours), image_of)), Some(200));
+
+        // Nothing configured, or a path Windows does not give us: as before.
+        assert_eq!(select_engine_pid(&from_our_install(other, None, image_of)), Some(100));
+        assert_eq!(select_engine_pid(&from_our_install(vec![entry(300, 4)], Some(ours), image_of)), Some(300));
     }
 
     #[test]

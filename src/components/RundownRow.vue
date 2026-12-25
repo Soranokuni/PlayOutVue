@@ -150,12 +150,15 @@ const trimTitle = (item: RundownItem) => {
 const trimDisplay = (item: RundownItem) => {
   if (item.type === 'gap') return item.hardStartTime ? 'HARD START' : 'GAP';
   if (item.type === 'live') return 'LIVE';
-  const trimIn = item.trim_in_ms !== undefined ? item.trim_in_ms : item.inPoint;
-  const trimOut = item.trim_out_ms !== undefined ? item.trim_out_ms : (item.duration_ms && item.outPoint ? item.duration_ms - item.outPoint : 0);
-  if (!trimIn && !trimOut) return 'FULL';
-  const inLabel = trimIn ? msToShortDisplay(trimIn) : '0:00';
-  const outLabel = (item.duration_ms && trimOut) ? msToShortDisplay(item.duration_ms - trimOut) : (item.duration && trimOut ? msToShortDisplay(item.duration * 1000 - trimOut) : 'END');
-  return `${inLabel}→${outLabel}`;
+  // Both points count from the start of the file. An OUT less than a frame
+  // before the end is the end: a saved OUT sits on a frame, the file may not.
+  // The half ms is rounding, so that a cut of exactly one frame still shows.
+  const trimIn = item.trim_in_ms || item.inPoint || 0;
+  const trimOut = item.trim_out_ms || item.outPoint || 0;
+  const fileMs = item.duration_ms || 0;
+  const toTheEnd = !trimOut || (fileMs > 0 && fileMs - trimOut < 1000 / (item.fps || 25) - 0.5);
+  if (!trimIn && toTheEnd) return 'FULL';
+  return `${msToShortDisplay(trimIn)}→${toTheEnd ? 'END' : msToShortDisplay(trimOut)}`;
 };
 
 const rowClass = computed(() => ({

@@ -30,6 +30,7 @@ export interface TrimmerCommandContext {
   onNudge?: (boundary: 'in' | 'out', deltaFrames: number) => void;
   onSave?: () => void;
   onRevert?: () => void;
+  onClose?: () => void;
 }
 
 export type LibraryInsertResult = {

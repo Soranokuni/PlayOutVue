@@ -98,6 +98,9 @@ pub struct V2AssetDto {
     pub gop_frames: Option<i64>,
     #[serde(default)]
     pub keyframe_safe_start_ms: Option<i64>,
+    /// The full-length asset a sub-clip was cut from; absent on any other.
+    #[serde(default)]
+    pub parent_uuid: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +144,9 @@ pub struct AssetResponse {
     pub qc_report: Option<V2QcReportDto>,
     #[serde(default)]
     pub loudness: Option<V2LoudnessDto>,
+    /// The full-length asset a sub-clip was cut from; absent on any other.
+    #[serde(default)]
+    pub parent_uuid: Option<String>,
 }
 
 /// Centralized Strict Readiness Predicate.
@@ -332,6 +338,7 @@ pub fn map_v2_to_asset_response(v2: V2AssetDto) -> AssetResponse {
         playoutvue_id: Some(if v2.playoutvue_id.is_empty() { v2.uuid } else { v2.playoutvue_id }),
         qc_report: v2.qc_report,
         loudness: v2.loudness,
+        parent_uuid: v2.parent_uuid,
     }
 }
 
@@ -637,6 +644,9 @@ fn describe_error_code(code: &str) -> String {
         "sidecar_write_failed" => "the sidecar could not be written on the ingest host".to_string(),
         "config_save_failed" => "the ingest service could not save its configuration".to_string(),
         "database error" => "ingest registry database error - check the service log".to_string(),
+        "client_header_required" => "the X-Aether-Client header is missing".to_string(),
+        "misdirected_request" => "the service does not answer to this name".to_string(),
+        "too_many_failed_attempts" => "too many requests with a wrong API token".to_string(),
         "invalid tp" => "TP flag value rejected".to_string(),
         "invalid folder_path" | "invalid virtual_folder" | "invalid target_folder" => {
             "virtual folder path rejected (must start with '/', no empty, dotted, padded or trailing segments)".to_string()
@@ -654,6 +664,11 @@ fn http_error(status: reqwest::StatusCode, url: &str, body: &str) -> String {
     let lead = match n {
         401 => "Ingestor rejected the request (HTTP 401): API token missing or invalid. Set the token from `PlayoutTranscode gen-token` under Settings > PlayoutTranscode Ingestor API".to_string(),
         428 => "Ingestor refused a destructive operation (HTTP 428): confirmation header missing - this PlayOut build and the ingest service disagree on the protocol".to_string(),
+        403 if code == "client_header_required" => {
+            "Ingestor took this for a web page and refused the change (HTTP 403, client_header_required): the request reached it through something that adds browser headers, such as a proxy. Point the API base URL straight at the ingest PC".to_string()
+        }
+        421 => "Ingestor does not answer to this computer name (HTTP 421): use the ingest PC's IP address in the API base URL under Settings > Media & ingest, or add the name to allowed_hosts under [server] in the service's config.toml and restart it".to_string(),
+        429 => "Ingestor is refusing requests for a minute after too many wrong API tokens (HTTP 429): correct the token under Settings > Media & ingest. The right token is accepted at once".to_string(),
         404 => format!("Ingestor: not found (HTTP 404): {}", detail),
         422 => format!("Ingestor rejected the request as invalid (HTTP 422): {}", detail),
         503 => format!("Ingestor service unavailable (HTTP 503): {}", detail),
@@ -2356,6 +2371,7 @@ mod tests {
             playoutvue_id: None,
             qc_report: None,
             loudness: None,
+            parent_uuid: None,
         };
 
         let mapped = apply_strict_readiness(asset);
@@ -2395,6 +2411,7 @@ mod tests {
             playoutvue_id: None,
             qc_report: None,
             loudness: None,
+            parent_uuid: None,
         };
 
         assert_eq!(apply_strict_readiness(asset).status, "ready");
@@ -2427,6 +2444,7 @@ mod tests {
             playoutvue_id: None,
             qc_report: None,
             loudness: None,
+            parent_uuid: None,
         };
 
         assert_eq!(apply_strict_readiness(asset).status, "processing");
@@ -2490,6 +2508,7 @@ mod tests {
             total_frames: Some(750),
             gop_frames: Some(50),
             keyframe_safe_start_ms: Some(0),
+            parent_uuid: Some("asset-v2-parent".into()),
         };
 
         let mapped = map_v2_to_asset_response(v2);
@@ -2508,6 +2527,7 @@ mod tests {
         assert_eq!(mapped.total_frames, Some(750));
         assert_eq!(mapped.gop_frames, Some(50));
         assert_eq!(mapped.keyframe_safe_start_ms, Some(0));
+        assert_eq!(mapped.parent_uuid.as_deref(), Some("asset-v2-parent"));
     }
 
     #[test]
@@ -2675,6 +2695,13 @@ mod tests {
         assert!(e.contains("HTTP 503") && e.contains("FFmpeg"), "{}", e);
         let e = http_error(reqwest::StatusCode::NOT_FOUND, url, r#"{"error":"asset not found","result":{}}"#);
         assert!(e.contains("HTTP 404") && e.contains("asset not found"), "{}", e);
+        let e = http_error(reqwest::StatusCode::FORBIDDEN, url, r#"{"error":"client_header_required"}"#);
+        assert!(e.contains("HTTP 403") && e.contains("proxy"), "{}", e);
+        assert!(!e.contains("token"), "nothing is wrong with the token: {}", e);
+        let e = http_error(reqwest::StatusCode::MISDIRECTED_REQUEST, url, r#"{"error":"misdirected_request"}"#);
+        assert!(e.contains("HTTP 421") && e.contains("allowed_hosts"), "{}", e);
+        let e = http_error(reqwest::StatusCode::TOO_MANY_REQUESTS, url, r#"{"error":"too_many_failed_attempts"}"#);
+        assert!(e.contains("HTTP 429") && e.contains("wrong API token"), "{}", e);
         // Non-JSON bodies are passed through with control characters stripped.
         let e = http_error(reqwest::StatusCode::INTERNAL_SERVER_ERROR, url, "plain text\r\nbody");
         assert!(e.contains("HTTP 500") && e.contains("plain textbody"), "{}", e);

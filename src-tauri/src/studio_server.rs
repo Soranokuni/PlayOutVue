@@ -373,6 +373,8 @@ async fn handle_connection<R: Runtime>(mut stream: tokio::net::TcpStream, app: A
                 model,
                 effort,
                 monthly_cap_usd: cap,
+                month_spent_usd: crate::ai_designer::MonthSpend::load(&crate::runtime_settings::ai_spend_path())
+                    .usd_in(&crate::ai_designer::current_month()),
             };
             send_json_response(
                 &mut stream,
@@ -402,10 +404,19 @@ async fn handle_connection<R: Runtime>(mut stream: tokio::net::TcpStream, app: A
                     409,
                     &serde_json::json!({
                         "success": false,
-                        "error": "No AI API key configured. Add one in PlayOut \u{203A} Settings \u{203A} AI."
+                        "error": "No AI API key configured. Add one in PlayOut \u{203A} Settings \u{203A} Media & ingest, under AI designer."
                     }),
                 )
                 .await;
+                return;
+            }
+
+            let (_provider, model, effort_setting, cap) = crate::runtime_settings::get_ai_config(&app);
+            let spend_path = crate::runtime_settings::ai_spend_path();
+            let spent = crate::ai_designer::MonthSpend::load(&spend_path)
+                .usd_in(&crate::ai_designer::current_month());
+            if let Some(why) = crate::ai_designer::over_cap(cap, spent) {
+                send_json_response(&mut stream, 409, &serde_json::json!({ "success": false, "error": why })).await;
                 return;
             }
 
@@ -428,7 +439,6 @@ async fn handle_connection<R: Runtime>(mut stream: tokio::net::TcpStream, app: A
                 }
             };
 
-            let (_provider, model, effort_setting, _cap) = crate::runtime_settings::get_ai_config(&app);
             let effort = request.kind.effort_for(&effort_setting);
 
             // SSE: headers first, then one frame per event as it arrives, so
@@ -455,13 +465,22 @@ Connection: close\r\n\r\n";
                     crate::ai_designer::AiEvent::Progress(chunk) => {
                         progress.push_str(&chunk);
                     }
-                    crate::ai_designer::AiEvent::Usage { input, output, cache_read } => {
+                    crate::ai_designer::AiEvent::Usage { input, output, cache_read, cache_write } => {
+                        let cost = crate::ai_designer::cost_usd(&model, input, output, cache_read, cache_write);
+                        let month = crate::ai_designer::current_month();
+                        let total = crate::ai_designer::MonthSpend::add(&spend_path, &month, cost)
+                            .unwrap_or_else(|e| {
+                                log::warn!("could not record the AI spending: {e}");
+                                spent + cost
+                            });
                         frames.push(sse_frame(
                             "usage",
                             &serde_json::json!({
                                 "inputTokens": input,
                                 "outputTokens": output,
-                                "cacheReadTokens": cache_read
+                                "cacheReadTokens": cache_read,
+                                "costUsd": cost,
+                                "monthSpentUsd": total
                             }),
                         ));
                     }
@@ -520,8 +539,14 @@ Connection: close\r\n\r\n";
                 Ok(preset) => {
                     let res = save_default_preset_and_sync(&app, &preset).await;
                     match res {
-                        Ok(msg) => {
-                            send_json_response(&mut stream, 200, &serde_json::json!({ "success": true, "message": msg })).await;
+                        // This route promises only the save; the page asks for
+                        // it after /api/deploy has already failed.
+                        Ok(saved) => {
+                            send_json_response(&mut stream, 200, &serde_json::json!({
+                                "success": true,
+                                "deployed": saved.deploy_error.is_none(),
+                                "error": saved.deploy_error
+                            })).await;
                         }
                         Err(err) => {
                             send_json_response(&mut stream, 500, &serde_json::json!({ "success": false, "error": err })).await;
@@ -541,7 +566,7 @@ Connection: close\r\n\r\n";
             if !body.trim().is_empty() {
                 match parse_preset_body(&body) {
                     Ok(preset) => {
-                        outcome = save_default_preset_and_sync(&app, &preset).await.map(|_| ());
+                        outcome = save_default_preset_and_sync(&app, &preset).await.and_then(|s| s.deployed()).map(|_| ());
                         deployed_preset = Some(preset);
                     }
                     Err(err) => {
@@ -552,7 +577,7 @@ Connection: close\r\n\r\n";
             }
             if deployed_preset.is_none() {
                 if let Some(preset) = load_saved_default_preset(&app) {
-                    outcome = save_default_preset_and_sync(&app, &preset).await.map(|_| ());
+                    outcome = save_default_preset_and_sync(&app, &preset).await.and_then(|s| s.deployed()).map(|_| ());
                     deployed_preset = Some(preset);
                 } else {
                     outcome = crate::caspar_config::deploy_caspar_templates(app.clone(), None, None, Some(true))
@@ -775,10 +800,30 @@ pub fn load_saved_default_preset<R: Runtime>(app: &AppHandle<R>) -> Option<serde
     None
 }
 
+/// What became of a preset that was saved. Saving and reaching CasparCG are
+/// two steps, and the second can fail on its own: a wrong template folder, a
+/// file held open. The operator must not read "deployed" when it did.
+#[derive(Debug)]
+pub struct PresetSaved {
+    deploy_error: Option<String>,
+}
+
+impl PresetSaved {
+    /// For a caller that asked for the graphics to reach CasparCG.
+    fn deployed(self) -> Result<String, String> {
+        match self.deploy_error {
+            None => Ok("Default broadcast preset saved and deployed to CasparCG templates".into()),
+            Some(why) => Err(format!(
+                "The design is saved, but it did not reach CasparCG, which keeps showing the old one: {why}"
+            )),
+        }
+    }
+}
+
 pub async fn save_default_preset_and_sync<R: Runtime>(
     app: &AppHandle<R>,
     preset: &serde_json::Value,
-) -> Result<String, String> {
+) -> Result<PresetSaved, String> {
     let preset_json = serde_json::to_string_pretty(preset).map_err(|e| e.to_string())?;
 
     // 1. Save to App Data Directory
@@ -812,9 +857,14 @@ pub async fn save_default_preset_and_sync<R: Runtime>(
     bake_preset_into_template_files(preset);
 
     // 4. Automatically deploy updated templates to CasparCG (which emits caspar://template-deployed)
-    let _ = crate::caspar_config::deploy_caspar_templates(app.clone(), None, None, Some(true)).await;
+    let deploy_error = crate::caspar_config::deploy_caspar_templates(app.clone(), None, None, Some(true))
+        .await
+        .err();
+    if let Some(why) = &deploy_error {
+        log::error!("the default preset was saved but not deployed: {why}");
+    }
 
-    Ok("Default broadcast preset saved and deployed to CasparCG templates".into())
+    Ok(PresetSaved { deploy_error })
 }
 
 #[tauri::command]
@@ -822,7 +872,7 @@ pub async fn save_studio_default_preset<R: Runtime>(
     app: AppHandle<R>,
     preset: serde_json::Value,
 ) -> Result<String, String> {
-    save_default_preset_and_sync(&app, &preset).await
+    save_default_preset_and_sync(&app, &preset).await?.deployed()
 }
 
 #[tauri::command]
@@ -836,6 +886,15 @@ pub async fn get_studio_default_preset<R: Runtime>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_preset_that_did_not_reach_casparcg_is_not_a_success() {
+        assert!(PresetSaved { deploy_error: None }.deployed().is_ok());
+        let err = PresetSaved { deploy_error: Some("Failed to write template 'X:/advisory.html'".into()) }
+            .deployed()
+            .unwrap_err();
+        assert!(err.contains("saved") && err.contains("X:/advisory.html"), "{err}");
+    }
 
     #[test]
     fn test_bake_preset_into_template_content_initial() {

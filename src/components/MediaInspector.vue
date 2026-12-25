@@ -13,6 +13,8 @@ import EmptyState from './ui/EmptyState.vue';
 import AppIcon from './ui/AppIcon.vue';
 import { resolveLibraryStatusTone } from '../lib/statusResolver';
 import { useSettingsStore } from '../stores/settings';
+import { describeErrorMessage } from '../lib/describeError';
+import { showToast } from '../lib/toasts';
 
 const props = defineProps<{
   isOpen: boolean;
@@ -120,6 +122,7 @@ const fetchFromIngestor = async () => {
         }
     } catch (error) {
         console.error('[Inspector] Ingestor fetch failed', error);
+        showToast(describeErrorMessage(error, 'Could not read this clip from the Ingestor.'), 'error');
     } finally {
         ingestorFetchInFlight.value = false;
     }
@@ -142,6 +145,7 @@ const pushTrimToIngestor = async () => {
         });
     } catch (error) {
         console.error('[Inspector] Failed to push trim', error);
+        showToast(describeErrorMessage(error, 'The trim was not saved to the Ingestor.'), 'error');
     } finally {
         pushTrimInFlight.value = false;
     }
@@ -171,6 +175,7 @@ const pushRatingToIngestor = async (rating: ComplianceRating) => {
         }
     } catch (error) {
         console.error('[Inspector] Failed to push rating', error);
+        showToast(describeErrorMessage(error, 'The rating was not saved to the Ingestor.'), 'error');
     } finally {
         pushRatingInFlight.value = false;
     }

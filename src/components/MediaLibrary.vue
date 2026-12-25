@@ -36,6 +36,7 @@ import { contentTypeTone, ratingBadge, ratingTone } from '../lib/menuTones';
 import { GREEK_COMPLIANCE_PRESETS, GREEK_CONTENT_DESCRIPTORS, buildGreekAdvisoryText, parseDescriptorsFromText, type GreekCompliancePreset, type ContentDescriptorId } from '../lib/greekCompliance';
 import { buildVirtualFolderTree, type VirtualFolderNode } from '../stores/mediaLibrary';
 import { describeErrorMessage, rawErrorText } from '../lib/describeError';
+import { showToast } from '../lib/toasts';
 import EmptyState from './ui/EmptyState.vue';
 import BaseButton from './ui/BaseButton.vue';
 import DescriptorChips from './ui/DescriptorChips.vue';
@@ -556,6 +557,7 @@ function libraryAssetFromApi(asset: any): LibraryAsset {
         gop_frames: asset.gop_frames,
         keyframe_safe_start_ms: asset.keyframe_safe_start_ms,
         warnings: asset.warnings,
+        parent_uuid: asset.parent_uuid || undefined,
     };
 }
 
@@ -612,9 +614,10 @@ async function fetchAssets(options: { force?: boolean } = {}) {
     fetchAssetsInFlight = true;
     isScanning.value = true;
     try {
+        const requestedAt = Date.now();
         const apiAssets = await fetchAssetsFromApi();
         if (apiAssets) {
-            mediaLibrary.setAssets(apiAssets);
+            mediaLibrary.setAssets(apiAssets, { requestedAt });
             ingestorStatus.setOnline(true);
             await mediaLibrary.fetchFolderColors();
             if (!options.force) {
@@ -877,49 +880,18 @@ watch(
 );
 
 function onAssetDoubleClick(asset: LibraryAsset) {
+    if (store.isRundownLocked) {
+        showToast('The rundown is locked. Unlock it to add clips.', 'warning');
+        return;
+    }
     store.addItem(makeRundownDraftFromAsset(asset));
 }
 
 function onAssetPointerDown(event: PointerEvent, asset: LibraryAsset) {
     if (event.button !== 0) return;
     mediaLibrary.selectedNodeId = `asset:${asset.uuid}`;
-    const meta = cachedRatingMeta(asset);
-    const payload = {
-        source: 'library' as const,
-        playoutvueId: asset.uuid.startsWith('local:') ? undefined : asset.uuid,
-        filename: asset.display_name,
-        path: asset.current_path,
-        shortPath: '',
-        type: 'video' as const,
-        libraryIndicator: mediaDefaults.getIndicator(asset.uuid, asset.current_path),
-        inPoint: asset.trim_in_ms,
-        outPoint: asset.duration_ms > 0 ? asset.duration_ms - (asset.trim_out_ms || 0) : 0,
-        duration: assetDurationSeconds(asset),
-        plannedDuration: effectiveDurationSeconds(asset),
-        seek: 0,
-        length: 0,
-        complianceRating: meta.ageRating ||
-            mediaDefaults.getCompliance(asset.uuid, asset.current_path),
-        complianceDescriptors: meta.descriptors || [],
-        complianceText: meta.advisoryText || meta.timeline[0]?.text || '',
-        timeline: meta.timeline || [],
-        tp_flag: meta.tpFlag,
-        content_type: meta.contentType,
-        display_name: asset.display_name,
-        virtual_folder: asset.virtual_folder,
-        current_path: asset.current_path,
-        duration_ms: asset.duration_ms,
-        trim_in_ms: asset.trim_in_ms,
-        ingestorStatus: (asset.status || (asset.mezzanine_ok ? 'ready' : 'idle')) as any,
-        mezzanine_ok: asset.mezzanine_ok,
-        fps: asset.fps,
-        fps_num: asset.fpsNum,
-        fps_den: asset.fpsDen,
-        total_frames: asset.total_frames,
-        gop_frames: asset.gop_frames,
-        keyframe_safe_start_ms: asset.keyframe_safe_start_ms,
-        warnings: asset.warnings || [],
-    };
+    // The same draft a double-click adds, so a dragged clip keeps its trim.
+    const payload = makeRundownDraftFromAsset(asset);
     beginLibraryDrag({
         pointerId: event.pointerId,
         event,
@@ -1165,7 +1137,7 @@ function commitInlineRenameFolder() {
     const newName = inlineRenameFolderValue.value.trim();
     inlineEditingFolderPath.value = null;
     if (!oldPath || !newName) return;
-    mediaLibrary.renameTransientFolder(oldPath, newName);
+    void mediaLibrary.renameTransientFolder(oldPath, newName);
 }
 
 function cancelInlineRenameFolder() {
