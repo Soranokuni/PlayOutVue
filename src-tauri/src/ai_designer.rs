@@ -221,7 +221,8 @@ ASSET CONTRACTS\n\
 wordmark is <text data-role=\"wordmark\"> so the operator can still edit it, \
 unless the prompt asks for lettering drawn as paths.\n\
 - Rating badge: viewBox \"0 0 52 52\", carrying <mask id=\"badge-stencil-mask\"> \
-that contains <text id=\"stencil-text\">. The rating numeral is cut out of the \
+that contains <text id=\"stencil-text\">. Draw the numeral only there, as text: \
+it is replaced with the rating of each programme. The rating numeral is cut out of the \
 badge, not drawn on top of it.\n\
 - Warning glyphs: viewBox \"0 0 32 32\", exactly these five keys: violence, sex, \
 drugs, language, combo.\n\
