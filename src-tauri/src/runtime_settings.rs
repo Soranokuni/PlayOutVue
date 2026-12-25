@@ -400,20 +400,19 @@ pub async fn set_app_profile<R: Runtime>(
     profile: Option<Profile>,
     modules: Option<Modules>,
 ) -> Result<AppProfile, String> {
+    let settings_app = app.clone();
     let saved = tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<RuntimeSettingsState>();
+        let state = settings_app.state::<RuntimeSettingsState>();
         state.change(|settings| {
             settings.profile = profile.or(settings.profile);
             settings.modules = modules.unwrap_or(settings.modules);
             Ok(())
         })?;
-        Ok(describe_profile(&state))
+        Ok::<_, String>(describe_profile(&state))
     })
         .await
         .map_err(|e| format!("settings save task failed: {}", e))??;
-    if !saved.modules.studio {
-        crate::studio_server::stop_studio_server().await;
-    }
+    crate::studio_server::stop_if_turned_off(&app).await;
     Ok(saved)
 }
 

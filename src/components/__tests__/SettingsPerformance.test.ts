@@ -51,6 +51,15 @@ afterEach(() => {
 });
 
 describe('Settings, Performance', () => {
+  it('shows what the settings file says now, when it was locked at the start', async () => {
+    onDisk = { ...onDisk, profile: 'light', modules: { ...onDisk.modules, studio: false } };
+    const wrapper = await open('performance');
+    expect(profileCards().map((c) => c.getAttribute('aria-checked'))).toEqual(['true', 'false', 'false']);
+    expect(document.body.querySelector<HTMLInputElement>('input[type="checkbox"]')!.checked).toBe(false);
+    expect(button('Save')!.disabled).toBe(true);
+    wrapper.unmount();
+  });
+
   it('shows the three profiles, the one in use, and the one that suits this PC', async () => {
     const wrapper = await open('performance');
     const cards = profileCards();
