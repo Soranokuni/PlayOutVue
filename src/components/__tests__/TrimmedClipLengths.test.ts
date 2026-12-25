@@ -194,6 +194,8 @@ describe('the TRIM column at the end of the file', () => {
 
   it('says what it knows when the length of the file is not known yet', () => {
     expect(column({ duration_ms: 0 })).toBe('FULL');
+    // One frame cut from the end, at 29.97.
+    expect(column({ duration_ms: 40_040, trim_in_ms: 0, trim_out_ms: 40_007, fps: 30000 / 1001 })).not.toBe('FULL');
     expect(column({ duration_ms: 0, trim_in_ms: 2_000, trim_out_ms: 12_000 })).toBe('0:02→0:12');
   });
 });

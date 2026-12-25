@@ -90,7 +90,12 @@ describe('look-ahead store', () => {
     useSettingsStore().updateSettings({ localMediaPath: 'E:/Mezz', lookAheadRows: 5, lookAheadMinutes: 30 });
     setAdvertisedMediaRoot('D:/Mezz');
     const items = [clip('a'), clip('b', { playoutvueId: SUB })];
-    useMediaLibraryStore().setAssets([{ uuid: SUB, parent_uuid: UUID, current_path: 'D:/Mezz/videos/b.mp4', virtual_folder: '/' }] as any);
+    // `b` was cut from a sub-clip, which was cut from the whole file.
+    const MIDDLE = '33333333-3333-4333-8333-333333333333';
+    useMediaLibraryStore().setAssets([
+      { uuid: SUB, parent_uuid: MIDDLE, current_path: 'D:/Mezz/videos/b.mp4', virtual_folder: '/' },
+      { uuid: MIDDLE, parent_uuid: UUID, current_path: 'D:/Mezz/videos/b.mp4', virtual_folder: '/' },
+    ] as any);
     vi.spyOn(rundown, 'activeItems', 'get').mockReturnValue(items as any);
     vi.spyOn(rundown, 'activeItemsETAs', 'get').mockReturnValue([{ epochMs: NOW }, { epochMs: NOW + 5 * MIN }] as any);
     invokeMock.mockResolvedValueOnce([

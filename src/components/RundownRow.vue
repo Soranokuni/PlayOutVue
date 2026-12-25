@@ -152,10 +152,11 @@ const trimDisplay = (item: RundownItem) => {
   if (item.type === 'live') return 'LIVE';
   // Both points count from the start of the file. An OUT less than a frame
   // before the end is the end: a saved OUT sits on a frame, the file may not.
+  // The 1 ms is rounding, so that a cut of exactly one frame still shows.
   const trimIn = item.trim_in_ms || item.inPoint || 0;
   const trimOut = item.trim_out_ms || item.outPoint || 0;
   const fileMs = item.duration_ms || 0;
-  const toTheEnd = !trimOut || (fileMs > 0 && fileMs - trimOut < 1000 / (item.fps || 25));
+  const toTheEnd = !trimOut || (fileMs > 0 && fileMs - trimOut < 1000 / (item.fps || 25) - 1);
   if (!trimIn && toTheEnd) return 'FULL';
   return `${msToShortDisplay(trimIn)}→${toTheEnd ? 'END' : msToShortDisplay(trimOut)}`;
 };
