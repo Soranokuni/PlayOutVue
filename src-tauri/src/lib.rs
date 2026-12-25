@@ -396,6 +396,7 @@ pub fn run() {
             graphics::air::graphics_all_down,
             graphics::air::graphics_on_air,
             graphics::air::graphics_reconcile,
+            graphics::air::graphics_seen,
             frontend_ready,
             recovery::recovery_boot_info,
             recovery::recovery_ack_previous,

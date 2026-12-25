@@ -9,6 +9,7 @@
 //! commands do not interleave on the shared socket (AMCP is synchronous on one
 //! connection — no request IDs needed).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use parking_lot::Mutex;
@@ -101,6 +102,8 @@ pub struct AmcpClient {
     worker: Arc<AsyncMutex<mpsc::Sender<AmcpRequest>>>,
     /// When true, rejects mutating AMCP commands (Monitor / Read-Only mode).
     read_only: Arc<Mutex<bool>>,
+    /// How many connections were made; see `connection`.
+    connections: Arc<AtomicU64>,
 }
 
 /// Audit T2-3: AMCP is a CRLF-delimited line protocol. Any control character
@@ -244,20 +247,22 @@ fn is_queue_info_command(upper: &str) -> bool {
 
 impl AmcpClient {
     /// Spawn a fresh worker bound to a new mpsc channel and return its sender.
-    fn spawn_worker() -> mpsc::Sender<AmcpRequest> {
+    fn spawn_worker(connections: Arc<AtomicU64>) -> mpsc::Sender<AmcpRequest> {
         let (tx, rx) = mpsc::channel::<AmcpRequest>(64);
-        tauri::async_runtime::spawn(amcp_worker(rx));
+        tauri::async_runtime::spawn(amcp_worker(rx, CASPAR_AMCP_ADDR.to_string(), connections));
         tx
     }
 
     /// Create a client with a worker already running (connection attempt happens
     /// lazily on first `send`).
     pub fn new() -> Self {
-        let tx = Self::spawn_worker();
+        let connections = Arc::new(AtomicU64::new(0));
+        let tx = Self::spawn_worker(connections.clone());
         AmcpClient {
             respawn: Arc::new(Mutex::new(())),
             worker: Arc::new(AsyncMutex::new(tx)),
             read_only: Arc::new(Mutex::new(false)),
+            connections,
         }
     }
 
@@ -269,6 +274,12 @@ impl AmcpClient {
     /// Query whether monitor mode is active.
     pub fn is_read_only(&self) -> bool {
         *self.read_only.lock()
+    }
+
+    /// The number of the current connection. An engine that started again always has a new one, also
+    /// when the connect happened silently, inside a `send`.
+    pub fn connection(&self) -> u64 {
+        self.connections.load(Ordering::SeqCst)
     }
 
     /// Send a single AMCP command and await its framed reply.
@@ -332,7 +343,7 @@ impl AmcpClient {
         // the async worker mutex (the parking_lot guard is not `Send`).
         let new_tx = {
             let _guard = self.respawn.lock();
-            Self::spawn_worker()
+            Self::spawn_worker(self.connections.clone())
         };
         let mut worker_guard = self.worker.lock().await;
         *worker_guard = new_tx;
@@ -341,29 +352,30 @@ impl AmcpClient {
 
 /// The owning worker loop: holds the socket, reads framed replies, matches them
 /// to the single in-flight request (AMCP is synchronous on one connection).
-async fn amcp_worker(mut rx: mpsc::Receiver<AmcpRequest>) {
+async fn amcp_worker(mut rx: mpsc::Receiver<AmcpRequest>, addr: String, connections: Arc<AtomicU64>) {
     // Lazily connect on the first command.
     let mut stream: Option<TcpStream> = None;
 
     while let Some(req) = rx.recv().await {
         // Ensure a live connection.
         if stream.is_none() {
-            match timeout(CONNECT_TIMEOUT, TcpStream::connect(CASPAR_AMCP_ADDR)).await {
+            match timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr)).await {
                 Ok(Ok(s)) => {
                     crate::proc_util::disinherit_socket(&s);
+                    connections.fetch_add(1, Ordering::SeqCst);
                     stream = Some(s);
                 }
                 Ok(Err(e)) => {
                     let _ = req.reply_tx.send(Err(format!(
                         "Failed to connect to CasparCG at {}: {}",
-                        CASPAR_AMCP_ADDR, e
+                        addr, e
                     )));
                     continue;
                 }
                 Err(_) => {
                     let _ = req.reply_tx.send(Err(format!(
                         "Timed out connecting to CasparCG at {}",
-                        CASPAR_AMCP_ADDR
+                        addr
                     )));
                     continue;
                 }
@@ -1102,6 +1114,36 @@ mod tests {
         });
         let mut client = TcpStream::connect(addr).await.unwrap();
         assert!(read_framed_reply(&mut client).await.is_err());
+        server.await.unwrap();
+    }
+
+    /// The graphics of the bar tell by this number that another engine may answer now.
+    #[tokio::test]
+    async fn every_connection_has_a_number_of_its_own() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        // An engine that answers two commands and goes away, and one that started after it.
+        let server = tokio::spawn(async move {
+            for answers in [2, 1] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                for _ in 0..answers {
+                    let mut command = [0u8; 64];
+                    assert!(sock.read(&mut command).await.unwrap() > 0);
+                    sock.write_all(b"202 OK\r\n").await.unwrap();
+                }
+            }
+        });
+        let connections = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(amcp_worker(rx, addr, connections.clone()));
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            tx.send(AmcpRequest { cmd: "INFO\r\n".into(), reply_tx }).await.unwrap();
+            let is_answered = reply_rx.await.unwrap().is_ok();
+            seen.push((is_answered, connections.load(Ordering::SeqCst)));
+        }
+        assert_eq!(seen, [(true, 1), (true, 1), (false, 1), (true, 2)]);
         server.await.unwrap();
     }
 

@@ -1836,7 +1836,8 @@ const startHeartbeat = () => {
     if (heartbeatTimer) return;
     heartbeatTimer = setInterval(() => {
         if (!isCasparConnected.value || reconnectInFlight) return;
-        sendRawCommand('INFO').catch(() => {});
+        // An answer also tells Rust that the graphics of the bar are still on air.
+        sendRawCommand('INFO').then(() => invoke('graphics_seen')).catch(() => {});
     }, HEARTBEAT_INTERVAL_MS);
 };
 

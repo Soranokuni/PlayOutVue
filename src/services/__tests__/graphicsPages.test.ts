@@ -47,6 +47,8 @@ const engine = {
     checkpoint: null as any,
     /** What Rust was asked about the graphics of the bar. */
     bar: [] as unknown[],
+    /** How often Rust was told that the engine answered a heartbeat. */
+    seen: 0,
 };
 let aether: typeof import('../caspar');
 
@@ -231,6 +233,9 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
             engine.bar.push([cmd, args]);
             // Without an answer: nothing else may wait for it.
             return new Promise(() => {});
+        case 'graphics_seen':
+            engine.seen += 1;
+            throw new Error('nobody waits for it');
         case 'graphics_logo_image':
             engine.log.push(`PICTURE ${args.image}`);
             if (engine.noPicture) throw { code: 'deploy_failed', detail: 'no' };
@@ -322,7 +327,7 @@ beforeEach(async () => {
     vi.spyOn(console, 'info').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     Object.assign(engine, { refuse: null, noPicture: false, noSvg: false, slowRead: {},
-        mode: 'fork', files: 'new', layers: new Map(), foreground: '', waiting: [], lines: new Map(), log: [], screens: [], fail: [], slow: false, missed: [], down: false, hang: null, late: null, hook: null, bootInfo: null, checkpoint: null, bar: [],
+        mode: 'fork', files: 'new', layers: new Map(), foreground: '', waiting: [], lines: new Map(), log: [], screens: [], fail: [], slow: false, missed: [], down: false, hang: null, late: null, hook: null, bootInfo: null, checkpoint: null, bar: [], seen: 0,
     });
 });
 afterEach(() => {
@@ -1594,6 +1599,26 @@ describe('the graphics of the bar, which Rust keeps', () => {
         const all = JSON.stringify([sent(), [...engine.lines.values()]]);
         expect(all).toContain('32');
         expect(all).not.toMatch(/\b1?-?3[678]\b/);
+    });
+
+    it('are seen on air with every heartbeat that is answered, and not with one that fails', async () => {
+        await start();
+        engine.seen = 0;
+        await pass(15_000);
+        expect(engine.seen).toBe(3);
+        engine.refuse = /^INFO$/;
+        await pass(15_000);
+        expect(engine.seen).toBe(3);
+        engine.refuse = null;
+        engine.down = true;
+        await pass(15_000);
+        expect(engine.seen).toBe(3);
+        // Connected again: the check comes before the next heartbeat.
+        engine.bar = [];
+        engine.down = false;
+        for (let i = 0; i < 600 && engine.seen === 3; i += 1) await pass(100);
+        expect(engine.seen).toBe(4);
+        expect(engine.bar).toEqual([CHECK]);
     });
 
     it('are forgotten with a STOP while the engine is away', async () => {
