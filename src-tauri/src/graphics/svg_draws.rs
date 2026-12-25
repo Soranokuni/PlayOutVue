@@ -16,6 +16,13 @@ const PAINTS: &[&str] = &["pattern", "mask", "clipPath", "marker", "filter"];
 const SHAPES: &[&str] = &["path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "text", "tspan", "textPath"];
 /// The shapes that carry markers, each on two points at least.
 const LINES: &[&str] = &["path", "line", "polyline", "polygon"];
+/// So many points, or so many letters, take as long as one element.
+const POINTS_PER_ELEMENT: u64 = 200;
+const LETTERS_PER_ELEMENT: u64 = 50;
+/// What a path costs whose points stand in CSS: as many as fit in a file.
+const CSS_PATH: u64 = 1300;
+/// A line across the drawing has at most so many dashes.
+const MAX_DASHES: f64 = 5000.0;
 /// Elements and references inside each other. More than any drawing program writes, and it fits
 /// the stack.
 const MAX_LEVELS: usize = 400;
@@ -68,6 +75,7 @@ struct Element {
     href: Option<String>,
     references: References,
     points: u64,
+    letters: u64,
 }
 
 /// What a rule asks of an element. One part of its selector is enough: that finds too many
@@ -118,6 +126,8 @@ pub(super) struct Drawing {
     /// An element asks for the clip, mask or filter of the one around it. No drawing program
     /// writes that, and every element inside can: it counts as too much.
     takes_from_parent: bool,
+    /// The shortest pattern of dashes, in the units of the drawing.
+    finest_dash: Option<f64>,
 }
 
 impl Drawing {
@@ -126,8 +136,9 @@ impl Drawing {
         let at = self.elements.len();
         let mut element = Element { name, parent, keys: vec![Key::Name(name.into()), Key::Any], ..Default::default() };
         for (key, value) in attributes {
-            self.has_css_points |= has_points(value);
+            self.has_css_points |= !matches!(key.as_str(), "id" | "class") && has_points(value);
             self.takes_from_parent |= takes_from_parent(key, value);
+            self.see_dash(key, value);
             match key.as_str() {
                 "id" => {
                     // As in a browser, the first of two is the one that is found.
@@ -135,10 +146,13 @@ impl Drawing {
                     element.keys.push(Key::Id(value.clone()));
                 }
                 "class" => element.keys.extend(value.split_whitespace().map(|class| Key::Class(class.into()))),
-                "href" => element.href = value.trim().strip_prefix('#').map(str::to_string),
+                "href" => element.href = own_id(value),
+                // Only when there is no plain one, in whatever order they stand.
+                "xlink:href" if !attributes.iter().any(|(key, _)| key == "href") => element.href = own_id(value),
                 "d" | "points" => element.points = element.points.saturating_add(points_in(value)),
                 "style" => scan_css(value, |_, property, value| {
                     self.takes_from_parent |= takes_from_parent(property, value);
+                    self.see_dash(property, value);
                     add_references(&mut element.references, purpose(property), value);
                 }),
                 property => add_references(&mut element.references, purpose(property), value),
@@ -153,11 +167,37 @@ impl Drawing {
         at
     }
 
+    pub(super) fn add_text(&mut self, parent: usize, text: &str) {
+        // What an editor keeps in <metadata> or <title> is not drawn, and can be long.
+        let element = &mut self.elements[parent];
+        if ["text", "tspan", "textPath"].contains(&element.name) {
+            element.letters += text.chars().count() as u64;
+        }
+    }
+
+    /// Whether its dashes are so short that a line of them takes the page forever.
+    pub(super) fn has_dust(&self, width: u32, height: u32) -> bool {
+        self.finest_dash.is_some_and(|dash| dash * MAX_DASHES < f64::from(width.max(height)))
+    }
+
+    fn see_dash(&mut self, property: &str, value: &str) {
+        // A variable can carry it too.
+        if property != "stroke-dasharray" && !property.starts_with("--") {
+            return;
+        }
+        let numbers = value.split(|c: char| c.is_whitespace() || c == ',').map(|number| number.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%'));
+        let length: f64 = numbers.filter_map(|number| number.parse::<f64>().ok()).filter(|number| number.is_finite()).sum();
+        if length > 0.0 {
+            self.finest_dash = Some(self.finest_dash.map_or(length, |finest| finest.min(length)));
+        }
+    }
+
     /// The text of a `<style>`, with its CSS escapes undone.
     pub(super) fn add_css(&mut self, css: &str) {
         self.has_css_points |= has_points(css);
         scan_css(css, |blocks, property, value| {
             self.takes_from_parent |= takes_from_parent(property, value);
+            self.see_dash(property, value);
             let is_group = |block: &&String| {
                 ["@media", "@supports", "@layer", "@container", "@scope", "@starting-style"].iter().any(|group| block.to_ascii_lowercase().starts_with(group))
             };
@@ -231,7 +271,11 @@ impl<'a> Counter<'a> {
             true => element.points.max(2),
             false => 0,
         };
-        let mut total = Total { elements: 1, shapes: u64::from(is_shape), points };
+        let own = match LINES.contains(&element.name) && drawing.has_css_points {
+            true => CSS_PATH,
+            false => 1 + element.points / POINTS_PER_ELEMENT + element.letters / LETTERS_PER_ELEMENT,
+        };
+        let mut total = Total { elements: own, shapes: u64::from(is_shape), points };
         for child in &element.children {
             let child = self.total(*child)?;
             total.elements = total.elements.saturating_add(child.elements);
@@ -327,6 +371,10 @@ impl<'a> Counter<'a> {
         }
         Ok(paint)
     }
+}
+
+fn own_id(href: &str) -> Option<String> {
+    href.trim().strip_prefix('#').map(str::to_string)
 }
 
 fn takes_from_parent(property: &str, value: &str) -> bool {
