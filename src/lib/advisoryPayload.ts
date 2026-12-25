@@ -93,6 +93,44 @@ export function buildAdvisoryCgData(item: PlayoutItem, settings: AdvisorySetting
     };
 }
 
+/** The CasparCG layer of the page with the station logo (`playout/logo`). */
+export const LOGO_LAYER = 30;
+
+/** What the page of the logo reads. */
+export interface LogoCgData {
+    on_air: boolean;
+    playout_mode: string;
+    is_on_air: boolean;
+    show_station_logo: boolean;
+    tp: boolean;
+    content_type: string;
+    is_live: boolean;
+    show_tag: string;
+    styling: AdvisorySettings['cgAdvisoryConfig'];
+    customLogoSvg?: string;
+}
+
+/**
+ * The data of the two pages: the logo with its show tag (layer 30), and the
+ * badge with its texts (layer 32), told by `logo_layer` to leave the logo out.
+ */
+export function splitGraphicsData<T extends LogoCgData>(data: T) {
+    const { customLogoSvg, ...badge } = data;
+    const logo: LogoCgData = {
+        on_air: data.on_air,
+        playout_mode: data.playout_mode,
+        is_on_air: data.is_on_air,
+        show_station_logo: data.show_station_logo,
+        tp: data.tp,
+        content_type: data.content_type,
+        is_live: data.is_live,
+        show_tag: data.show_tag,
+        styling: data.styling,
+        customLogoSvg,
+    };
+    return { logo, badge: { ...badge, logo_layer: LOGO_LAYER } };
+}
+
 /**
  * Reads the custom SVGs once per set of paths. They used to be read from
  * disk on every item (one IPC per file per cut); now a path change or

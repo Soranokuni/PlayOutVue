@@ -66,7 +66,7 @@ The graphics lines (section 7) are also covered by `npx vitest run --config vite
 
 ## 2. Playing
 
-- [ ] P1 PLAY from the selected row or from the top; STOP. **[air]**
+- [ ] P1 PLAY from the selected row or from the top; STOP, which leaves only the logo. **[air]**
 - [ ] P2 Clips follow each other with no gap, with the stock engine and with our fork. **[air]**
 - [ ] P3 CUT TO LIVE in two clicks, RETURN TO RUNDOWN. **[air]**
 - [ ] P4 A failed take is held, with Retry, Skip and Live. **[air]**
@@ -130,14 +130,14 @@ The graphics lines (section 7) are also covered by `npx vitest run --config vite
 
 ## 7. Graphics on air
 
-- [ ] G1 Rating, explanation, warnings, ΤΠ and tag appear by themselves with their row, on layer 32. **[air]**
+- [ ] G1 Rating, explanation, warnings and ΤΠ appear by themselves with their row, on layer 32, and the tag beside the logo, on layer 30. **[air]**
 - [ ] G2 Order: badge, explanation beside it for the first hold, warning in the same place for the second hold, then the badge alone to the end. **[air]**
 - [ ] G3 Both holds are 30 s and can be set from 1 to 60 s.
-- [ ] G4 The logo is always on, also when nothing plays. **[air]**
+- [ ] G4 The logo is always on, also when nothing plays and after a STOP (then without its tag). **[air]**
 - [ ] G5 The show tag enters dot → line → text, changes and leaves with its own movement. Live comes before type, type before ΤΠ. Spot, promo and jingle run without a tag unless switched on. **[air]**
-- [ ] G6 The next row updates the same graphic; the logo does not blink. **[air]**
+- [ ] G6 The next row updates the same graphics; the logo does not blink. After an upgrade, Deploy templates and the next STOP give the logo its own layer. **[air]**
 - [ ] G7 Crawl on layer 33: start, stop, change the text on air. **[air]**
-- [ ] G8 With `Keep the station ID bug on air` off, Stop also clears layer 30.
+- [ ] G8 With `Keep the station ID bug on air` off, Stop also takes the logo off (layer 30).
 
 ## 8. CG Studio
 

@@ -10,9 +10,9 @@
 //! |------:|----------------------|-----------------|----------------------------|
 //! | 10    | Program video        | FFmpeg/decoder  | Per item (PLAY/CLEAR)      |
 //! | 20    | Live input (DeckLink)| DeckLink        | Per live item              |
-//! | 30    | Station logo (brand) | Image (PNG/SVG) | Always-on; survives advance |
+//! | 30    | Station logo and show tag | CG template `playout/logo`, or an image | Always-on; survives advance and STOP |
 //! | 31    | Age rating badge     | Image           | Per item                   |
-//! | 32    | Explanation banner   | CG template     | Per item timeline (timed)  |
+//! | 32    | Rating badge and texts (and the logo, with templates before 4.0) | CG template | Per item timeline (timed)  |
 //! | 33    | On-demand crawl      | CG template     | User-toggled, live UPDATE  |
 //! | 34    | TP (product placement) badge | Image   | Per item                   |
 //! | 35    | Station ID (reserved for future animated ID sting; currently same image as 30) | reserved | — |

@@ -15,11 +15,12 @@ const targets = TARGETS as Record<string, { outputs: string[]; shell: string; mo
 describe('CG advisory: build output', () => {
     const srcDir = path.resolve(__dirname, '../../../templates-src/advisory');
 
-    it('writes the two pages under the names that Rust and CasparCG use', () => {
+    it('writes the pages under the names that Rust and CasparCG use', () => {
         const names = Object.values(targets).flatMap((t) => t.outputs.map((o) => path.relative(path.resolve(__dirname, '../../..'), o).replaceAll('\\', '/')));
         expect(names.sort()).toEqual([
             'public/templates/playout/advisory.html',
             'public/templates/playout/advisory_studio.html',
+            'public/templates/playout/logo.html',
             'src/assets/templates/playout/advisory.html',
         ]);
     });

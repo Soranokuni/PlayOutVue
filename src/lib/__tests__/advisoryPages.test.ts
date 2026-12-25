@@ -5,8 +5,9 @@ import * as fs from 'fs';
 import * as path from 'path';
 
 /**
- * The two pages that come out of templates-src/advisory: advisory.html, which
- * CasparCG loads, and advisory_studio.html, the CG Studio. They share their
+ * The pages that come out of templates-src/advisory: advisory.html and
+ * logo.html, which CasparCG loads on layers 32 and 30, and
+ * advisory_studio.html, the CG Studio. They share their
  * parts, so moving a function to the wrong side breaks one of them only when
  * it is called: on air, that is at the moment of a row. These tests read the
  * finished pages and find it here.
@@ -15,6 +16,7 @@ import * as path from 'path';
 const root = path.resolve(__dirname, '../../..');
 const page = (file: string) => fs.readFileSync(path.join(root, 'public/templates/playout', file), 'utf-8');
 const onAir = page('advisory.html');
+const logo = page('logo.html');
 const studio = page('advisory_studio.html');
 /** The page's own script; the first inline one only decides the mode. */
 const scripts = (html: string) => Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/g), (m) => m[1]!);
@@ -46,19 +48,24 @@ describe('the advisory pages', () => {
     it('say which one they are, which is how a deploy tells them apart', () => {
         const mark = (html: string) => Array.from(markup(html).querySelectorAll('meta[name="aether-template"]'), (m) => m.getAttribute('content'));
         expect(mark(onAir)).toEqual(['advisory-onair']);
+        expect(mark(logo)).toEqual(['logo-onair']);
         expect(mark(studio)).toEqual(['advisory-studio']);
-        // Rust looks for the exact text.
-        expect(onAir).toContain('<meta name="aether-template" content="advisory-onair">');
+        // Rust looks for the exact text, in the first few KB.
+        expect(onAir.slice(0, 1000)).toContain('<meta name="aether-template" content="advisory-onair" data-logo-layer="30">');
+        expect(logo.slice(0, 1000)).toContain('<meta name="aether-template" content="logo-onair">');
+        expect(studio).not.toContain('data-logo-layer');
         expect(studio).toContain('<meta name="aether-template" content="advisory-studio">');
     });
 
     it('have no name that nothing defines', () => {
         // Only the Studio has a timeline bar; core asks before it calls it.
-        const calls = onAir.split('\n').filter((line) => line.includes('renderTimelineBar'));
-        expect(calls.length).toBeGreaterThan(0);
-        for (const line of calls) expect(line).toMatch(/if \(typeof renderTimelineBar === 'function'\) renderTimelineBar\(\);/);
+        for (const html of [onAir, logo]) {
+            const calls = html.split('\n').filter((line) => line.includes('renderTimelineBar'));
+            expect(calls.length).toBeGreaterThan(0);
+            for (const line of calls) expect(line).toMatch(/if \(typeof renderTimelineBar === 'function'\) renderTimelineBar\(\);/);
 
-        for (const code of scripts(onAir)) expect(lint(code, { 'no-undef': 'error' }, undefined, [...BROWSER, 'renderTimelineBar'])).toEqual([]);
+            for (const code of scripts(html)) expect(lint(code, { 'no-undef': 'error' }, undefined, [...BROWSER, 'renderTimelineBar'])).toEqual([]);
+        }
         const [mode, main] = scripts(studio);
         expect(lint(mode!, { 'no-undef': 'error' })).toEqual([]);
         const called = handlers(studio);
@@ -123,11 +130,15 @@ function unguardedElements(html: string, code: string): string[] {
     return lint(code, { 'page/elements': 'error' }, { page: { rules: { elements: rule } } } as any);
 }
 
-describe('the page CasparCG loads', () => {
+describe.each([
+    { name: 'advisory.html', html: onAir, stages: ['station-logo-stage', 'advisory-stage'], limit: 267_000 },
+    { name: 'logo.html', html: logo, stages: ['station-logo-stage'], limit: 235_000 },
+])('the page CasparCG loads: $name', ({ name, html: onAir, stages, limit }) => {
     const [, main] = scripts(onAir);
 
     it('has every element its code uses without looking', () => {
         expect(unguardedElements(onAir, main!)).toEqual([]);
+        if (name !== 'advisory.html') return;
 
         // The check itself: each of these is on air a row that is not drawn.
         const bad = [
@@ -166,9 +177,9 @@ describe('the page CasparCG loads', () => {
 
     it('draws the stages of the Studio, from the same source', () => {
         const [air, full] = [markup(onAir), markup(studio)];
-        for (const id of ['station-logo-stage', 'advisory-stage'])
+        for (const id of stages)
             expect(air.getElementById(id)!.outerHTML).toBe(full.getElementById(id)!.outerHTML);
-        expect(Array.from(air.getElementById('broadcast-canvas')!.children, (el) => el.id)).toEqual(['station-logo-stage', 'advisory-stage']);
+        expect(Array.from(air.getElementById('broadcast-canvas')!.children, (el) => el.id)).toEqual(stages);
         expect(air.body.children).toHaveLength(3);
     });
 
@@ -187,7 +198,7 @@ describe('the page CasparCG loads', () => {
 
     it('carries no editor', () => {
         // It was 478 KB with the Studio in it. CasparCG reads it again at every CG ADD.
-        expect(Buffer.byteLength(onAir)).toBeLessThan(267_000);
+        expect(Buffer.byteLength(onAir)).toBeLessThan(limit);
 
         // What an editor function does on air, if core calls it: nothing (onair/hooks.js).
         const hooks = ['recordAction', 'updateLivePreviewString'];
@@ -214,7 +225,8 @@ describe('the page CasparCG loads', () => {
                 { ...engine, location: { search, hash, replace: (to: string) => went.push(to) } },
                 { documentElement: { classList: classes } },
             );
-            expect([...classes]).toEqual(['on-air']);
+            // Nothing shows in the engine until the first row; a browser shows the page at once.
+            expect([...classes]).toEqual(Object.keys(engine).length ? ['on-air', 'waiting'] : ['on-air']);
             return went;
         };
         expect(open('advisory.html')).toEqual([]);

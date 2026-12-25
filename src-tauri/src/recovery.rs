@@ -113,6 +113,8 @@ pub struct OnAirContext {
 pub struct GraphicsContext {
     pub advisory_on_air: bool,
     pub advisory_item: Option<serde_json::Value>,
+    /// The logo has a layer of its own since 4.0. 3.x neither writes nor reads this.
+    pub logo_on_air: bool,
     pub crawl_active: bool,
     pub crawl_text: String,
 }
@@ -895,5 +897,9 @@ mod tests {
         let context: CheckpointContext = serde_json::from_str(r#"{"onAir":null,"graphics":{"advisoryOnAir":true}}"#).unwrap();
         assert!(context.on_air.is_none());
         assert!(context.graphics.advisory_on_air);
+        assert!(!context.graphics.logo_on_air);
+        let context: CheckpointContext = serde_json::from_str(r#"{"onAir":null,"graphics":{"logoOnAir":true}}"#).unwrap();
+        assert!(context.graphics.logo_on_air);
+        assert!(serde_json::to_string(&context).unwrap().contains(r#""logoOnAir":true"#));
     }
 }

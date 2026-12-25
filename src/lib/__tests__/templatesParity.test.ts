@@ -11,7 +11,7 @@ function sliceFunction(content: string, declaration: string): string {
 }
 
 describe('Broadcast Templates Parity Verification', () => {
-    const pages = [['advisory.html'], ['advisory_studio.html']];
+    const pages = [['advisory.html'], ['logo.html'], ['advisory_studio.html']];
     const pageContent = (file: string) => fs.readFileSync(path.resolve(__dirname, '../../../public/templates/playout', file), 'utf-8');
 
     const publicPath = path.resolve(__dirname, '../../../public/templates/playout/advisory.html');

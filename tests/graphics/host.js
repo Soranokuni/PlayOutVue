@@ -66,7 +66,8 @@ function update(name, payloads) {
   move(side, side.now)
 }
 
-const stop = (name) => sides[name].layers.forEach((layer) => layer.win.stop?.())
+/** CG STOP, on the layers of one page or on all of them. */
+const stop = (name, page = '') => sides[name].layers.filter((layer) => layer.win.location.pathname.endsWith(page)).forEach((layer) => layer.win.stop?.())
 const seek = (name, t) => move(sides[name], sides[name].zero + t)
 
 function show(name) {

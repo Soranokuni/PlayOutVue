@@ -430,15 +430,16 @@
     function flipStagePositions() {
       const advStage = document.getElementById('advisory-stage');
       const logoStage = document.getElementById('station-logo-stage');
-      if (!advStage || !logoStage) return;
+      // The page of the logo has no advisory stage.
+      if (!logoStage) return;
 
       if (currentLayoutOrientation === 'default') {
         currentLayoutOrientation = 'flipped';
-        advStage.className = 'anchor-top-left canvas-draggable';
+        if (advStage) advStage.className = 'anchor-top-left canvas-draggable';
         logoStage.className = 'station-stage anchor-top-right canvas-draggable';
       } else {
         currentLayoutOrientation = 'default';
-        advStage.className = 'anchor-top-right canvas-draggable';
+        if (advStage) advStage.className = 'anchor-top-right canvas-draggable';
         logoStage.className = 'station-stage anchor-top-left canvas-draggable';
       }
       const subInput = document.getElementById('txt-logo-subtitle');

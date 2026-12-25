@@ -1,13 +1,15 @@
     // =========================================================================
-    // CASPARCG AMCP LAYER 32 RUNTIME CONTRACT
+    // CASPARCG AMCP RUNTIME CONTRACT (LAYER 32, AND 30 FOR THE LOGO)
     // =========================================================================
     window.play = function() {
+      showPage();
       if (masterTL) masterTL.play(0);
     };
 
     window.stop = function() {
       if (masterTL) masterTL.pause();
-      gsap.to('#advisory-stage', {
+      // The page of the logo has no advisory stage: there the logo leaves.
+      gsap.to(document.getElementById('advisory-stage') || '#station-logo-stage', {
         opacity: 0,
         scale: 0.85,
         duration: 0.4,
@@ -18,22 +20,47 @@
       });
     };
 
+    /** In the engine nothing shows before the first row (onair/mode.js). */
+    function showPage() {
+      document.documentElement.classList.remove('waiting');
+    }
+
     // Counters for the on-air guard test (advisoryOnAir.test.ts). Only ever
     // created by a harness that sets window.__cgDebug = { ... } before load;
     // nothing in the template turns it on.
     window.update = function(data) {
+      let goesOn = false;
       beginDeferredRender();
       try {
-        updateOnAir(data);
+        goesOn = updateOnAir(data);
       } finally {
         // Flush whatever the helpers asked for as exactly one build.
-        pendingTimelineBuild = true;
+        pendingTimelineBuild = !goesOn;
         endDeferredRender();
+        showPage();
       }
       if (window.__cgDebug) window.__cgDebug.updates++;
-      window.play();
+      if (!goesOn) window.play();
     };
 
+    /** The data of the last update that had a `row`, without what only the tag needs. */
+    let lastRowData = '';
+
+    /**
+     * Whether this is the row that is on screen, sent again with nothing new for
+     * the badge and its texts while they are still moving through their holds.
+     * PlayOut sends `row` with what it repeats to be safe; the button that shows
+     * the advisory again sends none.
+     */
+    function isSameRowAgain(parsed) {
+      const { is_live, show_tag, content_type, subtitle, ...rest } = parsed;
+      const rowData = parsed.row ? JSON.stringify(rest) : '';
+      const same = rowData !== '' && rowData === lastRowData;
+      lastRowData = rowData;
+      return same && !!masterTL && !masterTL.paused() && masterTL.totalProgress() < 1;
+    }
+
+    /** @returns whether the timeline that runs is still the right one. */
     function updateOnAir(data) {
       document.documentElement.classList.add('on-air');
       document.body.classList.add('on-air');
@@ -44,6 +71,12 @@
         try { parsed = JSON.parse(data); } catch(e) { parsed = {}; }
       }
       if (parsed) {
+        // Before anything is measured: a hidden logo has no size.
+        logoIsElsewhere = Number(parsed.logo_layer) === 30 && !!document.getElementById('advisory-stage');
+        if (parsed.show_station_logo !== undefined) currentConfig.show_station_logo = !!parsed.show_station_logo;
+        showLogoStage();
+        if (logoIsElsewhere) clearStationSubtitle();
+
         if (parsed.rating !== undefined) {
           currentConfig.rating = parsed.rating;
           if (!parsed.custom_text && !parsed.warning_text) {
@@ -57,7 +90,6 @@
         if (parsed.hold_time !== undefined) currentConfig.hold_time = parseFloat(parsed.hold_time) || 30.0;
         if (parsed.warning_hold_time !== undefined) currentConfig.warning_hold_time = parseFloat(parsed.warning_hold_time) || 30.0;
         if (parsed.show_explanation !== undefined) currentConfig.show_explanation = !!parsed.show_explanation;
-        if (parsed.show_station_logo !== undefined) currentConfig.show_station_logo = !!parsed.show_station_logo;
 
         // Custom Station Logo SVG override. Audit T2-7: the markup comes
         // from an arbitrary file on disk (read_svg_file); sanitise it before
@@ -82,8 +114,6 @@
         if (parsed.customLogos && typeof parsed.customLogos === 'object') {
           currentConfig.customLogos = parsed.customLogos;
         }
-        applyCustomRatingBadge(currentConfig.rating);
-
         // Broadcast Show Tag handling & dismissal
         let tagKey = null;
         if (parsed.is_live || parsed.show_tag === 'live') tagKey = 'live';
@@ -108,10 +138,14 @@
           applyShowTagPreset('none', '');
         }
 
+        if (isSameRowAgain(parsed)) return true;
+
+        applyCustomRatingBadge(currentConfig.rating);
         if (parsed.styling) {
           applyStylingVariables(parsed.styling);
         }
       }
+      return false;
     }
 
     /**
@@ -242,6 +276,12 @@
         logoStage.style.setProperty('right', 'auto', 'important');
         logoStage.style.setProperty('bottom', 'auto', 'important');
       }
+
+      // The badge goes to its corner. A change of orientation writes a class of its
+      // own, and only when it changes: the first row of a flipped look had its
+      // badge under the logo until the next one.
+      const advStage = document.getElementById('advisory-stage');
+      if (advStage) advStage.className = `anchor-${stateGet('layout.anchor')} canvas-draggable`;
 
       // The badge stencil's font size follows the badge font size control.
       const badgeFont = stateGet('badge.fontSize');

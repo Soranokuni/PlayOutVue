@@ -329,7 +329,8 @@ describe('fork mode playout', () => {
             engineCut();
             await casparPlayoutService.stop();
             await settle();
-            expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => /cg_(add|update)/.test(cmd))).toEqual([]);
+            // The station logo stays (`none`, no tag); the row is not drawn again.
+            expect(vi.mocked(invoke).mock.calls.filter(([cmd, args]: any) => args?.data?.rating !== 'none' && /cg_(add|update)/.test(cmd))).toEqual([]);
         } finally {
             clock.mockRestore();
         }
@@ -388,7 +389,7 @@ describe('fork mode playout', () => {
             expect(drawn.map((call) => call[1].data.rating)).toEqual(['16']);
         });
 
-        it('a STOP while the template is loaded again keeps the graphics off', async () => {
+        it('a STOP while the template is loaded again keeps the rating off', async () => {
             await startOn(rated());
             let stopping: Promise<unknown> | undefined;
             let clears = 0;
@@ -397,10 +398,11 @@ describe('fork mode playout', () => {
             await stopping;
             await settle();
             restore();
-            expect(onScreen).toEqual([]);
+            // Only the bare logo is drawn after a STOP.
+            expect([...new Set(onScreen)]).toEqual(['none']);
         });
 
-        it('a STOP meanwhile keeps the graphics off', async () => {
+        it('a STOP meanwhile keeps the rating off', async () => {
             const items = rated();
             await startOn(items);
             let stopping: Promise<unknown> | undefined;
@@ -409,7 +411,8 @@ describe('fork mode playout', () => {
             await stopping;
             await settle();
             restore();
-            expect(onScreen).toEqual([]);
+            // Only the bare logo is drawn after a STOP.
+            expect([...new Set(onScreen)]).toEqual(['none']);
         });
     });
 
@@ -631,17 +634,20 @@ describe('fork mode playout', () => {
         expect(fallbackHealth.rundownFinished).toBe(false);
     });
 
-    // The station's logo is to stay when nothing plays. Today it is drawn by the advisory
-    // template, so STOP takes it off with the badge. A2 gives it a layer of its own: then
-    // STOP must leave that layer alone, and this test changes with it.
-    it('KNOWN, for A2: STOP clears the advisory layer, and the station logo with it', async () => {
-        await startOn([item('a')]);
+    // An older template on layer 32 draws the logo too: it stays there without the row
+    // (graphicsLayers.test.ts has the logo on a layer of its own).
+    it('STOP takes the rating off and leaves the station logo', async () => {
+        await startOn([item('a', { complianceRating: '16', content_type: 'movie' })]);
         vi.mocked(invoke).mockClear();
         await casparPlayoutService.stop();
 
-        const cleared = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'caspar_clear_layer').map(([, args]: any) => args.layer);
-        expect(cleared).toContain(32);
+        const calls = vi.mocked(invoke).mock.calls as any[];
+        const cleared = calls.filter(([cmd]) => cmd === 'caspar_clear_layer').map(([, args]) => args.layer);
         expect(cleared).not.toContain(30);
+        expect(cleared).not.toContain(32);
+        const drawn = calls.filter(([cmd]) => /cg_(add|update)/.test(cmd));
+        expect(drawn).toHaveLength(1);
+        expect(drawn[0][1]).toMatchObject({ layer: 32, data: { rating: 'none', show_tag: 'none', show_station_logo: true } });
     });
 
     // It cleared the crawl from the air but kept it as active: the button said CRAWL ON AIR,

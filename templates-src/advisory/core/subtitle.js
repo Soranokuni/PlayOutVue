@@ -4,6 +4,28 @@
     let currentSubtitleTagText = '';
     let currentSubtitleTagKey = 'none';
     let subtitleAnimationTimeline = null;
+    let subtitleIsLeaving = false;
+
+    /** No tag, at once: what is left when its dismissal has ended. */
+    function clearStationSubtitle() {
+      const tagEl = document.getElementById('station-subtitle-tag');
+      const subIconEl = document.getElementById('station-subtitle-icon');
+      const subLabelEl = document.getElementById('station-subtitle-label');
+      if (subtitleAnimationTimeline) subtitleAnimationTimeline.kill();
+      subtitleIsLeaving = false;
+      currentSubtitleTagText = '';
+      currentSubtitleTagKey = 'none';
+      if (tagEl) {
+        tagEl.classList.remove('visible');
+        tagEl.style.visibility = 'hidden';
+      }
+      if (subIconEl) subIconEl.innerHTML = '';
+      if (subLabelEl) {
+        subLabelEl.textContent = '';
+        subLabelEl.style.maxWidth = '';
+        subLabelEl.style.fontSize = '14.5px';
+      }
+    }
 
     function fitStationSubtitleText() {
       const labelEl = document.getElementById('station-subtitle-label');
@@ -36,6 +58,8 @@
     }
 
     function renderStationSubtitle(tagKey, explicitText) {
+      // The page of the logo draws the tag.
+      if (logoIsElsewhere) return;
       if (window.__cgDebug) window.__cgDebug.subtitleRenders++;
       const tagEl = document.getElementById('station-subtitle-tag');
       const dotEl = document.getElementById('station-subtitle-dot');
@@ -51,29 +75,25 @@
       const isFlipped = document.getElementById('station-logo-stage')?.classList.contains('anchor-top-right') ||
                         document.getElementById('station-logo-stage')?.classList.contains('anchor-bottom-right');
 
+      const isDismissal = !text || tagKey === 'none';
+      // Asked to leave while it is leaving: it goes on. Two rows without a tag in
+      // a row used to start the movement again.
+      if (isDismissal && subtitleIsLeaving) return;
+
       if (subtitleAnimationTimeline) {
         subtitleAnimationTimeline.kill();
       }
+      subtitleIsLeaving = false;
 
       // 1. Untagged Media / Dismissal (Slide to '|' then '|' disappears)
-      if (!text || tagKey === 'none') {
+      if (isDismissal) {
         const isCurrentlyActive = tagEl.classList.contains('visible') ||
                                   currentSubtitleTagText !== '' ||
                                   (subLabelEl && subLabelEl.textContent && subLabelEl.textContent.trim() !== '');
 
         if (isCurrentlyActive) {
-          subtitleAnimationTimeline = gsap.timeline({
-            onComplete: () => {
-              tagEl.classList.remove('visible');
-              tagEl.style.visibility = 'hidden';
-              currentSubtitleTagText = '';
-              currentSubtitleTagKey = 'none';
-              subIconEl.innerHTML = '';
-              subLabelEl.textContent = '';
-              subLabelEl.style.maxWidth = '';
-              subLabelEl.style.fontSize = '14.5px';
-            }
-          });
+          subtitleIsLeaving = true;
+          subtitleAnimationTimeline = gsap.timeline({ onComplete: clearStationSubtitle });
           subtitleAnimationTimeline
             // Step 1: Tag text slides horizontally into the "|" line
             .to(textEl, {
@@ -97,14 +117,7 @@
               ease: 'power2.in'
             }, '-=0.05');
         } else {
-          tagEl.classList.remove('visible');
-          tagEl.style.visibility = 'hidden';
-          currentSubtitleTagText = '';
-          currentSubtitleTagKey = 'none';
-          subIconEl.innerHTML = '';
-          subLabelEl.textContent = '';
-          subLabelEl.style.maxWidth = '';
-          subLabelEl.style.fontSize = '14.5px';
+          clearStationSubtitle();
         }
         updateLivePreviewString();
         return;
