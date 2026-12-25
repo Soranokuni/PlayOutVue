@@ -668,6 +668,12 @@ fn has_gone(_pid: u32) -> bool {
     true
 }
 
+/// Gone, or its id belongs to another program since. An engine that still runs has not left: it can
+/// have closed its port on a `KILL` and be on its way out.
+fn has_left(pid: u32, is_engine: impl Fn(u32) -> bool) -> bool {
+    has_gone(pid) || (is_process_alive_by_pid(pid) && !is_engine(pid))
+}
+
 /// An engine that starts while the last one still holds the CEF cache runs without any graphics.
 async fn wait_until_gone(pid: u32, limit: Duration, has_gone: impl Fn(u32) -> bool) -> bool {
     let since = Instant::now();
@@ -1025,8 +1031,7 @@ impl CasparProcessSupervisor {
         let _one_at_a_time = self.starting.lock().await;
         let leaving = self.inner.lock().await.leaving;
         if let Some(pid) = leaving {
-            // One that runs is another program that got the same id since.
-            wait_until_gone(pid, LEAVE_LIMIT, |pid| has_gone(pid) || is_process_alive_by_pid(pid)).await;
+            wait_until_gone(pid, LEAVE_LIMIT, |pid| has_left(pid, |pid| is_casparcg_pid(&pid))).await;
             self.inner.lock().await.leaving = None;
         }
         // An operator Stop during the wait wins.
@@ -2025,11 +2030,14 @@ mod tests {
             .unwrap();
         let pid = child.id();
         assert!(!has_gone(pid));
+        assert!(!has_left(pid, |_| true), "an engine that still closes");
+        assert!(has_left(pid, |_| false), "another program with the same id");
         // A debugger that does not answer keeps its last thread, as a slow driver does.
         assert_ne!(unsafe { DebugActiveProcess(pid) }, 0, "{}", std::io::Error::last_os_error());
         child.kill().unwrap();
         assert!(!is_process_alive_by_pid(pid));
         assert!(!has_gone(pid));
+        assert!(!has_left(pid, |_| false), "Windows may not give the name of one that ended");
 
         assert_ne!(unsafe { DebugActiveProcessStop(pid) }, 0);
         child.wait().unwrap();
