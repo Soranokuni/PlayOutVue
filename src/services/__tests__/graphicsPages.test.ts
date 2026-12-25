@@ -1705,7 +1705,7 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         await timedStop(2000);
         expect(logos()).toEqual([1]);
         expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
-        expect(drawnLogo()).toBe('<svg id="first.svg"/>');
+        expect(drawnLogo()).toBe('<svg>first.svg</svg>');
     });
 
     it.each(['new', 'old'] as const)('a take right behind the STOP: its clip is not cleared (%s files)', async (files) => {
