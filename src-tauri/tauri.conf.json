@@ -25,7 +25,8 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' tauri: ipc:; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: tauri: http://127.0.0.1:* http://localhost:*; media-src 'self' blob: tauri: http://127.0.0.1:* http://localhost:*; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*; frame-ancestors 'none'; base-uri 'self'; form-action 'none'; object-src 'none';"
+      "csp": "default-src 'self' tauri: ipc:; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: tauri:; media-src 'self' blob: tauri: http://127.0.0.1:* http://localhost:*; connect-src 'self' ipc: http://ipc.localhost; frame-ancestors 'none'; base-uri 'self'; form-action 'none'; object-src 'none';",
+      "devCsp": "default-src 'self' tauri: ipc:; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: tauri:; media-src 'self' blob: tauri: http://127.0.0.1:* http://localhost:*; connect-src 'self' ws://localhost:5173 ipc: http://ipc.localhost; frame-ancestors 'none'; base-uri 'self'; form-action 'none'; object-src 'none';"
     }
   },
   "bundle": {
