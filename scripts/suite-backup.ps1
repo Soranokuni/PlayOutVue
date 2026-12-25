@@ -4,7 +4,8 @@
   Copies everything the suite needs to run as it does now: settings, rundowns, databases,
   sidecars, casparcg.config and templates. Not the video files.
 .DESCRIPTION
-  API keys and tokens never enter the copy. suite-restore.ps1 keeps the ones already on the PC.
+  API keys and tokens never enter the copy, also not the ones Aether 4 keeps in Windows Credential
+  Manager. suite-restore.ps1 keeps the ones already on the PC.
   Close Aether first. The transcoder may keep running: its database is then copied through its
   own backup call. Reads only, apart from the new folder in -Destination.
   The copy holds station data: keep it on the PC or the station's disks, never in a repository.
@@ -46,6 +47,7 @@ try {
     if (-not $items.ContainsKey('settings')) { throw 'The WebView storage holds no Aether settings. Nothing was backed up.' }
     $lines = foreach ($k in $items.Keys) { '  {0}: {1}' -f (ConvertTo-JsonString $k), (ConvertTo-JsonString (Hide-JsonSecrets $items[$k] "localStorage '$k'" $removed)) }
     Write-Utf8 (Join-Path $target 'aether\localstorage.json') ("{`n" + ($lines -join ",`n") + "`n}`n")
+    foreach ($k in $SecretJsonKeys) { if (Test-SavedKey $paths.aetherIdentifier $k) { [void]$removed.Add("$k in Windows Credential Manager") } }
 
     # --- CasparCG ---------------------------------------------------------------------------
     if (-not $SkipCaspar) {

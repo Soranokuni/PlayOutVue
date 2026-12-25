@@ -155,8 +155,10 @@ CG Studio can generate style variants with Claude. Configure it in **Settings â€
 API key (empty = off), model, effort and an advisory monthly cap (not enforced). Calls go from the Aether backend
 to `https://api.anthropic.com`; the key never reaches CasparCG or the browser.
 
-> The API key and the PlayoutTranscode token are stored in plain text in `runtime_config.json` and in the
-> WebView storage of the Windows user. Protect the user profile accordingly.
+> The API key and the PlayoutTranscode token are kept in **Windows Credential Manager** of the Windows user
+> (`com.playout.client/aiApiKey`, `com.playout.client/ingestorApiToken`), not in Aether's files. Settings shows
+> only whether a key is saved. An upgrade from 3.x moves them at the first start. If Windows refuses, Aether says
+> so, keeps the old copy and tries again at the next start.
 
 ---
 
@@ -212,8 +214,11 @@ AMCP verbs; `KILL`, `RESTART` and similar are blocked.
 | Written into the media root | `__sota_caspar\` (aliases for non-ASCII paths), `.playout_media_index.json`, `playout\emergency.png` |
 | CasparCG config backups | `casparcg.<unixsecs>.config.bak`, `casparcg.config.bak-YYYYMMDD-HHMMSS` |
 
-**Backup**: save each playlist to a `.plx` file and copy `%APPDATA%\com.playout.client\` together with the
-CasparCG config. Rundowns live in WebView storage, so also export them before reinstalling Windows or changing user.
+**Backup**: close Aether and run `scripts\suite-backup.ps1 -Destination <folder>`. It copies the settings, the
+rundowns, the databases, the CasparCG config and the templates, without the API key and the token.
+`suite-restore.ps1` puts them back; with `-Plan` it only shows what it would do. Do not copy
+`%APPDATA%\com.playout.client\` by hand: the folder of a 3.x version holds the two keys in plain text.
+On another PC, or for another Windows user, type the two keys again.
 
 ---
 

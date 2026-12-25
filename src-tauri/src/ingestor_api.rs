@@ -3,7 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Runtime, State, Manager};
 
-use crate::runtime_settings::{get_ingestor_api_base_url, get_ingestor_api_token};
+use crate::runtime_settings::get_ingestor_api_base_url;
+use crate::secrets::Secret;
 
 const REQUEST_TIMEOUT_SECS: u64 = 5;
 /// TRIM-CONTRACT-AUDIT C-16: purge and empty-bin can take up to 30 s on the
@@ -578,7 +579,7 @@ impl IngestorClient {
         Ok(Self {
             client: build_client()?,
             base_url,
-            token: get_ingestor_api_token(app),
+            token: crate::secrets::get(app, Secret::IngestorApiToken),
         })
     }
 

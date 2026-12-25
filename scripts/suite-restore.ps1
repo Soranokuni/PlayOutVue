@@ -5,7 +5,8 @@
 .DESCRIPTION
   Checks every file of the copy first, then moves the present data aside as
   *.before-restore-<time> and writes the old data in its place. Nothing is deleted. If a step
-  fails, everything goes back as it was. API keys and tokens already on this PC are kept.
+  fails, everything goes back as it was. API keys and tokens already on this PC are kept. When the
+  copy is of Aether 3.x, it says which keys to type again there.
   Close Aether and CasparCG, and stop the transcoder, before you run it.
 .EXAMPLE
   .\suite-restore.ps1 -Backup C:\AetherBaseline\baseline-2026-12\data\suite-20261224-230000 -Plan
@@ -111,7 +112,17 @@ try {
         [Aether.WebViewStorage]::Write($paths.webStorage, $AetherOrigin, $items)
         $check = [Aether.WebViewStorage]::Read($paths.webStorage, $AetherOrigin)
         foreach ($k in $items.Keys) { if ($check[$k] -cne $items[$k]) { throw "Aether's '$k' did not come back intact." } }
-        foreach ($k in $SecretJsonKeys) { if (-not $keep[$k] -and (@($manifest.removedSecrets) -match "^$k ").Count) { Write-Warning "Type this key again in Aether's Settings: $k" } }
+
+        # Credential Manager is not touched, so Aether 4 still has its keys. Aether 3.x looks only in
+        # the files, and a copy it made has no "modules" in its settings.
+        $copyIsOf3 = (Test-Path -LiteralPath $src) -and (Read-Utf8 $src) -notmatch '"modules"\s*:'
+        $retype = @()
+        foreach ($k in $SecretJsonKeys) {
+            if ($keep[$k]) { continue }
+            if (Test-SavedKey $paths.aetherIdentifier $k) { if ($copyIsOf3) { $retype += $k } }
+            elseif ((@($manifest.removedSecrets) -match "^$k ").Count) { Write-Warning "Type this key again in Aether's Settings: $k" }
+        }
+        if ($retype.Count) { Write-Warning "This copy is of Aether 3.x, which cannot read Windows Credential Manager. If you go back to 3.x, type these again in its Settings: $($retype -join ', '). Aether 4 finds them by itself." }
     }
     if ($do -contains 'caspar') {
         Move-Aside $paths.casparConfig

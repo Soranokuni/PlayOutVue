@@ -3,16 +3,20 @@ use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, Runtime, State};
 
+use crate::secrets::Secret;
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RuntimeSettings {
     pub debug_enabled: bool,
     pub ffmpeg_bin_path: String,
     pub ingestor_api_base_url: String,
-    /// PlayoutTranscode `server.api_token`. Empty means the service runs
-    /// unauthenticated (its default). Sent as `X-Api-Token` on every Ingestor
-    /// call; never written to any log.
-    pub ingestor_api_token: String,
+    /// Where Aether 3.x kept its two keys. They live in `secrets.rs` now, and are only here until
+    /// they have moved there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ingestor_api_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ai_api_key: Option<String>,
     pub casparcg_executable_path: String,
     pub casparcg_config_filename: String,
     pub caspar_auto_start: bool,
@@ -26,13 +30,6 @@ pub struct RuntimeSettings {
     /// Provider for the CG Studio AI designer. An enum in all but name so
     /// others can follow; only "anthropic" is implemented.
     pub ai_provider: String,
-    /// API key for the AI designer.
-    ///
-    /// Held here rather than in cgAdvisoryConfig on purpose: the advisory
-    /// template is copied to the CasparCG host and cached by browsers, so a
-    /// key baked into it would be readable by anyone who can reach that
-    /// machine. The bridge reads it from here and never echoes it back.
-    pub ai_api_key: String,
     pub ai_model: String,
     /// Reasoning effort for a restyle. Full asset generation uses one level up.
     pub ai_effort: String,
@@ -69,7 +66,8 @@ impl Default for RuntimeSettings {
             debug_enabled: false,
             ffmpeg_bin_path: String::new(),
             ingestor_api_base_url: "http://127.0.0.1:4353".to_string(),
-            ingestor_api_token: String::new(),
+            ingestor_api_token: None,
+            ai_api_key: None,
             casparcg_executable_path: String::new(),
             casparcg_config_filename: default_casparcg_config_filename(),
             caspar_auto_start: false,
@@ -77,7 +75,6 @@ impl Default for RuntimeSettings {
             caspar_auto_relaunch_on_crash: true,
             playout_auto_restart: true,
             ai_provider: default_ai_provider(),
-            ai_api_key: String::new(),
             ai_model: default_ai_model(),
             ai_effort: default_ai_effort(),
             ai_monthly_cap_usd: 0.0,
@@ -87,18 +84,14 @@ impl Default for RuntimeSettings {
     }
 }
 
-/// `Debug` is implemented by hand so the API token can never leak through a
-/// `{:?}` in a log line or a panic message.
+/// `Debug` is implemented by hand and leaves the two keys out, so that they can never leak
+/// through a `{:?}` in a log line or a panic message.
 impl std::fmt::Debug for RuntimeSettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RuntimeSettings")
             .field("debug_enabled", &self.debug_enabled)
             .field("ffmpeg_bin_path", &self.ffmpeg_bin_path)
             .field("ingestor_api_base_url", &self.ingestor_api_base_url)
-            .field(
-                "ingestor_api_token",
-                &if self.ingestor_api_token.is_empty() { "<unset>" } else { "<redacted>" },
-            )
             .field("casparcg_executable_path", &self.casparcg_executable_path)
             .field("casparcg_config_filename", &self.casparcg_config_filename)
             .field("caspar_auto_start", &self.caspar_auto_start)
@@ -106,10 +99,6 @@ impl std::fmt::Debug for RuntimeSettings {
             .field("caspar_auto_relaunch_on_crash", &self.caspar_auto_relaunch_on_crash)
             .field("playout_auto_restart", &self.playout_auto_restart)
             .field("ai_provider", &self.ai_provider)
-            .field(
-                "ai_api_key",
-                &if self.ai_api_key.is_empty() { "<unset>" } else { "<redacted>" },
-            )
             .field("ai_model", &self.ai_model)
             .field("ai_effort", &self.ai_effort)
             .field("ai_monthly_cap_usd", &self.ai_monthly_cap_usd)
@@ -175,13 +164,24 @@ impl Default for RuntimeSettingsState {
     }
 }
 
+impl RuntimeSettings {
+    fn key_in_the_file(&mut self, secret: Secret) -> &mut Option<String> {
+        match secret {
+            Secret::IngestorApiToken => &mut self.ingestor_api_token,
+            Secret::AiApiKey => &mut self.ai_api_key,
+        }
+    }
+}
+
 impl RuntimeSettingsState {
-    fn open(path: PathBuf) -> Self {
+    pub(crate) fn open(path: PathBuf) -> Self {
         let (values, unreadable) = match read_settings(&path) {
             Ok(settings) => (settings.unwrap_or_default(), None),
             Err(reason) => {
                 log::error!("[Settings] {}", reason);
-                (RuntimeSettings::default(), Some(keep_a_copy(&path, reason)))
+                let mut settings = RuntimeSettings::default();
+                let kept = keep_a_copy(&path, reason, &mut settings);
+                (settings, Some(kept))
             }
         };
         Self { values: Mutex::new(values), path, writing: Mutex::new(0), unreadable: Mutex::new(unreadable) }
@@ -189,6 +189,32 @@ impl RuntimeSettingsState {
 
     pub fn snapshot(&self) -> RuntimeSettings {
         self.values.lock().clone()
+    }
+
+    /// The keys that Aether 3.x left in the file.
+    pub(crate) fn keys_in_the_file(&self) -> Vec<(Secret, String)> {
+        let mut settings = self.snapshot();
+        Secret::ALL
+            .into_iter()
+            .filter_map(|secret| settings.key_in_the_file(secret).take().map(|value| (secret, value)))
+            .collect()
+    }
+
+    /// Only for a key that is safe somewhere else.
+    pub(crate) fn forget_key_in_the_file(&self, secret: Secret) -> Result<(), String> {
+        if self.snapshot().key_in_the_file(secret).is_none() {
+            return Ok(());
+        }
+        self.change(|settings| {
+            *settings.key_in_the_file(secret) = None;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_from_window_for_test(&self, sent: &serde_json::Value) {
+        self.change(|settings| merge_window_settings(settings, sent)).unwrap();
     }
 
     /// Change the settings: first the file, then the memory, and neither if the file fails.
@@ -215,17 +241,17 @@ impl RuntimeSettingsState {
     fn change_locked(&self, edit: impl FnOnce(&mut RuntimeSettings) -> Result<(), String>) -> Result<RuntimeSettings, String> {
         let mut next = self.snapshot();
         edit(&mut next)?;
-        self.save_the_unreadable_file()?;
+        self.save_the_unreadable_file(&mut next)?;
         save_settings(&self.path, &next)?;
         *self.values.lock() = next.clone();
         Ok(next)
     }
 
     /// A file that could not be read is never written over before there is a copy of it.
-    fn save_the_unreadable_file(&self) -> Result<(), String> {
+    fn save_the_unreadable_file(&self, next: &mut RuntimeSettings) -> Result<(), String> {
         let mut unreadable = self.unreadable.lock();
         let Some(Unreadable::Unsaved { reason }) = unreadable.clone() else { return Ok(()) };
-        let kept = keep_a_copy(&self.path, reason);
+        let kept = keep_a_copy(&self.path, reason, next);
         let failed = matches!(kept, Unreadable::Unsaved { .. });
         *unreadable = Some(kept);
         if failed {
@@ -249,8 +275,8 @@ impl RuntimeSettingsState {
 /// Order of `apply_runtime_settings` calls.
 static APPLY_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// What the window may not write with its settings: these have a command of their own.
-const NOT_FROM_THE_WINDOW: [&str; 2] = ["profile", "modules"];
+/// What the window may not write with its settings: these have commands of their own.
+const NOT_FROM_THE_WINDOW: [&str; 4] = ["profile", "modules", "ingestorApiToken", "aiApiKey"];
 
 /// Lay the settings of the window over the current ones. What it does not send stays as it is.
 fn merge_window_settings(current: &mut RuntimeSettings, sent: &serde_json::Value) -> Result<(), String> {
@@ -263,11 +289,7 @@ fn merge_window_settings(current: &mut RuntimeSettings, sent: &serde_json::Value
             }
         }
     }
-    let mut next: RuntimeSettings =
-        serde_json::from_value(merged).map_err(|e| format!("Invalid runtime settings: {}", e))?;
-    next.ingestor_api_token = next.ingestor_api_token.trim().to_string();
-    next.ai_api_key = next.ai_api_key.trim().to_string();
-    *current = next;
+    *current = serde_json::from_value(merged).map_err(|e| format!("Invalid runtime settings: {}", e))?;
     Ok(())
 }
 
@@ -389,16 +411,6 @@ pub fn get_ingestor_api_base_url<R: Runtime>(app: &AppHandle<R>) -> String {
         .unwrap_or_else(|| RuntimeSettings::default().ingestor_api_base_url)
 }
 
-/// The configured AI designer API key, trimmed. Empty when none is set.
-///
-/// Only `ai_designer` and the bridge's `/api/ai/generate` route call this. It
-/// must never reach a log line, a response body, or `cgAdvisoryConfig`.
-pub fn get_ai_api_key<R: Runtime>(app: &AppHandle<R>) -> String {
-    app.try_state::<RuntimeSettingsState>()
-        .map(|s| s.snapshot().ai_api_key.trim().to_string())
-        .unwrap_or_default()
-}
-
 /// The configured AI designer settings, without the key.
 pub fn get_ai_config<R: Runtime>(app: &AppHandle<R>) -> (String, String, String, f64) {
     app.try_state::<RuntimeSettingsState>()
@@ -409,13 +421,6 @@ pub fn get_ai_config<R: Runtime>(app: &AppHandle<R>) -> (String, String, String,
         .unwrap_or_else(|| {
             (default_ai_provider(), default_ai_model(), default_ai_effort(), 0.0)
         })
-}
-
-/// The configured Ingestor API token, trimmed. Empty when none is set.
-pub fn get_ingestor_api_token<R: Runtime>(app: &AppHandle<R>) -> String {
-    app.try_state::<RuntimeSettingsState>()
-        .map(|s| s.snapshot().ingestor_api_token.trim().to_string())
-        .unwrap_or_default()
 }
 
 fn config_path() -> PathBuf {
@@ -452,16 +457,47 @@ fn read_settings(path: &Path) -> Result<Option<RuntimeSettings>, String> {
         .map_err(|e| format!("The settings file is damaged ({:?} error in line {}).", e.classify(), e.line()))
 }
 
-fn keep_a_copy(path: &Path, reason: String) -> Unreadable {
+/// Copy the unreadable file aside. The keys do not go into the copy, but into `settings`, from
+/// where they move to their new place.
+fn keep_a_copy(path: &Path, reason: String, settings: &mut RuntimeSettings) -> Unreadable {
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S%3f");
     let copy = path.with_file_name(format!("runtime_config.unreadable-{}.json", stamp));
-    match std::fs::copy(path, &copy) {
-        Ok(_) => Unreadable::KeptAs { reason, copy },
+    let kept = std::fs::read(path).and_then(|bytes| {
+        let (without_keys, keys) = take_keys_out(&bytes);
+        crate::atomic_fs::write_atomic(&copy, &without_keys)?;
+        Ok(keys)
+    });
+    match kept {
+        Ok(keys) => {
+            for (secret, value) in keys {
+                settings.key_in_the_file(secret).get_or_insert(value);
+            }
+            Unreadable::KeptAs { reason, copy }
+        }
         Err(error) => {
             log::error!("[Settings] No copy of the unreadable settings file: {}", error);
             Unreadable::Unsaved { reason }
         }
     }
+}
+
+/// The keys inside a file that is no longer valid JSON, and the file without them. A key that was
+/// cut off by the end of the file is removed too, but it is of no use.
+fn take_keys_out(bytes: &[u8]) -> (Vec<u8>, Vec<(Secret, String)>) {
+    static KEYS: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {
+        regex::bytes::Regex::new(r#"(?s-u)("(ingestorApiToken|aiApiKey)"\s*:\s*)("(?:[^"\\]|\\.)*("?))"#).expect("valid pattern")
+    });
+    let mut keys = Vec::new();
+    let clean = KEYS.replace_all(bytes, |found: &regex::bytes::Captures| {
+        let secret = if &found[2] == b"aiApiKey" { Secret::AiApiKey } else { Secret::IngestorApiToken };
+        if let Ok(value) = serde_json::from_slice::<String>(&found[3]) {
+            if !value.is_empty() {
+                keys.push((secret, value));
+            }
+        }
+        [&found[1], b"\"\"".as_slice()].concat()
+    });
+    (clean.into_owned(), keys)
 }
 
 fn save_settings(path: &Path, settings: &RuntimeSettings) -> Result<(), String> {
@@ -586,7 +622,7 @@ mod tests {
         let state = RuntimeSettingsState::open(path.clone());
         let settings = state.snapshot();
         assert_eq!(settings.ingestor_api_base_url, "http://10.0.0.5:4353");
-        assert_eq!(settings.ingestor_api_token, "token-1");
+        assert_eq!(settings.ingestor_api_token.as_deref(), Some("token-1"));
         assert!(settings.caspar_auto_start);
         let profile = describe_profile(&state);
         assert_eq!((profile.profile, profile.chosen, profile.problem), (Profile::Normal, false, None));
@@ -615,27 +651,28 @@ mod tests {
         assert_eq!(state.problem(), None);
         assert_eq!(state.snapshot().profile, None);
         assert!(!state.snapshot().modules.studio);
-        assert_eq!(state.snapshot().ingestor_api_token, "token-1");
+        assert_eq!(state.snapshot().ingestor_api_token.as_deref(), Some("token-1"));
     }
 
     #[test]
     fn a_damaged_file_is_kept_and_reported_before_anything_is_written() {
         let path = temp_file("damaged");
         let damaged = r#"{"debugEnabled": false, "ingestorApiToken": "secret-1", "aiEff"#;
+        let copied = damaged.replace("secret-1", "");
         std::fs::write(&path, damaged).unwrap();
         let state = RuntimeSettingsState::open(path.clone());
 
         let kept = copies(&path);
         assert_eq!(kept.len(), 1);
-        assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), damaged);
+        assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), copied);
         let problem = describe_profile(&state).problem.unwrap();
         assert!(problem.contains(&kept[0].display().to_string()), "{problem}");
         assert!(!problem.contains("secret-1"));
 
         // The window sends its settings at every start: they are saved, and the copy stays.
         state.change(|s| merge_window_settings(s, &file_of_3x())).unwrap();
-        assert_eq!(on_disk(&path)["ingestorApiToken"], "token-1");
-        assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), damaged);
+        assert_eq!(on_disk(&path)["ingestorApiBaseUrl"], "http://10.0.0.5:4353");
+        assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), copied);
         assert_eq!(copies(&path).len(), 1);
     }
 

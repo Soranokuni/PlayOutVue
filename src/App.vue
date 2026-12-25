@@ -31,6 +31,7 @@ import { vTooltip } from './lib/tooltip';
 import { applyTheme, applyUiScale } from './lib/theme';
 import { appProfile, loadAppProfile, saveAppProfile } from './services/appProfile';
 import { showToast } from './lib/toasts';
+import { SECRET_IDS, secrets, startSecrets } from './services/secrets';
 import { activePlayoutCapabilities, activePlayoutLabel, currentPlayoutTime, getActivePlayoutService, isPlayoutConnected, isPlayoutPlaying, isPlayoutLive } from './services/playout';
 import { useSettingsStore } from './stores/settings';
 import type { SettingsSection } from './lib/settingsSearch';
@@ -69,7 +70,7 @@ const ingestorStatus = useIngestorStatusStore();
 // and whenever the path or the transcoder changes.
 const mediaRoot = useMediaRootStore();
 watch(
-  () => [settings.localMediaPath, settings.ingestorApiBaseUrl, settings.ingestorApiToken],
+  () => [settings.localMediaPath, settings.ingestorApiBaseUrl, secrets.value],
   () => { void mediaRoot.refresh(); },
 );
 const openSettingsSection = (section: string) => openSettings(section as SettingsSection);
@@ -363,18 +364,13 @@ watch(
     debugEnabled: settings.debugMode,
     ffmpegBinPath: settings.ffmpegBinPath,
     ingestorApiBaseUrl: settings.ingestorApiBaseUrl,
-    ingestorApiToken: settings.ingestorApiToken,
     casparcgExecutablePath: settings.casparcgExecutablePath,
     casparcgConfigFilename: settings.casparcgConfigFilename,
     casparAutoStart: settings.casparAutoStart,
     casparKeepAliveOnExit: settings.casparKeepAliveOnExit,
     casparAutoRelaunchOnCrash: settings.casparAutoRelaunchOnCrash,
     playoutAutoRestart: settings.playoutAutoRestart,
-    // The AI designer's key reaches the Rust bridge and stops there — it is
-    // never written into the advisory template, which is copied to the
-    // CasparCG host.
     aiProvider: settings.aiProvider,
-    aiApiKey: settings.aiApiKey,
     aiModel: settings.aiModel,
     aiEffort: settings.aiEffort,
     aiMonthlyCapUsd: settings.aiMonthlyCapUsd,
@@ -412,6 +408,12 @@ const startAppProfile = async () => {
   }
   // Written down as the choice, so that it is said once.
   await saveAppProfile({ profile }).catch((error) => console.warn('[Profile] Could not save the profile:', error));
+};
+
+const startKeys = async () => {
+  await startSecrets().catch((error) => console.warn('[Secrets] Could not ask for the keys:', error));
+  const problem = SECRET_IDS.map((id) => secrets.value[id].problem).find(Boolean);
+  if (problem) showToast('A key is not in Windows Credential Manager.', 'error', { detail: problem, timeoutMs: 20000 });
 };
 
 const toggleProductInfo = () => {
@@ -856,6 +858,7 @@ onMounted(async () => {
   window.addEventListener('playout:open-inspector', handleInspectorOpenEvent);
   startControlBarObserver();
   void startAppProfile();
+  void startKeys();
   mediaRoot.start();
   startFallbackMonitor();
   lookAhead.start();
