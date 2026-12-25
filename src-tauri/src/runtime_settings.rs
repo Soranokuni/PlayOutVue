@@ -11,6 +11,9 @@ pub struct RuntimeSettings {
     pub debug_enabled: bool,
     pub ffmpeg_bin_path: String,
     pub ingestor_api_base_url: String,
+    /// *Local media path*: the preview server reads only from the media folders.
+    #[serde(default)]
+    pub local_media_path: String,
     /// Where Aether 3.x kept its two keys. They live in `secrets.rs` now, and are only here until
     /// they have moved there.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -66,6 +69,7 @@ impl Default for RuntimeSettings {
             debug_enabled: false,
             ffmpeg_bin_path: String::new(),
             ingestor_api_base_url: "http://127.0.0.1:4353".to_string(),
+            local_media_path: String::new(),
             ingestor_api_token: None,
             ai_api_key: None,
             casparcg_executable_path: String::new(),
@@ -92,6 +96,7 @@ impl std::fmt::Debug for RuntimeSettings {
             .field("debug_enabled", &self.debug_enabled)
             .field("ffmpeg_bin_path", &self.ffmpeg_bin_path)
             .field("ingestor_api_base_url", &self.ingestor_api_base_url)
+            .field("local_media_path", &self.local_media_path)
             .field("casparcg_executable_path", &self.casparcg_executable_path)
             .field("casparcg_config_filename", &self.casparcg_config_filename)
             .field("caspar_auto_start", &self.caspar_auto_start)
