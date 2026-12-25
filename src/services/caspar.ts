@@ -709,6 +709,10 @@ let positionConfirmUnlisten: (() => void) | null = null;
 let prematureTransitionUnlisten: (() => void) | null = null;
 let templateDeployedUnlisten: (() => void) | null = null;
 let lastAppliedComplianceItem: PlayoutItem | null = null;
+/** When the last graphics command of our own (not of a row's `ONAIR` lines) was answered. */
+let advisoryDrawnAt = 0;
+/** The engine can report a cut this much after it made it, and after a command of ours that came later. */
+const LATE_CUT_REPORT_MS = 2_000;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectAttempt = 0;
 let reconnectRequested = false;
@@ -1051,7 +1055,7 @@ async function runForkSync(): Promise<void> {
     const next = forkClips.get(forkWaitingTags[0] ?? '');
     if (next && next.rowId === rows[0]?.id && forkOnAirEndsAt > 0 && forkOnAirEndsAt - Date.now() < FORK_DESIGN_GUARD_MS
         && next.fingerprint === forkFingerprint(rows[0], next.style)) {
-        // Only the design differs. It gets the new one on air (`redrawInNewDesign`).
+        // Only the design differs. It gets the new one on air (`redrawIfBehind`).
         desired[0]!.fingerprint = next.fingerprint;
     }
     const known = new Map<string, string>([...forkClips].map(([tag, clip]) => [tag, clip.fingerprint]));
@@ -1222,17 +1226,20 @@ function onForkFallbackOnAir(event: EngineEvent) {
     }
 }
 
-/** The row aired with the design it was queued with. If there is a newer one, draw it now. */
-async function redrawInNewDesign(tag: string, record: ForkClipRecord, item: PlayoutItem): Promise<void> {
-    if (record.style === undefined) return;
+/**
+ * The row's own `ONAIR` lines drew its graphics on its first frame. Draw them again if they carried an
+ * older design, or if a command of ours for the row before it may have reached the engine after the cut.
+ */
+async function redrawIfBehind(tag: string, record: ForkClipRecord, item: PlayoutItem): Promise<void> {
+    const drawnOver = Date.now() - advisoryDrawnAt < LATE_CUT_REPORT_MS;
     const style = await forkStyleKey();
-    if (record.style === style) return;
+    if (!drawnOver && (record.style === undefined || record.style === style)) return;
     const settings = getSettingsSnapshot() as any;
     const data = buildAdvisoryCgData(item, settings, await advisorySvgCache.get(settings));
     // Nothing is awaited from here to the command: a take or a STOP meanwhile owns the graphics.
     if (forkForegroundTag !== tag || currentKey !== record.rowId || !isForkMode()) return;
     record.style = style;
-    // Being loaded again right now: `reloadComplianceTemplate` draws this row itself.
+    // Being loaded again right now: `applyComplianceForItem` ends on this row itself.
     if (!isAdvisoryTemplateLoaded) return;
     await invoke('caspar_cg_update', { channel: PROGRAM_CHANNEL, layer: CASPAR_LAYERS.explanation, data });
 }
@@ -1304,8 +1311,8 @@ function onForkOnAir(event: EngineEvent) {
             elapsedMs: record.trimInMs,
         }).catch((error: any) => console.warn('[CasparCG] Failed to register the on-air clock', error));
     }
-    if (natural && record && item) {
-        redrawInNewDesign(tag, record, item).catch((error) => console.warn('[CasparCG] Could not draw the new design', error));
+    if (record && item) {
+        redrawIfBehind(tag, record, item).catch((error) => console.warn('[CasparCG] Could not draw the new design', error));
     }
     pushCheckpoint(natural ? 'advance' : offsetMs > 0 ? 'resume' : 'take');
     pruneForkClips();
@@ -4654,37 +4661,47 @@ export const casparPlayoutService: PlayoutService = {
         // Custom SVGs (swappable without code changes) are read once per set
         // of paths, not on every item.
         const svgs = await advisorySvgCache.get(settings as any);
-        const cgData = buildAdvisoryCgData(item, settings as any, svgs);
+        // In fork mode the engine cuts by itself, also while we wait here: the row on air by then
+        // decides what is drawn, or nothing after a STOP. Otherwise the rating of the row before it
+        // would stay on the new one.
+        const wanted = () => (isForkMode() ? lastAppliedComplianceItem : item);
+        let drawn: PlayoutItem | null = null;
+        for (let target = wanted(); target && target !== drawn; target = wanted()) {
+            drawn = target;
+            const cgData = buildAdvisoryCgData(target, settings as any, svgs);
 
-        if (isAdvisoryTemplateLoaded) {
-            // Template already running on layer 32: update in-place without reload,
-            // so station ID logo NEVER blinks, flashes, or respawns!
-            await invoke('caspar_cg_update', {
-                channel: PROGRAM_CHANNEL,
-                layer: CASPAR_LAYERS.explanation,
-                data: cgData
-            }).catch(async (e: any) => {
-                console.warn('[CasparCG] Failed to update CG on layer 32, attempting re-add:', e);
-                isAdvisoryTemplateLoaded = false;
-            });
-        }
+            if (isAdvisoryTemplateLoaded) {
+                // Template already running on layer 32: update in-place without reload,
+                // so station ID logo NEVER blinks, flashes, or respawns!
+                await invoke('caspar_cg_update', {
+                    channel: PROGRAM_CHANNEL,
+                    layer: CASPAR_LAYERS.explanation,
+                    data: cgData
+                }).catch(async (e: any) => {
+                    console.warn('[CasparCG] Failed to update CG on layer 32, attempting re-add:', e);
+                    isAdvisoryTemplateLoaded = false;
+                });
+            }
 
-        if (!isAdvisoryTemplateLoaded) {
-            // First run, post-deployment refresh, or recovery:
-            // Ensure previous instance is cleanly cleared so CasparCG offscreen CEF loads the updated HTML from disk
-            await invoke('caspar_clear_layer', { channel: PROGRAM_CHANNEL, layer: CASPAR_LAYERS.explanation }).catch(() => {});
+            if (!isAdvisoryTemplateLoaded) {
+                // First run, post-deployment refresh, or recovery:
+                // Ensure previous instance is cleanly cleared so CasparCG offscreen CEF loads the updated HTML from disk
+                await invoke('caspar_clear_layer', { channel: PROGRAM_CHANNEL, layer: CASPAR_LAYERS.explanation }).catch(() => {});
+                if (wanted() !== target) continue;
 
-            await invoke('caspar_cg_add', {
-                channel: PROGRAM_CHANNEL,
-                layer: CASPAR_LAYERS.explanation,
-                template,
-                play: true,
-                data: cgData
-            }).then(() => {
-                isAdvisoryTemplateLoaded = true;
-            }).catch((e: any) => {
-                console.warn('[CasparCG] Failed to add unified advisory CG', e);
-            });
+                await invoke('caspar_cg_add', {
+                    channel: PROGRAM_CHANNEL,
+                    layer: CASPAR_LAYERS.explanation,
+                    template,
+                    play: true,
+                    data: cgData
+                }).then(() => {
+                    isAdvisoryTemplateLoaded = true;
+                }).catch((e: any) => {
+                    console.warn('[CasparCG] Failed to add unified advisory CG', e);
+                });
+            }
+            advisoryDrawnAt = Date.now();
         }
         pushCheckpoint('');
     },

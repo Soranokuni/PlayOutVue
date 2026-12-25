@@ -266,7 +266,8 @@ describe('fork mode playout', () => {
         expect(durationMs).toBeGreaterThan(3_000);
         engine.log = [];
         const now = Date.now;
-        const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + durationMs - 1_000);
+        let ahead = durationMs - 1_000;
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + ahead);
         try {
             settings.updateCgAdvisoryFromDeployedPreset({ accentColor: '#222222' });
             await casparPlayoutService.reloadComplianceTemplate!();
@@ -285,6 +286,7 @@ describe('fork mode playout', () => {
             expect(drawn[0][1].data).toMatchObject({ rating: '16', styling: { accentColor: '#222222' } });
 
             // `c` was queued with the new design: nothing to draw again.
+            ahead += durationMs;
             vi.mocked(invoke).mockClear();
             engineCut();
             await settle();
@@ -331,6 +333,84 @@ describe('fork mode playout', () => {
         } finally {
             clock.mockRestore();
         }
+    });
+
+    describe('a cut while the graphics are drawn again', () => {
+        const rated = () => [item('a', { complianceRating: '8' }), item('b', { complianceRating: '16' }), item('c')];
+        /** The rating the viewer is left with: the last one sent, by us or by the row's own `ONAIR` lines. */
+        let onScreen: string[] = [];
+        const lines = (tag: string) => vi.mocked(invoke).mock.calls.filter(([cmd, args]: any) => cmd === 'caspar_fork_onair' && args.tag === tag).at(-1) as any;
+        const watch = (at: (cmd: string, args: any) => boolean, cut: () => void) => {
+            const real = vi.mocked(invoke).getMockImplementation()!;
+            let done = false;
+            vi.mocked(invoke).mockImplementation(((cmd: string, args: any) => {
+                if (!done && at(cmd, args)) { done = true; cut(); }
+                if (/cg_(add|update)/.test(cmd)) onScreen.push(args.data.rating);
+                return real(cmd, args);
+            }) as any);
+            return () => { expect(done).toBe(true); vi.mocked(invoke).mockImplementation(real); };
+        };
+        const cut = () => { onScreen.push(lines('b')[1].actions.at(-1).data.rating); engineCut(); };
+        beforeEach(() => { onScreen = []; });
+
+        it.each([['its layers are cleared', 'caspar_clear_layer'], ['its command is on the way', 'caspar_cg_update']])('ends on the new row (%s)', async (_what, command) => {
+            const items = rated();
+            await startOn(items);
+            const restore = watch((cmd) => cmd === command, cut);
+            await casparPlayoutService.applyComplianceForItem!(items[0]);
+            await settle();
+            restore();
+            expect(onScreen.at(-1)).toBe('16');
+        });
+
+        it.each(['caspar_clear_layer', 'caspar_cg_add'])('ends on the new row after a deploy (at %s)', async (command) => {
+            await startOn(rated());
+            let clears = 0;
+            // The second clear is past the point where the row to draw was chosen.
+            const restore = watch((cmd) => cmd === command && (command !== 'caspar_clear_layer' || ++clears === 2), cut);
+            await casparPlayoutService.reloadComplianceTemplate!();
+            await settle();
+            restore();
+            expect(onScreen.at(-1)).toBe('16');
+        });
+
+        it('ends on the new row when the engine says so only after our command', async () => {
+            const items = rated();
+            await startOn(items);
+            const restore = watch((cmd) => cmd === 'caspar_cg_update', () => onScreen.push('16'));
+            await casparPlayoutService.applyComplianceForItem!(items[0]);
+            restore();
+            expect(onScreen.at(-1), 'ours went last').toBe('8');
+            vi.mocked(invoke).mockClear();
+            engineCut();
+            await settle();
+            const drawn = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'caspar_cg_update') as any[];
+            expect(drawn.map((call) => call[1].data.rating)).toEqual(['16']);
+        });
+
+        it('a STOP while the template is loaded again keeps the graphics off', async () => {
+            await startOn(rated());
+            let stopping: Promise<unknown> | undefined;
+            let clears = 0;
+            const restore = watch((cmd, args) => cmd === 'caspar_clear_layer' && args.layer === 32 && ++clears === 2, () => { stopping = casparPlayoutService.stop(); });
+            await casparPlayoutService.reloadComplianceTemplate!();
+            await stopping;
+            await settle();
+            restore();
+            expect(onScreen).toEqual([]);
+        });
+
+        it('a STOP meanwhile keeps the graphics off', async () => {
+            const items = rated();
+            await startOn(items);
+            let stopping: Promise<unknown> | undefined;
+            const restore = watch((cmd) => cmd === 'caspar_clear_layer', () => { stopping = casparPlayoutService.stop(); });
+            await casparPlayoutService.applyComplianceForItem!(items[0]);
+            await stopping;
+            await settle();
+            restore();
+            expect(onScreen).toEqual([]);
+        });
     });
 
     it('the same design leaves the queue alone, whatever the order of its keys', async () => {
