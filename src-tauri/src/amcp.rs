@@ -120,7 +120,9 @@ pub fn validate_amcp_command(cmd: &str) -> Result<(), String> {
             ch as u32
         ));
     }
-    Ok(())
+    // The one place every command to the engine passes: typed commands, the
+    // raw passthrough, and what an `ONAIR` line attaches.
+    crate::caspar_layers::check_cg_layer(body)
 }
 
 /// Verbs the frontend may issue through the untyped `caspar_send_command`
@@ -1428,6 +1430,16 @@ mod tests {
         assert!(validate_amcp_command("CG 1-33 UPDATE 1 \"{\\\"t\\\":\\\"Καλησπέρα\\\"}\"").is_ok());
     }
 
+    /// Nothing listens on the port: a refused command must fail on the check,
+    /// before the client even looks for a connection.
+    #[test]
+    fn a_template_never_reaches_the_programme_layer() {
+        let error = validate_amcp_command(&cg_add_cmd(1, 10, 1, "playout/advisory", true, "{}")).unwrap_err();
+        assert!(error.contains("30 to 38"), "{error}");
+        assert!(validate_amcp_command("ONAIR 1-10 row-1 CG 1-20 CLEAR").is_err());
+        assert!(validate_amcp_command(&cg_add_cmd(1, 32, 1, "playout/advisory", true, "{}")).is_ok());
+    }
+
     #[test]
     fn passthrough_allow_list() {
         for ok in ["PLAY 1-10 \"x\"", "loadbg 1-10 x AUTO", "CLEAR 1-20", "INFO 1-10", "CLS \"dir\"",
@@ -1610,6 +1622,7 @@ mod tests {
         assert!(is_allowed_passthrough_command(&onair));
         assert!(onair_cmd(1, 10, ROW, "KILL").is_err());
         assert!(onair_cmd(1, 10, ROW, "QUEUE 1-10 CLEAR").is_err());
+        assert!(onair_cmd(1, 10, ROW, &cg_update_cmd(1, 10, 1, "{}")).is_err());
         assert!(onair_cmd(1, 10, ROW, "CLEAR 1-31\r\nKILL").is_err());
         assert!(onair_cmd(1, 10, "bad tag", "CLEAR 1-31").is_err());
     }

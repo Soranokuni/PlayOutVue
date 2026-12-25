@@ -3,10 +3,8 @@
 //! Channel 1 (PROGRAM_CHANNEL) only. Non-conflicting, documented layer map.
 //! See `.kilo/plans/1782466670944-mcr-casparcg-layer-state-revamp.md` §1.1.
 //!
-//! CROSS-REFERENCE: src/services/caspar.ts exports a `CASPAR_LAYERS` const
-//! mirroring these numeric values. Any layer added here MUST also be added
-//! there, and vice-versa. The TypeScript `CASPAR_LAYERS` object and this
-//! enum must stay numerically identical.
+//! The numbers live in `src/lib/casparLayers.json`, which the window imports.
+//! A test below fails when this enum and that file differ.
 //!
 //! | Layer | Purpose              | Producer type   | Lifecycle                  |
 //! |------:|----------------------|-----------------|----------------------------|
@@ -20,6 +18,41 @@
 //! | 35    | Station ID (reserved for future animated ID sting; currently same image as 30) | reserved | — |
 
 #![allow(dead_code)]
+
+/// The only layers a graphics template (`CG …`) may use. Layer 10 carries the
+/// programme and 20 the live input: a `CG ADD` there replaces the picture on air.
+pub const CG_LAYERS: std::ops::RangeInclusive<u16> = 30..=38;
+
+/// Refuses a `CG` command aimed outside [`CG_LAYERS`], also when it is wrapped
+/// in `REQ <id> …` or attached with `ONAIR <ch>-<layer> <tag> …`. A target that
+/// cannot be read is refused too. Every other command passes.
+pub fn check_cg_layer(cmd: &str) -> Result<(), String> {
+    let mut tokens = cmd.split_whitespace();
+    let mut verb = tokens.next().unwrap_or("");
+    if verb.eq_ignore_ascii_case("REQ") {
+        verb = tokens.nth(1).unwrap_or("");
+    }
+    if verb.eq_ignore_ascii_case("ONAIR") {
+        verb = tokens.nth(2).unwrap_or("");
+    }
+    if !verb.eq_ignore_ascii_case("CG") {
+        return Ok(());
+    }
+    let target = tokens.next().unwrap_or("");
+    let layer = target
+        .split_once('-')
+        .filter(|(channel, _)| channel.parse::<u16>().is_ok())
+        .and_then(|(_, layer)| layer.parse::<u16>().ok());
+    match layer {
+        Some(layer) if CG_LAYERS.contains(&layer) => Ok(()),
+        _ => Err(format!(
+            "Graphics can only use layers {} to {}; '{}' was refused",
+            CG_LAYERS.start(),
+            CG_LAYERS.end(),
+            target
+        )),
+    }
+}
 
 /// Default CasparCG program channel used across the MCR.
 pub const PROGRAM_CHANNEL: u8 = 1;
@@ -137,6 +170,61 @@ mod tests {
         assert_eq!(CasparLayer::Crawl.layer(), 33);
         assert_eq!(CasparLayer::Tp.layer(), 34);
         assert_eq!(CasparLayer::StationId.layer(), 35);
+    }
+
+    #[test]
+    fn the_window_uses_the_same_layer_numbers() {
+        let shared: std::collections::BTreeMap<String, u16> =
+            serde_json::from_str(include_str!("../../src/lib/casparLayers.json")).unwrap();
+        let mine: std::collections::BTreeMap<String, u16> = ALL_LAYERS
+            .iter()
+            .map(|layer| {
+                let name = match layer {
+                    CasparLayer::Video => "video",
+                    CasparLayer::Live => "live",
+                    CasparLayer::StationLogo => "stationLogo",
+                    CasparLayer::Rating => "rating",
+                    CasparLayer::Explanation => "explanation",
+                    CasparLayer::Crawl => "crawl",
+                    CasparLayer::Tp => "tp",
+                    CasparLayer::StationId => "stationId",
+                };
+                (name.to_string(), layer.layer())
+            })
+            .collect();
+        assert_eq!(shared, mine);
+    }
+
+    #[test]
+    fn graphics_stay_on_the_graphics_layers() {
+        for ok in [
+            "CG 1-30 ADD 1 \"playout/advisory\" 1 \"{}\"",
+            "cg 1-38 STOP 1",
+            "REQ abc CG 1-32 UPDATE 1 \"{}\"",
+            "ONAIR 1-10 row-1 CG 1-32 UPDATE 1 \"{}\"",
+            // Everything that is not CG is none of this check's business.
+            "PLAY 1-10 \"clip\"",
+            "ONAIR 1-10 row-1 CLEAR 1-31",
+            "LOADBG 1-10 \"CG 1-10\" AUTO",
+            "CLEAR 1-10",
+        ] {
+            assert!(check_cg_layer(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "CG 1-10 ADD 1 \"playout/advisory\" 1 \"{}\"",
+            "cg 1-20 PLAY 1",
+            "CG 1-29 STOP 1",
+            "CG 1-39 STOP 1",
+            "CG 1 ADD 1 \"playout/advisory\" 1",
+            "CG",
+            "CG \"1-10\" ADD 1 \"x\" 1",
+            "CG x-32 STOP 1",
+            "REQ abc CG 1-10 CLEAR",
+            "ONAIR 1-10 row-1 CG 1-10 ADD 1 \"x\" 1",
+            "REQ abc ONAIR 1-10 row-1 CG 1-10 CLEAR",
+        ] {
+            assert!(check_cg_layer(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
