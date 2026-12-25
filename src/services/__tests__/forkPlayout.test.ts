@@ -404,6 +404,22 @@ describe('fork mode playout', () => {
         expect(cleared).not.toContain(30);
     });
 
+    // It cleared the crawl from the air but kept it as active: the button said CRAWL ON AIR,
+    // starting it again took two clicks, and a reconnect put it back by itself.
+    it('STOP turns the crawl off, also while the engine is away', async () => {
+        const settings = useSettingsStore();
+        await startOn([item('a')]);
+        settings.updateSettings({ cgCrawlActive: true, cgCrawlText: 'ΕΚΤΑΚΤΟ' });
+        await casparPlayoutService.stop();
+        expect(settings.cgCrawlActive).toBe(false);
+        expect(settings.cgCrawlText).toBe('ΕΚΤΑΚΤΟ');
+
+        settings.updateSettings({ cgCrawlActive: true });
+        isCasparConnected.value = false;
+        await casparPlayoutService.stop();
+        expect(settings.cgCrawlActive).toBe(false);
+    });
+
     it('F1: also when the fallback reaches air before the ended event', async () => {
         await startOn([item('a')]);
 

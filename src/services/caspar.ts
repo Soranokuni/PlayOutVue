@@ -4287,6 +4287,8 @@ export const casparPlayoutService: PlayoutService = {
             }
             await sendRawCommand(`CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.video}`);
             await sendRawCommand(`CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}`);
+        } else {
+            await this.clearOverlays?.();
         }
         resetForkState();
         fallbackHealth.onAir = null;
@@ -4671,6 +4673,8 @@ export const casparPlayoutService: PlayoutService = {
 
     /// Clears the on-demand crawl layer (33). (plan §B / §3.2)
     async clearOverlays() {
+        // Also while the engine is away: a reconnect puts an active crawl back.
+        if (getSettingsSnapshot().cgCrawlActive) useSettingsStore().updateSettings({ cgCrawlActive: false });
         if (!isCasparConnected.value) return;
         await invoke('caspar_clear_layer', { channel: PROGRAM_CHANNEL, layer: CASPAR_LAYERS.crawl }).catch(() => {});
     },
