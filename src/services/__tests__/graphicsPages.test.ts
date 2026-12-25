@@ -2060,6 +2060,43 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         expect(engine.waiting.map((tag) => tag.split(':')[0])).toEqual(['d', 'b']);
     });
 
+    it('a take of the row on air that hangs does not leave a row in the queue that was taken out', async () => {
+        await onAir('new', 'path');
+        engine.hangFile = 'D:/media/a.mp4';
+        void aether.casparPlayoutService.play(store.playlists[0].items, 0);
+        await pass(500);
+        const [a, , c, d] = store.playlists[0].items;
+        store.playlists[0].items = [a, c, d];
+        void aether.casparPlayoutService.refreshQueue!(store.playlists[0].items);
+        await pass(5000);
+        expect(engine.waiting.map((tag) => tag.split(':')[0])).toEqual(['c', 'd']);
+    });
+
+    it('a take that hangs does not hold back the queue of the row that came by itself', async () => {
+        await onAir('new', 'path');
+        engine.hangFile = 'D:/media/a.mp4';
+        void aether.casparPlayoutService.play(store.playlists[0].items, 0);
+        await pass(500);
+        cut().tell();
+        await pass(1500);
+        expect(engine.foreground).toMatch(/^b/);
+        expect(engine.waiting.map((tag) => tag.split(':')[0])).toEqual(['c', 'd']);
+    });
+
+    it.each([20, 40, 60, 80, 100])('a take while Aether connects, with a logo that was never read, goes out (after %i ms)', async (after) => {
+        await onAir('old', 'path');
+        aether.isCasparConnected.value = false;
+        await start({ connect: false });
+        settings.updateSettings({ cgAdvisoryConfig: { ...settings.cgAdvisoryConfig, customLogoSvgPath: 'first.svg' } });
+        engine.slowRead = { 'first.svg': 800 };
+        engine.delay = 10;
+        void aether.casparPlayoutService.connect();
+        await pass(after);
+        void aether.casparPlayoutService.play(show(), 2);
+        await pass(6000);
+        expect(engine.foreground).toMatch(/^c/);
+    });
+
     it('a new badge that is slow holds a take for 300 ms, not longer', async () => {
         await onAir('new', 'path');
         settings.updateSettings({ cgAdvisoryConfig: { ...settings.cgAdvisoryConfig, customRatingSvgPaths: { '16': 'k.svg' } } });
