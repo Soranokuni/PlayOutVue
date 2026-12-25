@@ -154,11 +154,14 @@ fn verb_in(verb: &str, list: &[&str]) -> bool {
 /// verb that follows the id. An `ONAIR` line is also checked on the command
 /// it attaches.
 pub fn is_allowed_passthrough_command(cmd: &str) -> bool {
-    let mut tokens = cmd.split_whitespace();
+    // As the engine splits: on the space only.
+    let mut tokens = cmd.split(' ').filter(|token| !token.is_empty());
     let Some(first) = tokens.next() else { return false };
     let verb = if first.eq_ignore_ascii_case("REQ") {
         // `REQ <id> <VERB>`
-        tokens.next();
+        if !tokens.next().is_some_and(is_valid_tag) {
+            return false;
+        }
         match tokens.next() {
             Some(v) => v,
             None => return false,
@@ -1438,6 +1441,20 @@ mod tests {
         assert!(error.contains("30 to 38"), "{error}");
         assert!(validate_amcp_command("ONAIR 1-10 row-1 CG 1-20 CLEAR").is_err());
         assert!(validate_amcp_command(&cg_add_cmd(1, 32, 1, "playout/advisory", true, "{}")).is_ok());
+    }
+
+    /// The engine reads each of these as `CG 1-10 ADD …`.
+    #[test]
+    fn a_request_id_cannot_hide_a_template_command() {
+        let add = "CG 1-10 ADD 1 \"playout/advisory\" 1";
+        for id in ["\"a PLAY b\"", "(a PLAY b)", "a\u{a0}PLAY"] {
+            let cmd = format!("REQ {id} {add}");
+            assert!(!is_allowed_passthrough_command(&cmd), "passthrough let {cmd} by");
+            assert!(validate_amcp_command(&cmd).is_err(), "the check let {cmd} by");
+            assert!(validate_amcp_command(&format!("ONAIR 1-10 {id} {add}")).is_err());
+        }
+        assert!(validate_amcp_command("REQ r1 PLAY 1-10 \"my clip\"").is_ok());
+        assert!(is_allowed_passthrough_command("REQ r1 PLAY 1-10 \"my clip\""));
     }
 
     #[test]

@@ -26,14 +26,20 @@ pub const CG_LAYERS: std::ops::RangeInclusive<u16> = 30..=38;
 /// Refuses a `CG` command aimed outside [`CG_LAYERS`], also when it is wrapped
 /// in `REQ <id> …` or attached with `ONAIR <ch>-<layer> <tag> …`. A target that
 /// cannot be read is refused too. Every other command passes.
+///
+/// The engine splits on the space only and keeps quoted text together, so an
+/// id with anything but tag characters could hide the real verb: refused.
 pub fn check_cg_layer(cmd: &str) -> Result<(), String> {
-    let mut tokens = cmd.split_whitespace();
+    let mut tokens = cmd.split(' ').filter(|token| !token.is_empty());
     let mut verb = tokens.next().unwrap_or("");
     if verb.eq_ignore_ascii_case("REQ") {
-        verb = tokens.nth(1).unwrap_or("");
+        check_id(tokens.next())?;
+        verb = tokens.next().unwrap_or("");
     }
     if verb.eq_ignore_ascii_case("ONAIR") {
-        verb = tokens.nth(2).unwrap_or("");
+        tokens.next();
+        check_id(tokens.next())?;
+        verb = tokens.next().unwrap_or("");
     }
     if !verb.eq_ignore_ascii_case("CG") {
         return Ok(());
@@ -51,6 +57,13 @@ pub fn check_cg_layer(cmd: &str) -> Result<(), String> {
             CG_LAYERS.end(),
             target
         )),
+    }
+}
+
+fn check_id(id: Option<&str>) -> Result<(), String> {
+    match id {
+        Some(id) if !crate::amcp::is_valid_tag(id) => Err(format!("Invalid CasparCG request id or tag '{id}'")),
+        _ => Ok(()),
     }
 }
 
