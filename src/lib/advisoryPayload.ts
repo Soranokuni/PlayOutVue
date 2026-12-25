@@ -131,7 +131,7 @@ export function splitGraphicsData<T extends LogoCgData>(data: T) {
     return { logo, badge: { ...badge, logo_layer: LOGO_LAYER } };
 }
 
-/** How long a STOP or a take waits for the custom SVGs. */
+/** How long a take, or the end of a STOP, waits for the custom SVGs. */
 export const SVG_WAIT_MS = 300;
 
 /**
@@ -192,6 +192,12 @@ export function createAdvisorySvgCache(readSvg: (path: string) => Promise<string
 
     return {
         get,
+        /** The last ones that were read, or null when nothing was read yet. It asks for nothing and waits for nothing. */
+        now(settings: AdvisorySettings): AdvisorySvgs | null {
+            const config = settings.cgAdvisoryConfig;
+            const isNoneNamed = !config?.customLogoSvgPath && !Object.values(config?.customRatingSvgPaths ?? {}).some(Boolean);
+            return isNoneNamed ? NO_ADVISORY_SVGS : known;
+        },
         /**
          * For what must not wait for a disk that does not answer. After `SVG_WAIT_MS` it
          * gives the last ones that were read, or null when nothing was read yet.
