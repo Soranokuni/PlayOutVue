@@ -248,9 +248,8 @@
       // A preset may carry its own artwork (§5.6). It is not a schema key —
       // there is nothing to clamp — but it does have to reach the canvas, and
       // it is re-sanitised there because a preset is a file anyone can edit.
-      if (preset.assets !== undefined) {
-        setPresetAssets(preset.assets);
-      }
+      // A preset without artwork takes the previous one's away.
+      setPresetAssets(preset.assets);
 
       return changed;
     }
