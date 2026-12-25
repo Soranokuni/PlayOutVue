@@ -38,6 +38,8 @@ param(
     # With -Durations: a folder of real video to cut the clips from, one per format found in it.
     # The files are only read. Left out: made-up pictures.
     [string]$Media,
+    # A plain <screen/>, as it was here before. With it the engine can lose graphics for some frames while a page loads.
+    [switch]$PlainScreen,
     [switch]$Stop
 )
 Set-StrictMode -Version 2
@@ -157,6 +159,7 @@ try {
     & robocopy.exe $Engine (Join-Path $Root 'engine') /MIR /XD media log data cef-cache /XF casparcg.config *.bak /NFL /NDL /NJH /NJS /NP | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "Copying the engine failed (robocopy $LASTEXITCODE)." }
     $rootSlash = ConvertTo-Slash $Root
+    $screen = if ($PlainScreen) { '<screen/>' } else { '<screen><gpu-texture>true</gpu-texture></screen>' }
     Write-Text (Join-Path $Root 'engine\casparcg.config') @"
 <?xml version="1.0" encoding="utf-8"?>
 <configuration>
@@ -167,7 +170,7 @@ try {
     <template-path>$rootSlash/engine/template/</template-path>
   </paths>
   <lock-clear-phrase>secret</lock-clear-phrase>
-  <channels><channel><video-mode>$VideoMode</video-mode><consumers><screen/></consumers></channel></channels>
+  <channels><channel><video-mode>$VideoMode</video-mode><consumers>$screen</consumers></channel></channels>
   <controllers><tcp><port>5250</port><protocol>AMCP</protocol></tcp></controllers>
   <osc><default-port>6250</default-port><disable-send-to-amcp-clients>false</disable-send-to-amcp-clients></osc>
 </configuration>

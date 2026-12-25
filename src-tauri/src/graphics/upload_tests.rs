@@ -325,7 +325,7 @@ fn an_svg_that_could_do_more_is_refused_in_plain_sight_and_in_disguise() {
         ("svg_doctype", format!(r#"<!DOCTYPE svg SYSTEM "a>b" [<!ELEMENT g ANY>]>{}"#, svg(""))),
         ("svg_doctype", format!(r#"<!DOCTYPE svg SYSTEM "x.example/entity.dtd">{}"#, svg(""))),
         ("svg_doctype", format!("<!DOCTYPE svg><!DOCTYPE svg>{}", svg(""))),
-        ("svg_doctype", format!("<!DOCTYPE svg {}", svg("").replace('>', " "))),
+        ("svg_broken", format!("<!DOCTYPE svg {}", svg("").replace('>', " "))),
         ("svg_broken", format!("<!-- <!DOCTYPE svg>{}", svg(""))),
         ("svg_doctype", format!(r#"<!DOCTYPE svg [<!ENTITY a "javascript:x">]>{}"#, svg(r#"<g class="&a;"/>"#))),
         ("svg_broken", svg(r#"<g class="&a;"/>"#)),
