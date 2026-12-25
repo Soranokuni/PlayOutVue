@@ -342,7 +342,14 @@ pub fn enumerate_caspar_processes() -> Vec<CasparProcEntry> {
 
         CloseHandle(snapshot);
     }
-    found
+    still_running(found, |pid| get_process_exit_code(pid).is_some())
+}
+
+/// Windows can list a process for hours after it ended, when one of its threads is stuck in
+/// a driver. A CEF helper that ended so was taken for the engine at every Restart and after
+/// every crash, and none was started. One that cannot be asked counts as running.
+fn still_running(procs: Vec<CasparProcEntry>, has_ended: impl Fn(u32) -> bool) -> Vec<CasparProcEntry> {
+    procs.into_iter().filter(|p| !has_ended(p.pid)).collect()
 }
 
 #[cfg(not(windows))]
@@ -1946,6 +1953,32 @@ mod tests {
         ];
         assert_eq!(caspar_children_of(&procs, 100), vec![200, 201]);
         assert_eq!(select_engine_pid(&[]), None);
+    }
+
+    #[test]
+    fn a_process_that_has_ended_is_not_an_engine() {
+        // The helper (300) of an earlier engine ended long ago and is still in the list.
+        let ended = CasparProcEntry { pid: 300, parent_pid: 90 };
+        let engine = CasparProcEntry { pid: 100, parent_pid: 1 };
+        let helper = CasparProcEntry { pid: 200, parent_pid: 100 };
+        let running = |procs: &[CasparProcEntry]| still_running(procs.to_vec(), |pid| pid == 300);
+        assert_eq!(select_engine_pid(&running(&[ended])), None, "Restart starts an engine");
+        assert_eq!(select_engine_pid(&running(&[ended, helper, engine])), Some(100));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_process_that_ended_says_so_while_somebody_holds_it() {
+        let mut child = std::process::Command::new(crate::proc_util::windows_system_tool("ping.exe"))
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        assert_eq!(get_process_exit_code(child.id()), None);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // `child` still holds it, so its id can be asked.
+        assert!(get_process_exit_code(child.id()).is_some());
     }
 
     #[test]
