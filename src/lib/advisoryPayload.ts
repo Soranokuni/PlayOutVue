@@ -9,15 +9,18 @@ export interface AdvisorySettings {
         ratingHoldSec?: number;
         warningHoldSec?: number;
         customLogoSvgPath?: string;
+        customLogoImage?: string;
         customRatingSvgPaths?: Record<string, string>;
         [key: string]: unknown;
     } | null;
 }
 
-/** Custom SVGs read from the paths in the advisory settings. */
+/** The custom artwork that the advisory settings name. */
 export interface AdvisorySvgs {
     customLogoSvg: string | null;
     customLogos: Record<string, string>;
+    /** `assets/<sha256>.<png|webp>` next to the pages. Only when the file is there. */
+    customLogoImage?: string;
 }
 
 export const NO_ADVISORY_SVGS: AdvisorySvgs = { customLogoSvg: null, customLogos: {} };
@@ -89,6 +92,8 @@ export function buildAdvisoryCgData(item: PlayoutItem, settings: AdvisorySetting
         show_tag: showTag || 'none',
         styling: settings.cgAdvisoryConfig,
         customLogoSvg: svgs.customLogoSvg || undefined,
+        // The name, never the bytes: this travels with every row.
+        ...(svgs.customLogoImage ? { customLogoImage: svgs.customLogoImage } : {}),
         customLogos: Object.keys(svgs.customLogos).length > 0 ? svgs.customLogos : undefined
     };
 }
@@ -108,6 +113,7 @@ export interface LogoCgData {
     show_tag: string;
     styling: AdvisorySettings['cgAdvisoryConfig'];
     customLogoSvg?: string;
+    customLogoImage?: string;
 }
 
 /**
@@ -115,7 +121,7 @@ export interface LogoCgData {
  * badge with its texts (layer 32), told by `logo_layer` to leave the logo out.
  */
 export function splitGraphicsData<T extends LogoCgData>(data: T) {
-    const { customLogoSvg, ...badge } = data;
+    const { customLogoSvg, customLogoImage, ...badge } = data;
     const logo: LogoCgData = {
         on_air: data.on_air,
         playout_mode: data.playout_mode,
@@ -127,6 +133,7 @@ export function splitGraphicsData<T extends LogoCgData>(data: T) {
         show_tag: data.show_tag,
         styling: data.styling,
         customLogoSvg,
+        ...(customLogoImage ? { customLogoImage } : {}),
     };
     return { logo, badge: { ...badge, logo_layer: LOGO_LAYER } };
 }
@@ -135,8 +142,11 @@ export function splitGraphicsData<T extends LogoCgData>(data: T) {
  * Reads the custom SVGs once per set of paths. They used to be read from
  * disk on every item (one IPC per file per cut); now a path change or
  * `invalidate()` triggers the only re-read.
+ *
+ * `placeImage` answers when a picture is where CasparCG looks for it, and
+ * fails when it cannot be: then no payload names it.
  */
-export function createAdvisorySvgCache(readSvg: (path: string) => Promise<string>) {
+export function createAdvisorySvgCache(readSvg: (path: string) => Promise<string>, placeImage: (image: string) => Promise<unknown>) {
     let cachedKey: string | null = null;
     let cached: Promise<AdvisorySvgs> | null = null;
 
@@ -149,6 +159,15 @@ export function createAdvisorySvgCache(readSvg: (path: string) => Promise<string
                 svgs.customLogoSvg = await readSvg(logoSvgPath);
             } catch (err) {
                 console.warn('[CasparCG] Failed to load custom logo SVG from:', logoSvgPath, err);
+            }
+        }
+        const logoImage = config?.customLogoImage;
+        if (logoImage) {
+            try {
+                await placeImage(logoImage);
+                svgs.customLogoImage = logoImage;
+            } catch (err) {
+                console.warn('[CasparCG] The logo picture is not in the template folder:', logoImage, err);
             }
         }
         const ratingSvgPaths = config?.customRatingSvgPaths;
@@ -168,7 +187,7 @@ export function createAdvisorySvgCache(readSvg: (path: string) => Promise<string
     return {
         get(settings: AdvisorySettings): Promise<AdvisorySvgs> {
             const config = settings.cgAdvisoryConfig;
-            const key = JSON.stringify([config?.customLogoSvgPath || '', config?.customRatingSvgPaths || {}]);
+            const key = JSON.stringify([config?.customLogoSvgPath || '', config?.customRatingSvgPaths || {}, config?.customLogoImage || '']);
             if (cached && cachedKey === key) return cached;
             cachedKey = key;
             cached = load(settings);

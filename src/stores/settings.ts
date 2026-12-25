@@ -6,6 +6,8 @@ import { keepStartingAfterUpgrade } from '../lib/engineStartup';
 export interface CgAdvisoryTemplateConfig {
     themeName?: string;
     customLogoSvgPath?: string;
+    /** `assets/<sha256>.<png|webp>`: a picture of the graphics bank as station logo. */
+    customLogoImage?: string;
     customRatingSvgPaths?: Record<string, string>;
     badgeShape?: string;
     ratingShape?: string;
@@ -370,6 +372,8 @@ export const useSettingsStore = defineStore('settings', {
             }
             // A preset without artwork of its own ends the previous one's.
             if (preset.assets === undefined) delete updated.assets;
+            // Nor does a look from before the logo could be a picture keep the picture.
+            if (preset.customLogoImage === undefined) delete updated.customLogoImage;
 
             // --- the few that need more than copying -----------------------
 

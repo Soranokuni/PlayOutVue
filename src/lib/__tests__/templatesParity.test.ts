@@ -146,7 +146,7 @@ describe('Broadcast Templates Parity Verification', () => {
         const passthrough = new Set([
             'id', 'name', 'rating', 'warnings', 'tp', 'fontFamily',
             'accentStyle', 'stencilStyle', 'badgeBorderRadiusPx',
-            'customLogoSvgPath', 'customRatingSvgPaths', 'assets', 'meta',
+            'customLogoSvgPath', 'customLogoImage', 'customRatingSvgPaths', 'assets', 'meta',
         ]);
 
         const orphaned = Object.keys(preset).filter(k => !passthrough.has(k) && !presetKeys.has(k));

@@ -1,6 +1,6 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { graphicsModeFor, isLogoPage, pageDraws, pagesAfterConnect, rowGraphicsActions } from '../graphicsLayers';
-import { advisoryStyleKey, buildAdvisoryCgData, NO_ADVISORY_SVGS, splitGraphicsData } from '../advisoryPayload';
+import { advisoryStyleKey, buildAdvisoryCgData, createAdvisorySvgCache, NO_ADVISORY_SVGS, splitGraphicsData } from '../advisoryPayload';
 
 const info = (producer: string, path = '') =>
     `201 INFO OK\r\n<layer><foreground><producer>${producer}</producer><file><path>${path}</path></file></foreground><background><producer>empty</producer></background></layer>`;
@@ -71,6 +71,15 @@ describe('what each page gets', () => {
         expect(badge).not.toHaveProperty('customLogoSvg');
     });
 
+    it('names a logo picture only on the page that draws it, and only when there is one', () => {
+        const withImage = buildAdvisoryCgData({ type: 'video' } as any, {}, { ...NO_ADVISORY_SVGS, customLogoImage: 'assets/x.png' });
+        const { logo, badge } = splitGraphicsData(withImage);
+        expect(logo.customLogoImage).toBe('assets/x.png');
+        expect(badge).not.toHaveProperty('customLogoImage');
+        expect(data).not.toHaveProperty('customLogoImage');
+        expect(splitGraphicsData(data).logo).not.toHaveProperty('customLogoImage');
+    });
+
     it('gives the row only to the badge, and only when there is one', () => {
         const rows = (row?: string) => pageDraws('split', data, 'playout/advisory', row).map((draw) => [draw.layer, (draw.data as any).row]);
         expect(rows('a:t3')).toEqual([[30, undefined], [32, 'a:t3']]);
@@ -96,5 +105,30 @@ describe('what each page gets', () => {
 
     it('keeps the key of a design apart from the mode', () => {
         expect(advisoryStyleKey({}, NO_ADVISORY_SVGS)).toBe(advisoryStyleKey({ cgAdvisoryConfig: null }, NO_ADVISORY_SVGS));
+    });
+});
+
+describe('the artwork that the settings name', () => {
+    const image = 'assets/x.png';
+
+    it('asks for the picture once, and names it only when it is in place', async () => {
+        const place = vi.fn().mockResolvedValue(null);
+        const cache = createAdvisorySvgCache(async () => '', place);
+        expect((await cache.get({ cgAdvisoryConfig: { customLogoImage: image } })).customLogoImage).toBe(image);
+        await cache.get({ cgAdvisoryConfig: { customLogoImage: image } });
+        expect(place).toHaveBeenCalledTimes(1);
+        // Removed, and a deploy that asks again.
+        expect(await cache.get({ cgAdvisoryConfig: { customLogoImage: '' } })).toEqual(NO_ADVISORY_SVGS);
+        cache.invalidate();
+        await cache.get({ cgAdvisoryConfig: { customLogoImage: image } });
+        expect(place).toHaveBeenCalledTimes(2);
+    });
+
+    it('names no picture that is not there', async () => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const cache = createAdvisorySvgCache(async () => '', async () => { throw { code: 'deploy_failed', detail: '' }; });
+        expect(await cache.get({ cgAdvisoryConfig: { customLogoImage: image } })).toEqual(NO_ADVISORY_SVGS);
+        expect(warn).toHaveBeenCalled();
+        warn.mockRestore();
     });
 });

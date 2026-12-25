@@ -841,7 +841,10 @@ const forkReleasedAssets = new Map<string, number>();
 let engineEventUnlisten: (() => void) | null = null;
 let engineInstanceUnlisten: (() => void) | null = null;
 
-const advisorySvgCache = createAdvisorySvgCache((path) => invoke<string>('read_svg_file', { path }));
+const advisorySvgCache = createAdvisorySvgCache(
+    (path) => invoke<string>('read_svg_file', { path }),
+    (image) => invoke('graphics_logo_image', { image }),
+);
 
 /** Only our own template, on both sides: `playout/advisory` may be asked to leave the logo out. */
 const usesOwnTemplate = () => advisoryTemplateName(getSettingsSnapshot() as any) === ADVISORY_TEMPLATE;

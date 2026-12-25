@@ -26,6 +26,8 @@ const engine = {
     /** `PLAY` is answered, but the clip has no frame yet. */
     slow: false,
     hook: null as null | { at: RegExp; run: () => void },
+    /** The logo picture cannot be put in the template folder. */
+    noPicture: false,
     bootInfo: null as any,
     checkpoint: null as any,
 };
@@ -183,6 +185,10 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
             if (args.cmd === 'CLEAR 1-10') engine.foreground = '';
             return '202 OK';
         }
+        case 'graphics_logo_image':
+            engine.log.push(`PICTURE ${args.image}`);
+            if (engine.noPicture) throw { code: 'deploy_failed', detail: 'no' };
+            return null;
         case 'verify_playback_ready':
             return { ready: true, fileExists: true, hasDbEntry: true, hasSidecar: true, qcPassed: true, mezzanineOk: true, warnings: [], durationMs: 10_000, fpsNum: 25, fpsDen: 1, error: '' };
         case 'compute_frame_trim':
@@ -252,7 +258,7 @@ beforeEach(async () => {
     vi.spyOn(console, 'info').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     Object.assign(engine, {
-        mode: 'fork', files: 'new', layers: new Map(), foreground: '', waiting: [], lines: new Map(), log: [], screens: [], fail: [], slow: false, hook: null, bootInfo: null, checkpoint: null,
+        mode: 'fork', files: 'new', layers: new Map(), foreground: '', waiting: [], lines: new Map(), log: [], screens: [], fail: [], slow: false, hook: null, noPicture: false, bootInfo: null, checkpoint: null,
     });
 });
 afterEach(() => {
@@ -462,6 +468,34 @@ describe('the logo on its own layer', () => {
         expect(log.slice(0, 4)).toEqual(['CLEAR 31', 'CLEAR 34', 'UPDATE 30 movie', 'UPDATE 32 16']);
         expect(log.slice(4)).toEqual(['QUEUE CLEAR', 'QUEUE b', 'QUEUE c']);
         for (const layer of [30, 32]) expect(engine.layers.get(layer)!.data.styling.accentColor).toBe('#222222');
+        expect(logos()).toEqual([1]);
+    });
+
+    it('a logo picture goes to the logo page alone, and to the rows that wait', async () => {
+        await take('a');
+        clean();
+        const image = `assets/${'a'.repeat(64)}.png`;
+        const choose = async (customLogoImage: string) => {
+            listeners.get('caspar://template-deployed')!({ payload: { customLogoSvgPath: '', customLogoImage } });
+            await pass(500);
+        };
+        await choose(image);
+        expect(sent()).toEqual(['CLEAR 31', 'CLEAR 34', `PICTURE ${image}`, 'UPDATE 30 movie', 'UPDATE 32 16', 'QUEUE CLEAR', 'QUEUE b', 'QUEUE c']);
+        expect(engine.layers.get(30)!.data.customLogoImage).toBe(image);
+        expect(engine.layers.get(32)!.data).not.toHaveProperty('customLogoImage');
+        cut().tell();
+        await pass();
+        expect(engine.layers.get(30)!.data.customLogoImage).toBe(image);
+
+        // One that did not reach the template folder is not named, and neither is one that was removed.
+        engine.noPicture = true;
+        await choose(`assets/${'b'.repeat(64)}.png`);
+        expect(engine.layers.get(30)!.data).not.toHaveProperty('customLogoImage');
+        engine.noPicture = false;
+        await choose(image);
+        expect(engine.layers.get(30)!.data.customLogoImage).toBe(image);
+        await choose('');
+        expect(engine.layers.get(30)!.data).not.toHaveProperty('customLogoImage');
         expect(logos()).toEqual([1]);
     });
 
@@ -763,6 +797,21 @@ describe('a restart', () => {
         await pass();
         expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
         expect(Math.max(...logos())).toBe(1);
+    });
+
+    it('of both, with a logo picture: it is put in place before the first page names it', async () => {
+        await start({ connect: false });
+        const image = `assets/${'a'.repeat(64)}.webp`;
+        settings.updateCgAdvisoryFromDeployedPreset({ customLogoImage: image });
+        const connected = aether.casparPlayoutService.connect();
+        await pass(500);
+        await connected;
+        await pass(3000);
+        await take('a');
+        const log = sent();
+        expect(log.filter((line) => line.startsWith('PICTURE'))).toEqual([`PICTURE ${image}`]);
+        expect(log.indexOf(`PICTURE ${image}`)).toBeLessThan(log.findIndex((line) => line.startsWith('ADD 30')));
+        expect(engine.layers.get(30)!.data.customLogoImage).toBe(image);
     });
 
     it('of Aether, with an older page running: it stays, and the rows that wait are queued for it', async () => {

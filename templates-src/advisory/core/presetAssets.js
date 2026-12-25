@@ -32,6 +32,7 @@
         currentPresetAssets.logoSvg,
         'station-logo-svg'
       );
+      showOneLogo();
       applyAssetSvg(
         document.getElementById('rating-badge-container'),
         currentPresetAssets.badgeSvg,

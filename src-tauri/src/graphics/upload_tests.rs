@@ -1,0 +1,455 @@
+//! The pictures here are made up. The small WebP files are written out because `image` writes
+//! only the lossless kind.
+
+use super::assets::sha256;
+use super::bank::Bank;
+use super::tests::Home;
+use super::upload::{choose, import_base64, import_file, limits, place, Imported, Refusal, StationLogo};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use image::codecs::png::{PngDecoder, PngEncoder};
+use image::{DynamicImage, ImageDecoder, ImageEncoder, Rgba, RgbaImage};
+use std::fs;
+use std::path::PathBuf;
+
+const WEBP_LOSSY: &str = "UklGRjQAAABXRUJQVlA4ICgAAABwAQCdASoQABAAAsBMJaACdAFAAAD+7L2IwmknR/89M/9gf/JHwsAA";
+const WEBP_LOSSY_ALPHA: &str = "UklGRl4AAABXRUJQVlA4WAoAAAAQAAAADwAADwAAQUxQSBIAAAABDzD/ERFCLJjMX7o7g4j+hy5WUDggJgAAADABAJ0BKhAAEAACwEwloAADcAD+8fb//BFt/R/e//89L/9EAAAA";
+const WEBP_LOSSLESS: &str = "UklGRh4AAABXRUJQVlA4TBEAAAAvD8ADAAdQjyKXp/+BiOh/AAA=";
+const WEBP_LOSSLESS_ALPHA: &str = "UklGRiYAAABXRUJQVlA4TBoAAAAvD8ADEA8wHoM8PPMf8BALJvOX7s4gov+hCw==";
+const WEBP_ANIMATED: &str = "UklGRsIAAABXRUJQVlA4WAoAAAACAAAADwAADwAAQU5JTQYAAAAAAAAAAABBTk1GRAAAAAAAAAAAAA8AAA8AAGQAAAJWUDggLAAAADABAJ0BKhAAEAABQCYloAADcAD+8Por/w7ubr1rf//eM//+4z//7jP/dwAAQU5NRkoAAAAAAAAAAAAPAAAPAABkAAAAVlA4IDIAAAA0AQCdASoQABAAAAAmJaAAA3AA/uC5f//sZv/+nd//07v7dH//3nz//ufP/+58/5xgAA==";
+
+struct Desk {
+    home: Home,
+    bank: Bank,
+}
+
+impl Desk {
+    fn new() -> Self {
+        let home = Home::new();
+        let bank = home.bank();
+        Self { home, bank }
+    }
+    /// The folder of the graphics pages in CasparCG.
+    fn pages(&self) -> PathBuf {
+        self.home.0.join("template").join("playout")
+    }
+    fn import(&self, bytes: &[u8]) -> Result<Imported, Refusal> {
+        import_base64(&self.bank, "logo.png", &STANDARD.encode(bytes))
+    }
+    fn code(&self, bytes: &[u8]) -> &'static str {
+        self.import(bytes).map(|_| "accepted").unwrap_or_else(|why| why.code)
+    }
+}
+
+fn picture(width: u32, height: u32, corner_alpha: u8) -> DynamicImage {
+    let mut picture = RgbaImage::from_pixel(width, height, Rgba([200, 30, 60, 255]));
+    picture.put_pixel(0, 0, Rgba([0, 0, 0, corner_alpha]));
+    picture.into()
+}
+
+fn encode(picture: &DynamicImage) -> Vec<u8> {
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(picture.as_bytes(), picture.width(), picture.height(), picture.color().into())
+        .unwrap();
+    png
+}
+
+fn png(width: u32, height: u32, corner_alpha: u8) -> Vec<u8> {
+    encode(&picture(width, height, corner_alpha))
+}
+
+/// One chunk of a PNG, with its checksum.
+fn chunk(name: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let body = [name.as_slice(), data].concat();
+    let crc = body.iter().fold(!0_u32, |crc, byte| {
+        (0..8).fold(crc ^ u32::from(*byte), |crc, _| if crc & 1 == 1 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 })
+    });
+    [&(data.len() as u32).to_be_bytes(), body.as_slice(), &(!crc).to_be_bytes()].concat()
+}
+
+fn header(width: u32, height: u32) -> Vec<u8> {
+    [b"\x89PNG\r\n\x1a\n".as_slice(), &chunk(b"IHDR", &[&width.to_be_bytes()[..], &height.to_be_bytes(), &[8, 6, 0, 0, 0]].concat())].concat()
+}
+
+fn svg(inside: &str) -> String {
+    format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 40 20">{inside}</svg>"#)
+}
+
+// --- raster -----------------------------------------------------------------
+
+#[test]
+fn a_picture_is_what_its_bytes_say() {
+    let desk = Desk::new();
+    let webp = |text: &str| STANDARD.decode(text).unwrap();
+    for (bytes, mime, size, alpha) in [
+        (png(16, 20, 0), "image/png", (16, 20), true),
+        (png(16, 20, 254), "image/png", (16, 20), true),
+        // A channel for transparency, and nothing transparent.
+        (png(16, 21, 255), "image/png", (16, 21), false),
+        (encode(&DynamicImage::ImageRgba16(picture(16, 16, 9).into_rgba16())), "image/png", (16, 16), true),
+        (encode(&DynamicImage::ImageRgb8(picture(17, 16, 255).into_rgb8())), "image/png", (17, 16), false),
+        (webp(WEBP_LOSSY), "image/webp", (16, 16), false),
+        (webp(WEBP_LOSSY_ALPHA), "image/webp", (16, 16), true),
+        (webp(WEBP_LOSSLESS), "image/webp", (16, 16), false),
+        (webp(WEBP_LOSSLESS_ALPHA), "image/webp", (16, 16), true),
+        (svg("<g/>").into_bytes(), "image/svg+xml", (40, 20), true),
+    ] {
+        // Every one of them is called logo.png.
+        let got = desk.import(&bytes).unwrap();
+        assert_eq!((got.asset.mime.as_str(), (got.asset.width, got.asset.height), got.asset.has_alpha), (mime, size, alpha));
+        assert_eq!(got.warnings, if alpha { vec![] } else { vec!["no_alpha"] });
+        assert_eq!(desk.bank.read_asset(&got.asset.sha256).unwrap(), bytes);
+        assert_eq!(got.asset.source, "logo.png");
+    }
+}
+
+#[test]
+fn a_file_that_is_not_what_it_claims_or_is_damaged_is_refused() {
+    let desk = Desk::new();
+    let whole = png(64, 64, 0);
+    let animated_png = [&header(16, 16)[..], &chunk(b"acTL", &[0, 0, 0, 1, 0, 0, 0, 0]), &png(16, 16, 0)[33..]].concat();
+    let webp = STANDARD.decode(WEBP_LOSSLESS_ALPHA).unwrap();
+    let lossy = STANDARD.decode(WEBP_LOSSY).unwrap();
+    for (what, bytes, code) in [
+        ("a zip", b"PK\x03\x04\x14\0\0\0".to_vec(), "type_unknown"),
+        ("a JPEG", b"\xff\xd8\xff\xe0\0\x10JFIF".to_vec(), "type_unknown"),
+        ("nothing", vec![], "type_unknown"),
+        ("a compressed SVG", b"\x1f\x8b\x08\0".to_vec(), "type_unknown"),
+        ("only a signature", whole[..8].to_vec(), "image_broken"),
+        ("half a PNG", whole[..whole.len() / 2].to_vec(), "image_broken"),
+        ("half a WebP", webp[..webp.len() / 2].to_vec(), "image_broken"),
+        ("half a lossy WebP", lossy[..lossy.len() / 2].to_vec(), "image_broken"),
+        ("a header without a picture", header(64, 64), "image_broken"),
+        ("a header of 60000x60000", header(60_000, 60_000), "image_size"),
+        ("a header of 4097x16", header(4097, 16), "image_size"),
+        ("1x1", png(1, 1, 0), "image_size"),
+        ("15 high", png(16, 15, 0), "image_size"),
+        ("a moving PNG", animated_png, "image_animated"),
+        ("a moving WebP", STANDARD.decode(WEBP_ANIMATED).unwrap(), "image_animated"),
+    ] {
+        assert_eq!(desk.code(&bytes), code, "{what}");
+    }
+    assert!(!desk.home.folder().join("assets").exists(), "a refused file left something behind");
+}
+
+/// Zeros, packed as tightly as zlib can: `blocks` times 258 of them.
+fn packed_zeros(blocks: usize) -> Vec<u8> {
+    let mut packed = vec![0x78, 0x01];
+    let (mut bits, mut count) = (0_u32, 0);
+    let mut codes = vec![(0b011, 3), (0b0000_1100, 8)]; // The last block, with the fixed codes: one zero.
+    for _ in 0..blocks {
+        codes.extend([(0b1010_0011, 8), (0, 5)]); // 258 more of the same, from one byte back.
+    }
+    codes.extend([(0, 7), (0, 7)]);
+    for (value, length) in codes {
+        bits |= value << count;
+        count += length;
+        while count >= 8 {
+            packed.push(bits as u8);
+            bits >>= 8;
+            count -= 8;
+        }
+    }
+    let adler = ((blocks * 258 + 1) % 65521) as u32;
+    packed.extend((adler << 16 | 1).to_be_bytes());
+    packed
+}
+
+#[test]
+fn what_a_decoder_unpacks_has_a_limit() {
+    let desk = Desk::new();
+    let small = png(16, 16, 0);
+    let with_profile = |blocks| {
+        [&small[..33], &chunk(b"iCCP", &[b"p\0\0".as_slice(), &packed_zeros(blocks)].concat()), &small[33..]].concat()
+    };
+    let profile = |bytes: &[u8]| {
+        let mut decoder = PngDecoder::with_limits(std::io::Cursor::new(bytes), limits()).unwrap();
+        decoder.icc_profile().unwrap().map(|profile| profile.len())
+    };
+    assert_eq!(profile(&with_profile(10)), Some(2581));
+    // About 1 MB that unpacks to 200 MB. The decoder stops at the limit and goes on without it.
+    let bomb = with_profile(800_000);
+    assert!(bomb.len() < 2 * 1024 * 1024);
+    assert_eq!(profile(&bomb), None);
+    assert_eq!(desk.code(&bomb), "accepted");
+
+    // A small WebP with a frame of 16383x16383 inside.
+    let mut webp = STANDARD.decode(WEBP_LOSSY_ALPHA).unwrap();
+    let frame = webp.windows(3).position(|bytes| bytes == [0x9d, 0x01, 0x2a]).unwrap() + 3;
+    webp[frame..frame + 4].copy_from_slice(&[0xff, 0x3f, 0xff, 0x3f]);
+    assert_eq!(desk.code(&webp), "image_size");
+
+    // The largest picture that is allowed fits in the limits.
+    assert_eq!(desk.code(&png(4096, 4096, 0)), "accepted");
+}
+
+#[test]
+fn the_size_of_the_file_is_checked_before_what_is_in_it() {
+    let desk = Desk::new();
+    let long = |start: &[u8], len: usize| {
+        let mut bytes = start.to_vec();
+        bytes.resize(len, b' ');
+        bytes
+    };
+    assert_eq!(desk.code(&long(b"<svg", 512 * 1024 + 1)), "file_too_large");
+    assert_eq!(desk.code(&long(b"<svg", 512 * 1024)), "svg_broken");
+    assert_eq!(desk.code(&long(b"\x89PNG\r\n\x1a\n", 10 * 1024 * 1024 + 1)), "file_too_large");
+    assert_eq!(import_base64(&desk.bank, "x", &"A".repeat(20 * 1024 * 1024)).unwrap_err().code, "file_too_large");
+    assert_eq!(import_base64(&desk.bank, "x", "not base64").unwrap_err().code, "file_unreadable");
+
+    // The same limits for a file on the disk, which is not read to its end.
+    let file = desk.home.0.join("big.png");
+    for (start, len) in [(b"<svg".as_slice(), 512 * 1024 + 1), (b"\x89PNG\r\n\x1a\n", 10 * 1024 * 1024 + 1)] {
+        fs::write(&file, long(start, len)).unwrap();
+        assert_eq!(import_file(&desk.bank, &file).unwrap_err().code, "file_too_large");
+    }
+}
+
+#[test]
+fn only_a_plain_file_is_read() {
+    let desk = Desk::new();
+    let code = |path: PathBuf| import_file(&desk.bank, &path).unwrap_err().code;
+    assert_eq!(code(desk.home.0.clone()), "file_not_plain");
+    assert_eq!(code(r"\\.\pipe\aether-no-such-pipe".into()), "file_not_plain");
+    assert_eq!(code("logo.png".into()), "file_not_plain");
+    assert_eq!(code(desk.home.0.join("missing.png")), "file_unreadable");
+
+    let file = desk.home.0.join("Λογότυπο.svg");
+    let bytes = png(700, 300, 0);
+    fs::write(&file, &bytes).unwrap();
+    let asset = import_file(&desk.bank, &file).unwrap().asset;
+    assert_eq!((asset.source.as_str(), asset.mime.as_str(), asset.sha256), ("Λογότυπο.svg", "image/png", sha256(&bytes)));
+}
+
+#[test]
+fn the_same_file_twice_is_one_picture() {
+    let desk = Desk::new();
+    for bytes in [png(20, 20, 0), svg("<g/>").into_bytes()] {
+        let first = desk.import(&bytes).unwrap().asset;
+        assert_eq!(import_base64(&desk.bank, "copy", &STANDARD.encode(&bytes)).unwrap().asset, first);
+    }
+    let count = desk.bank.with(|conn| Ok(conn.query_row("SELECT count(*) FROM asset", [], |r| r.get::<_, i64>(0))?));
+    assert_eq!(count.unwrap(), 2);
+}
+
+// --- SVG ----------------------------------------------------------------------
+
+#[test]
+fn an_svg_that_only_draws_is_taken() {
+    let desk = Desk::new();
+    for text in [
+        svg(r##"<defs><linearGradient id="a"><stop offset="0" stop-color="#fff"/></linearGradient></defs><rect width="9" height="9" fill="url(#a)"/><use xlink:href="#a"/><use href="#a"/>"##),
+        svg(r##"<style>.a{fill:url( "#a" )} .b{fill:#123;content:"\201C"}</style><path class="a" style="fill:url('#a')" d="M0 0"/>"##),
+        svg("<style><![CDATA[.a > .b{fill:red}]]></style><text font-family=\"'Some Face'\">Α &amp; Β &#169;</text>"),
+        // What Inkscape writes.
+        r##"<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+            <!-- Created with Inkscape (http://www.inkscape.org/) -->
+            <svg width="10mm" height="10mm" viewBox="0 0 10 10" id="svg1" xmlns="http://www.w3.org/2000/svg"
+              xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+              xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:cc="http://creativecommons.org/ns#" xmlns:dc="http://purl.org/dc/elements/1.1/"
+              sodipodi:docname="logo.svg" inkscape:export-filename="file:///C:/x.png">
+              <sodipodi:namedview id="n" pagecolor="#fff"><inkscape:grid type="xygrid"/></sodipodi:namedview>
+              <metadata><rdf:RDF><cc:Work rdf:about=""><dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/></cc:Work></rdf:RDF></metadata>
+              <g inkscape:groupmode="layer"><circle cx="5" cy="5" r="4"/></g></svg>"##.to_string(),
+        format!("\u{feff}{}", svg("<g/>")),
+    ] {
+        desk.import(text.as_bytes()).unwrap_or_else(|why| panic!("{why:?} for {text}"));
+    }
+}
+
+#[test]
+fn an_svg_that_could_do_more_is_refused_in_plain_sight_and_in_disguise() {
+    let desk = Desk::new();
+    let deep = |levels: usize| svg(&format!("{}{}", "<g>".repeat(levels), "</g>".repeat(levels)));
+    let xhtml = r#"xmlns:h="http://www.w3.org/1999/xhtml""#;
+    let table: Vec<(&str, String)> = vec![
+        // Elements.
+        ("svg_element", svg("<script>alert(1)</script>")),
+        ("svg_element", svg(r#"<s:script xmlns:s="http://www.w3.org/2000/svg">alert(1)</s:script>"#)),
+        ("svg_element", svg(&format!("<h:script {xhtml}>alert(1)</h:script>"))),
+        ("svg_element", svg(&format!("<metadata><h:script {xhtml}>alert(1)</h:script></metadata>"))),
+        ("svg_element", svg(r#"<metadata><h:script xmlns:h="http://www.w3.org/1999/&#120;html"/></metadata>"#)),
+        ("svg_element", svg(r#"<g xmlns:inkscape="http://www.w3.org/2000/&#115;vg"><inkscape:script/></g>"#)),
+        ("svg_element", svg(r#"<script xmlns=""/>"#)),
+        ("svg_element", svg("<SCRIPT/>")),
+        ("svg_element", svg("<foreignObject/>")),
+        ("svg_element", svg(r#"<s:foreignObject xmlns:s="http://www.w3.org/2000/svg"/>"#)),
+        ("svg_element", svg("<iframe/>")),
+        ("svg_element", svg(&format!("<h:iframe {xhtml}/>"))),
+        ("svg_element", svg(r##"<a href="#x"><g/></a>"##)),
+        ("svg_element", svg(r##"<use href="#x"><animate attributeName="href" to="javascript:alert(1)"/></use>"##)),
+        ("svg_element", svg(r##"<use href="#x"><s:set xmlns:s="http://www.w3.org/2000/svg" attributeName="href"/></use>"##)),
+        ("svg_element", svg("<handler/>")),
+        // Handlers.
+        ("svg_attribute", svg(r#"<g onload="x()"/>"#)),
+        ("svg_attribute", svg(r#"<g onLoad="x()"/>"#)),
+        ("svg_attribute", svg(r#"<g xlink:onclick="x()"/>"#)),
+        ("svg_attribute", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1" onload="x()"/>"#.into()),
+        // Addresses.
+        ("svg_link", svg(r#"<use href="other.svg#a"/>"#)),
+        ("svg_link", svg(r#"<use xlink:href="//x.example/a.svg#a"/>"#)),
+        ("svg_link", svg(r#"<use y:href="a.svg#a" xmlns:y="http://www.w3.org/1999/xlink"/>"#)),
+        ("svg_link", svg(r#"<image href="C:\x.png"/>"#)),
+        ("svg_link", svg(r#"<image href="data:image/png;base64,AAAA"/>"#)),
+        ("svg_link", svg(r#"<feImage href="https://x.example/a.png"/>"#)),
+        ("svg_link", svg(r##"<g xml:base="x/"><use href="#a"/></g>"##)),
+        ("svg_link", svg(r#"<g class="javascript:alert(1)"/>"#)),
+        ("svg_link", svg(r#"<g class="&#106;avascript:alert(1)"/>"#)),
+        ("svg_link", svg(r#"<g class="JAVA&#10;SCRIPT&#x3a;alert(1)"/>"#)),
+        ("svg_link", svg(r#"<g class="file:///c:/x"/>"#)),
+        ("svg_link", svg(r#"<g class="h&#116;tp://x.example"/>"#)),
+        ("svg_link", svg(r#"<g class="d&#97;ta:text/html,x"/>"#)),
+        ("svg_link", svg(r#"<g fill="url(x.svg#a)"/>"#)),
+        ("svg_link", svg(r#"<g fill="url(&quot;//x.example/a#b&quot;)"/>"#)),
+        ("svg_link", svg(r#"<g fill="\75 rl(//x.example/a)"/>"#)),
+        ("svg_link", svg(r##"<g style="fill:url(#a);mask:u\72l(//x.example/a)"/>"##)),
+        ("svg_link", svg(r##"<g style="mask:url(#a"/>"##)),
+        ("svg_link", svg(r#"<g style="width:expression(alert(1))"/>"#)),
+        ("svg_link", svg(r#"<g style="width:e\78pression(alert(1))"/>"#)),
+        // CSS.
+        ("svg_css", svg("<style>@import '//x.example/a.css';</style>")),
+        ("svg_css", svg(r"<style>@\69mport '//x.example/a.css';</style>")),
+        ("svg_css", svg("<style>@im<!-- -->port '//x.example/a.css';</style>")),
+        ("svg_css", svg("<style>@im<![CDATA[port]]> '//x.example/a.css';</style>")),
+        ("svg_css", svg("<style>@&#105;mport '//x.example/a.css';</style>")),
+        ("svg_css", svg("<style>@font-face{font-family:x}</style>")),
+        ("svg_css", svg(r"<style>@FONT\2d face{font-family:x}</style>")),
+        ("svg_css", svg("<style>g{fill:url(//x.example/a)}</style>")),
+        ("svg_css", svg("<style>g{background:-webkit-image-set('//x.example/a' 1x)}</style>")),
+        ("svg_css", svg("<style>g{}<g/></style>")),
+        ("svg_css", svg(r#"<s:style xmlns:s="http://www.w3.org/2000/svg">@import '//x.example'</s:style>"#)),
+        // The document.
+        ("svg_doctype", format!("<!DOCTYPE svg>{}", svg(""))),
+        ("svg_doctype", format!(r#"<!DOCTYPE svg [<!ENTITY a "javascript:x">]>{}"#, svg(r#"<g class="&a;"/>"#))),
+        ("svg_broken", svg(r#"<g class="&a;"/>"#)),
+        ("svg_broken", svg("&a;")),
+        ("svg_instruction", format!(r#"<?xml-stylesheet href="x.css"?>{}"#, svg(""))),
+        ("svg_instruction", svg("<?php x ?>")),
+        ("svg_too_complex", deep(64)),
+        ("svg_too_complex", svg(&"<g/>".repeat(5000))),
+        ("svg_encoding", format!(r#"<?xml version="1.0" encoding="utf-7"?>{}"#, svg(""))),
+        ("svg_root", r#"<html xmlns="http://www.w3.org/1999/xhtml"><svg/></html>"#.into()),
+        ("svg_root", r#"<svg viewBox="0 0 1 1"/>"#.into()),
+        ("svg_root", r#"<svg xmlns="http://www.w3.org/1999/xhtml" viewBox="0 0 1 1"/>"#.into()),
+        ("svg_root", r#"<s:svg xmlns:s="http://www.w3.org/2000/svg" viewBox="0 0 1 1"/>"#.into()),
+        ("svg_root", "<!-- nothing -->".into()),
+        ("svg_broken", svg("<g>")),
+        ("svg_broken", svg("<g></b>")),
+        ("svg_broken", svg("").replace("</svg>", "<g")),
+        ("svg_broken", svg(r#"<g id="a" id="b"/>"#)),
+        ("svg_broken", svg("<nobody:g/>")),
+        ("svg_broken", svg("\u{1}")),
+        ("svg_broken", format!("{}<g/>", svg(""))),
+        ("svg_broken", format!("{}text", svg(""))),
+        ("svg_no_size", r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#.into()),
+        ("svg_no_size", r#"<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%"/>"#.into()),
+        ("svg_no_size", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 0 NaN" width="9"/>"#.into()),
+    ];
+    for (code, text) in &table {
+        assert_eq!(desk.code(text.as_bytes()), *code, "{text}");
+    }
+    let utf16: Vec<u8> = [0xfeff_u16].into_iter().chain(svg("").encode_utf16()).flat_map(u16::to_le_bytes).collect();
+    assert_eq!(desk.code(&utf16), "svg_encoding");
+    assert_eq!(desk.code(&[svg("").as_bytes(), b"<!-- \xe1 -->"].concat()), "svg_encoding");
+
+    // One less is allowed.
+    assert_eq!(desk.code(deep(63).as_bytes()), "accepted");
+    assert_eq!(desk.code(svg(&"<g/>".repeat(4999)).as_bytes()), "accepted");
+}
+
+#[test]
+fn the_size_of_an_svg_is_its_view_box_or_its_width_and_height() {
+    let desk = Desk::new();
+    for (attributes, size) in [
+        (r#"viewBox="0 0 120.4 60" width="5" height="5""#, (120, 60)),
+        (r#"viewBox="-1,-1,30,0.2""#, (30, 1)),
+        (r#"width="30" height="20px""#, (30, 20)),
+        (r#"width="1in" height="25.4mm""#, (96, 96)),
+        (r#"viewBox="0 0 0 0" width="72pt" height="8""#, (96, 8)),
+    ] {
+        let got = desk.import(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" {attributes}/>"#).as_bytes()).unwrap();
+        let asset = &got.asset;
+        assert_eq!((asset.width, asset.height), size, "{attributes}");
+        // The page cannot scale a drawing without a viewBox: it shows the corner that fits.
+        assert_eq!(got.warnings, if size == (120, 60) || size == (30, 1) { vec![] } else { vec!["no_view_box"] }, "{attributes}");
+    }
+}
+
+// --- the station logo -----------------------------------------------------------
+
+#[test]
+fn a_picture_is_in_place_for_casparcg_before_it_is_named() {
+    let desk = Desk::new();
+    let bytes = png(30, 30, 0);
+    let sha = desk.import(&bytes).unwrap().asset.sha256;
+    let logo = choose(&desk.bank, &desk.pages(), Some(&sha)).unwrap();
+    assert_eq!(logo, StationLogo { custom_logo_svg_path: String::new(), custom_logo_image: format!("assets/{sha}.png") });
+    assert_eq!(fs::read(desk.pages().join(&logo.custom_logo_image)).unwrap(), bytes);
+    assert_eq!(choose(&desk.bank, &desk.pages(), None).unwrap(), StationLogo::default());
+
+    let webp = desk.import(&STANDARD.decode(WEBP_LOSSY_ALPHA).unwrap()).unwrap().asset.sha256;
+    assert!(choose(&desk.bank, &desk.pages(), Some(&webp)).unwrap().custom_logo_image.ends_with(".webp"));
+}
+
+#[test]
+fn a_deploy_that_fails_names_no_picture() {
+    let desk = Desk::new();
+    let sha = desk.import(&png(30, 30, 0)).unwrap().asset.sha256;
+    // A file where the folder must be.
+    fs::create_dir_all(desk.pages()).unwrap();
+    fs::write(desk.pages().join("assets"), "in the way").unwrap();
+    assert_eq!(choose(&desk.bank, &desk.pages(), Some(&sha)).unwrap_err().code, "deploy_failed");
+    assert_eq!(place(&desk.bank, &desk.pages(), &format!("assets/{sha}.png")).unwrap_err().code, "deploy_failed");
+}
+
+#[test]
+fn a_picture_that_is_missing_or_damaged_in_the_template_folder_comes_back() {
+    let desk = Desk::new();
+    let bytes = png(30, 30, 0);
+    let sha = desk.import(&bytes).unwrap().asset.sha256;
+    let image = format!("assets/{sha}.png");
+    let file = desk.pages().join(&image);
+    // Aether starts again: only the name is known.
+    for damage in [None, Some(&bytes[..9]), Some(b"other".as_slice())] {
+        if let Some(damage) = damage {
+            fs::write(&file, damage).unwrap();
+        }
+        place(&desk.home.bank(), &desk.pages(), &image).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+    }
+
+    // The bank lost it. What CasparCG has is still good.
+    fs::remove_dir_all(desk.home.folder().join("assets")).unwrap();
+    place(&desk.bank, &desk.pages(), &image).unwrap();
+    fs::remove_file(&file).unwrap();
+    assert_eq!(place(&desk.bank, &desk.pages(), &image).unwrap_err().code, "bank_unavailable");
+    assert!(!file.exists());
+}
+
+#[test]
+fn only_a_picture_of_the_bank_has_a_name() {
+    let desk = Desk::new();
+    let sha = desk.import(&png(30, 30, 0)).unwrap().asset.sha256;
+    let up = format!("assets/../{sha}.png");
+    for image in ["", "assets/x.png", &up, &format!("assets/{sha}.svg"), &format!("assets/{sha}.webp"), &format!("assets/{}.png", "0".repeat(64)), &format!("assets/{}.png", sha.to_uppercase())] {
+        assert_eq!(place(&desk.bank, &desk.pages(), image).unwrap_err().code, "asset_unknown", "{image}");
+    }
+    for sha in ["", "..", &"0".repeat(64)] {
+        assert_eq!(choose(&desk.bank, &desk.pages(), Some(sha)).unwrap_err().code, "asset_unknown", "{sha}");
+    }
+    assert!(!desk.pages().exists());
+}
+
+#[test]
+fn an_svg_logo_is_a_file_that_the_present_reader_takes() {
+    let desk = Desk::new();
+    let text = svg("<g/>");
+    let sha = desk.import(format!("\u{feff}{text}").as_bytes()).unwrap().asset.sha256;
+    let logo = choose(&desk.bank, &desk.pages(), Some(&sha)).unwrap();
+    assert!(logo.custom_logo_svg_path.ends_with(&format!("{sha}.svg")) && logo.custom_logo_image.is_empty());
+    let read = tauri::async_runtime::block_on(crate::caspar_config::read_svg_file(logo.custom_logo_svg_path.clone()));
+    assert_eq!(read.unwrap(), text);
+
+    fs::write(&logo.custom_logo_svg_path, "<svg/>").unwrap();
+    assert_eq!(choose(&desk.bank, &desk.pages(), Some(&sha)).unwrap_err().code, "bank_unavailable");
+}

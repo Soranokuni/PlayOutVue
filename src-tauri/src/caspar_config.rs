@@ -421,7 +421,7 @@ pub const TEMPLATE_FONTS: &[(&str, &[u8])] = &[
     ("roboto-mono-latin.woff2", include_bytes!("../../public/templates/playout/fonts/roboto-mono-latin.woff2")),
 ];
 
-fn resolve_caspar_template_dir<R: Runtime>(app: Option<&AppHandle<R>>, explicit: Option<&str>) -> PathBuf {
+pub(crate) fn resolve_caspar_template_dir<R: Runtime>(app: Option<&AppHandle<R>>, explicit: Option<&str>) -> PathBuf {
     if let Some(p) = explicit {
         let trimmed = p.trim();
         if !trimmed.is_empty() {
@@ -476,7 +476,7 @@ fn resolve_caspar_template_dir<R: Runtime>(app: Option<&AppHandle<R>>, explicit:
 
 /// Writes a file and reads it back: a deploy must not say "done" about a file
 /// that CasparCG cannot read, or that something else changed on the way.
-fn write_and_verify(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_and_verify(path: &Path, bytes: &[u8]) -> Result<(), String> {
     crate::atomic_fs::write_atomic(path, bytes)
         .map_err(|e| format!("Failed to write template '{}': {}", path.display(), e))?;
     let written = std::fs::read(path)
@@ -640,6 +640,18 @@ pub async fn deploy_caspar_templates<R: Runtime>(
         preset.as_ref(),
         overwrite_files,
     )?;
+
+    // The station logo, when it is a picture. Without it the pages show the logo of the look, and
+    // Aether does not name it, so a failure here is said, not returned.
+    if let Some(image) = preset.as_ref().and_then(|p| p["customLogoImage"].as_str()).filter(|image| !image.is_empty()) {
+        match crate::graphics::place_logo_image(&app, target_dir.clone(), image.to_string()).await {
+            Ok(()) => deployed.push(format!("playout/{image}")),
+            Err(why) => {
+                log::error!("the station logo was not deployed: {why}");
+                skipped.push(format!("playout/{image} ({why})"));
+            }
+        }
+    }
 
     // PlayOut fork: the fallback slate (`FALLBACK 1-10 "playout/emergency" LOOP`)
     // lives in the media folder, next to the clips.
@@ -852,7 +864,8 @@ pub async fn read_svg_file(path: String) -> Result<String, String> {
     if !looks_like_svg(&content) {
         return Err("File does not contain an <svg> root element".to_string());
     }
-    Ok(content)
+    // The page parses this as XML, where a byte order mark is not allowed inside a string.
+    Ok(content.trim_start_matches('\u{feff}').to_string())
 }
 
 /// Cheap structural check: after an optional XML declaration / comments /

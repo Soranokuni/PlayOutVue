@@ -91,20 +91,7 @@
         if (parsed.warning_hold_time !== undefined) currentConfig.warning_hold_time = parseFloat(parsed.warning_hold_time) || 30.0;
         if (parsed.show_explanation !== undefined) currentConfig.show_explanation = !!parsed.show_explanation;
 
-        // Custom Station Logo SVG override. Audit T2-7: the markup comes
-        // from an arbitrary file on disk (read_svg_file); sanitise it before
-        // it enters the on-air DOM.
-        if (parsed.customLogoSvg) {
-          const logoContainer = document.getElementById('station-logo-container');
-          if (logoContainer) {
-            const safeSvg = sanitizeSvgMarkup(parsed.customLogoSvg);
-            if (safeSvg) {
-              logoContainer.replaceChildren(safeSvg);
-            } else {
-              console.warn('[advisory] customLogoSvg rejected by sanitizer');
-            }
-          }
-        }
+        if (!logoIsElsewhere) setStationLogo(parsed.customLogoSvg, parsed.customLogoImage);
 
         // Per-rating custom badge SVGs. PlayOut reads these off disk from
         // cgAdvisoryConfig.customRatingSvgPaths and has been sending them all

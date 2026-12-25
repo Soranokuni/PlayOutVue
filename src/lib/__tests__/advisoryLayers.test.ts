@@ -97,6 +97,33 @@ describe('who draws the logo', () => {
         expect(el('advisory-stage').style.display).toBe('none');
     });
 
+    it('is the station\'s own drawing only while the payload has one', () => {
+        for (const file of ['logo.html', 'advisory.html']) {
+            const page = open(file);
+            const seen = () => Array.from(el('station-logo-container').children).filter((logo) => (logo as HTMLElement).style.display !== 'none');
+            const own = (colour: string) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9"><rect id="sitia-logo-chassis" width="9" height="9" fill="${colour}"/></svg>`;
+            page.update(payload());
+            expect(seen().map((logo) => logo.id)).toEqual(['station-logo-svg']);
+            page.update(payload({ customLogoSvg: own('red') }));
+            const drawn = seen();
+            expect(drawn).toHaveLength(1);
+            expect(drawn[0]!.innerHTML).toContain('red');
+            // The same again is left alone; another one takes its place; one that is no SVG does not.
+            page.update(payload({ customLogoSvg: own('red') }));
+            expect(seen()[0]).toBe(drawn[0]);
+            page.update(payload({ customLogoSvg: own('blue') }));
+            page.update(payload({ customLogoSvg: '<p>' }));
+            page.update(payload({ customLogoImage: 'assets/../x.png' }));
+            expect(seen()).toHaveLength(1);
+            expect(seen()[0]!.innerHTML).toContain('blue');
+            // Gone from the settings: the preset's logo, as the preset is by now.
+            page.update(payload({}, { logoShape: 'circle' }));
+            expect(seen().map((logo) => logo.id)).toEqual(['station-logo-svg']);
+            expect(el('sitia-logo-chassis').localName).toBe('circle');
+            expect(el('station-logo-container').children).toHaveLength(1);
+        }
+    });
+
     it('is decided by every payload', () => {
         const page = open('advisory.html');
         page.update(payload());

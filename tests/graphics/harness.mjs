@@ -42,6 +42,9 @@ html,body{margin:0;background:transparent;overflow:hidden}
 const changes = new Map()
 export const change = (key, ...pairs) => changes.set(key, pairs)
 
+/** Pictures next to a template: name -> bytes, or a promise of them for one that is slow. None is on the disk. */
+export const pictures = new Map()
+
 /** The tests move time by hand, so what a template leaves to the wall clock would go unseen. First in <head>. */
 const WATCH = `<script>
 window.__timers = []
@@ -67,6 +70,8 @@ function answer(request, response) {
   if (!rest.length || name.startsWith('..')) return response.writeHead(404).end()
   const type = TYPES[path.extname(name)] ?? 'application/octet-stream'
   if (root === 'reference') return send(type, readApproved(name.replaceAll('\\', '/')))
+  if (pictures.has(name.replaceAll('\\', '/')))
+    return void Promise.resolve(pictures.get(name.replaceAll('\\', '/'))).then((bytes) => send('image/png', bytes))
   const file = path.join(TEMPLATES, name)
   if (!existsSync(file)) return response.writeHead(404).end()
   if (!changes.has(root) || !file.endsWith('.html')) return send(type, readFileSync(file))

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use tauri::{AppHandle, Manager, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -525,7 +525,8 @@ Connection: close\r\n\r\n";
         }
         ("POST", "/api/save-default-preset") => {
             match parse_preset_body(&body) {
-                Ok(preset) => {
+                Ok(mut preset) => {
+                    keep_station_logo(&app, &mut preset);
                     let res = save_default_preset_and_sync(&app, &preset).await;
                     match res {
                         // This route promises only the save; the page asks for
@@ -554,7 +555,8 @@ Connection: close\r\n\r\n";
             let mut outcome: Result<(), String> = Ok(());
             if !body.trim().is_empty() {
                 match parse_preset_body(&body) {
-                    Ok(preset) => {
+                    Ok(mut preset) => {
+                        keep_station_logo(&app, &mut preset);
                         outcome = save_default_preset_and_sync(&app, &preset).await.and_then(|s| s.deployed()).map(|_| ());
                         deployed_preset = Some(preset);
                     }
@@ -848,6 +850,51 @@ pub async fn put_preset_on_air<R: Runtime>(
     Ok(deploy_preset(app, preset).await)
 }
 
+/// The keys of a look that name the station logo (`graphics::StationLogo`).
+const LOGO_KEYS: [&str; 2] = ["customLogoSvgPath", "customLogoImage"];
+
+/// Writes the choice of the station logo into the look on air and tells the graphics and the
+/// screens, as a deploy does. The pages in the template folder do not change.
+pub fn put_logo_in_look<R: Runtime>(app: &AppHandle<R>, logo: &crate::graphics::StationLogo) -> Result<(), String> {
+    let choice = serde_json::to_value(logo).map_err(|e| e.to_string())?;
+    let look = match load_saved_default_preset(app).filter(serde_json::Value::is_object) {
+        Some(mut look) => {
+            let previous = std::fs::read_to_string(get_preset_storage_path(app)).ok();
+            set_logo_keys(&mut look, &choice);
+            write_preset_file(app, &look)?;
+            crate::graphics::look_saved(app, previous, look.clone());
+            look
+        }
+        // No look was ever saved here: only the settings of Aether hold the choice. A look with
+        // nothing but a logo in it would change everything else on air.
+        None => choice,
+    };
+    app.emit("caspar://template-deployed", &look).map_err(|e| format!("The logo is saved, but the graphics were not told: {e}"))
+}
+
+fn set_logo_keys(look: &mut serde_json::Value, from: &serde_json::Value) {
+    for key in LOGO_KEYS {
+        if let Some(value) = from.get(key) {
+            look[key] = value.clone();
+        }
+    }
+}
+
+/// The station logo is chosen in Aether. A Studio that was opened before the choice, or that
+/// deploys an old preset, does not take it back.
+fn keep_station_logo<R: Runtime>(app: &AppHandle<R>, preset: &mut serde_json::Value) {
+    if let Some(current) = load_saved_default_preset(app) {
+        keep_logo_of(&current, preset);
+    }
+}
+
+fn keep_logo_of(current: &serde_json::Value, preset: &mut serde_json::Value) {
+    // This key is there once a logo was chosen. Until then a preset may bring its own path, as ever.
+    if current.get("customLogoImage").is_some() {
+        set_logo_keys(preset, current);
+    }
+}
+
 fn write_preset_file<R: Runtime>(app: &AppHandle<R>, preset: &serde_json::Value) -> Result<(), String> {
     let preset_json = serde_json::to_string_pretty(preset).map_err(|e| e.to_string())?;
 
@@ -923,6 +970,26 @@ mod tests {
             .deployed()
             .unwrap_err();
         assert!(err.contains("saved") && err.contains("X:/advisory.html"), "{err}");
+    }
+
+    #[test]
+    fn the_studio_does_not_take_the_station_logo_back() {
+        let keep = |current: serde_json::Value, mut preset: serde_json::Value| {
+            keep_logo_of(&current, &mut preset);
+            preset
+        };
+        let stale = json!({ "logoSize": 90, "customLogoSvgPath": "C:/old.svg" });
+        assert_eq!(
+            keep(json!({ "logoSize": 88, "customLogoSvgPath": "", "customLogoImage": "assets/a.png" }), stale.clone()),
+            json!({ "logoSize": 90, "customLogoSvgPath": "", "customLogoImage": "assets/a.png" }),
+        );
+        // Removed by the operator, and still in the Studio.
+        assert_eq!(
+            keep(json!({ "customLogoSvgPath": "", "customLogoImage": "" }), json!({ "customLogoImage": "assets/a.png" })),
+            json!({ "customLogoSvgPath": "", "customLogoImage": "" }),
+        );
+        // Never chosen in Aether: as before.
+        assert_eq!(keep(json!({ "customLogoSvgPath": "" }), stale.clone()), stale);
     }
 
     #[test]

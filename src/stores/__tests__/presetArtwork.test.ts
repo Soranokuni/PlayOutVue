@@ -12,4 +12,13 @@ describe('the artwork of a deployed preset', () => {
     settings.updateCgAdvisoryFromDeployedPreset({ themeName: 'frosted' })
     expect(settings.cgAdvisoryConfig.assets).toBeUndefined()
   })
+
+  it('names the picture that is the station logo, until a look without one', () => {
+    const settings = useSettingsStore()
+    const image = `assets/${'a'.repeat(64)}.png`
+    settings.updateCgAdvisoryFromDeployedPreset({ customLogoSvgPath: '', customLogoImage: image })
+    expect(settings.cgAdvisoryConfig.customLogoImage).toBe(image)
+    settings.updateCgAdvisoryFromDeployedPreset({ themeName: 'frosted' })
+    expect(settings.cgAdvisoryConfig).not.toHaveProperty('customLogoImage')
+  })
 })

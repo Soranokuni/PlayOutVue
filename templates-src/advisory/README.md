@@ -65,6 +65,11 @@ it, and `logo.html`, in the template folder of the running engine.
 `row` in the payload is the tag of the row on air. The same data with the same
 `row`, sent again while the texts still move, leaves them running.
 
+The station's own logo comes as `customLogoSvg` (markup) or `customLogoImage`
+(`assets/<sha256>.png` or `.webp`, a file next to the page). A picture takes the
+place of the logo that is there when it can be painted, and not before. Without
+either field the logo of the preset comes back with the same update.
+
 In the engine a page stays unpainted (`html.waiting`) until its first `update()`
 or `play()`.
 
