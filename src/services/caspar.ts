@@ -769,6 +769,8 @@ interface ForkClipRecord extends ForkClip {
     rowId: string;
     tag: string;
     fingerprint: string;
+    /** `forkStyleKey()` of its graphics. A take is drawn with the design of that moment. */
+    style?: string;
     /** Its `ONAIR` lines add the advisory template (instead of updating it). */
     addsTemplate: boolean;
 }
@@ -783,6 +785,13 @@ const forkClips = new Map<string, ForkClipRecord>();
 let forkWaitingTags: string[] = [];
 /** The logical foreground: the take just PLAYed, or the item last reported on air. */
 let forkForegroundTag: string | null = null;
+/** When the item on air reaches its end, by our clock. 0: not known. */
+let forkOnAirEndsAt = 0;
+/**
+ * Closer to the cut than this, a new design does not touch the next clip. Queued again so late it
+ * is not decoded in time, and the clip on air freezes on its last frame (4 frames at 0.3 s).
+ */
+const FORK_DESIGN_GUARD_MS = 3_000;
 /** A take whose `onair` has not arrived yet. */
 let forkPendingTakeTag: string | null = null;
 let forkTakeCounter = 0;
@@ -831,6 +840,7 @@ function resetForkState() {
     forkClips.clear();
     forkWaitingTags = [];
     forkForegroundTag = null;
+    forkOnAirEndsAt = 0;
     forkPendingTakeTag = null;
     forkTemplateScheduled = false;
     forkLiveOnAir = false;
@@ -1038,6 +1048,12 @@ async function runForkSync(): Promise<void> {
     }
 
     const desired = rows.map((row) => ({ id: row.id, fingerprint: forkFingerprint(row, style) }));
+    const next = forkClips.get(forkWaitingTags[0] ?? '');
+    if (next && next.rowId === rows[0]?.id && forkOnAirEndsAt > 0 && forkOnAirEndsAt - Date.now() < FORK_DESIGN_GUARD_MS
+        && next.fingerprint === forkFingerprint(rows[0], next.style)) {
+        // Only the design differs. It gets the new one on air (`redrawInNewDesign`).
+        desired[0]!.fingerprint = next.fingerprint;
+    }
     const known = new Map<string, string>([...forkClips].map(([tag, clip]) => [tag, clip.fingerprint]));
     const channel = PROGRAM_CHANNEL;
     const layer = CASPAR_LAYERS.video;
@@ -1087,7 +1103,7 @@ async function runForkSync(): Promise<void> {
                 if (reply.code !== 409) flagForkRowError(row, `QUEUE of ${describeForkItem(row)} refused: ${reply.body}`);
                 return reply.code;
             }
-            forkClips.set(tag, { ...clip, rowId: row.id, tag, fingerprint: desired[index]!.fingerprint, addsTemplate });
+            forkClips.set(tag, { ...clip, rowId: row.id, tag, fingerprint: desired[index]!.fingerprint, style, addsTemplate });
             if (addsTemplate) forkTemplateScheduled = true;
             forkWaitingTags = [...forkWaitingTags, tag];
             await attachForkOnair(tag, actions);
@@ -1206,6 +1222,15 @@ function onForkFallbackOnAir(event: EngineEvent) {
     }
 }
 
+/** The row aired with the design it was queued with. If there is a newer one, draw it now. */
+async function redrawInNewDesign(tag: string, record: ForkClipRecord, item: PlayoutItem): Promise<void> {
+    if (record.style === undefined) return;
+    const style = await forkStyleKey();
+    if (record.style === style || forkForegroundTag !== tag || !isForkMode()) return;
+    record.style = style;
+    await casparPlayoutService.applyComplianceForItem?.(item);
+}
+
 function onForkOnAir(event: EngineEvent) {
     const tag = event.tag;
     if (!tag) return;
@@ -1255,6 +1280,7 @@ function onForkOnAir(event: EngineEvent) {
     consecutiveSkips = 0;
     const offsetMs = resumeOffsetFor(rowId);
     const durationMs = record?.durationMs ?? 0;
+    forkOnAirEndsAt = durationMs > 0 ? Date.now() + durationMs : 0;
     updateDisplayedTime(offsetMs);
     currentCasparDurationMs.value = durationMs + offsetMs;
     useRundownStore().startPlaybackProgressTimer(rowId, durationMs + offsetMs, Date.now() - offsetMs);
@@ -1271,6 +1297,9 @@ function onForkOnAir(event: EngineEvent) {
             isAdopted: true,
             elapsedMs: record.trimInMs,
         }).catch((error: any) => console.warn('[CasparCG] Failed to register the on-air clock', error));
+    }
+    if (natural && record && item) {
+        redrawInNewDesign(tag, record, item).catch((error) => console.warn('[CasparCG] Could not draw the new design', error));
     }
     pushCheckpoint(natural ? 'advance' : offsetMs > 0 ? 'resume' : 'take');
     pruneForkClips();

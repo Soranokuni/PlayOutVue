@@ -258,6 +258,35 @@ describe('fork mode playout', () => {
         expect(engine.log.some((line) => line.startsWith('PLAY') || line === 'CLEAR 1-10')).toBe(false);
     });
 
+    it('a new design leaves the next clip alone close to the cut, and reaches it on air', async () => {
+        const settings = useSettingsStore();
+        settings.updateCgAdvisoryFromDeployedPreset({ accentColor: '#111111' });
+        await startOn([item('a'), item('b'), item('c')]);
+        const { durationMs } = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'caspar_register_playback').at(-1)![1] as any;
+        expect(durationMs).toBeGreaterThan(3_000);
+        engine.log = [];
+        const now = Date.now;
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + durationMs - 1_000);
+        try {
+            settings.updateCgAdvisoryFromDeployedPreset({ accentColor: '#222222' });
+            await casparPlayoutService.reloadComplianceTemplate!();
+            await settle();
+
+            // Queued again now, `b` could not be ready in time: `a` would freeze on its last frame.
+            expect(engine.log.filter((line) => /^(CLEAR|QUEUE)/.test(line))).toEqual(['CLEAR AFTER b EXPECT a', 'QUEUE c AUTO EXPECT a']);
+            expect(engine.waiting).toEqual(['b', 'c']);
+            expect([queuedAccent('b'), queuedAccent('c')]).toEqual(['#111111', '#222222']);
+            vi.mocked(invoke).mockClear();
+
+            engineCut();
+            await settle();
+            const drawn = vi.mocked(invoke).mock.calls.filter(([cmd]) => /cg_(add|update)/.test(cmd)).at(-1) as any;
+            expect(JSON.stringify(drawn)).toContain('#222222');
+        } finally {
+            clock.mockRestore();
+        }
+    });
+
     it('the same design leaves the queue alone, whatever the order of its keys', async () => {
         const settings = useSettingsStore();
         settings.cgAdvisoryConfig = { accentColor: '#111111', logoOffset: { x: 1, y: 2 } } as any;
