@@ -3600,6 +3600,8 @@ async function runEngineRecovery(loss: EngineLossSnapshot) {
 }
 
 const performHandshake = async () => {
+    // Not awaited: a STOP uses the SVGs that there are, and it can be the first to need them.
+    void advisorySvgCache.get(getSettingsSnapshot() as any);
     await ensureFeedbackListener();
     await sendRawCommandCore('INFO');
     await detectEngineMode();
