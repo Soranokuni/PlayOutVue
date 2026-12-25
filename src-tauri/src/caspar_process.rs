@@ -863,6 +863,8 @@ pub struct CasparProcessSupervisor {
     instance_lock: Arc<InstanceLock>,
     amcp_port: u16,
     inner: Arc<Mutex<SupervisorInner>>,
+    /// One start at a time: a relaunch and a Restart can wait for the same engine to leave.
+    starting: Arc<Mutex<()>>,
     crash_history: Arc<parking_lot::Mutex<VecDeque<Instant>>>,
 }
 
@@ -886,6 +888,7 @@ impl CasparProcessSupervisor {
                 job_guard: None,
                 adopted_watchdog: None,
             })),
+            starting: Arc::default(),
             crash_history: Arc::new(parking_lot::Mutex::new(VecDeque::new())),
         }
     }
@@ -1039,21 +1042,21 @@ impl CasparProcessSupervisor {
         }
 
         // Reset manual stop and circuit breaker on explicit start
-        let leaving = {
+        {
             let mut inner = self.inner.lock().await;
             inner.expected_stop = false;
             inner.circuit_breaker_tripped = false;
-            inner.leaving
-        };
+        }
+        let _one_at_a_time = self.starting.lock().await;
+        let leaving = self.inner.lock().await.leaving;
         if let Some(pid) = leaving {
             // One that runs is another program that got the same id since.
             wait_until_gone(pid, LEAVE_LIMIT, |pid| has_gone(pid) || is_process_alive_by_pid(pid)).await;
-            let mut inner = self.inner.lock().await;
-            inner.leaving = None;
-            // An operator Stop during the wait wins.
-            if inner.expected_stop {
-                return Ok(());
-            }
+            self.inner.lock().await.leaving = None;
+        }
+        // An operator Stop during the wait wins.
+        if self.inner.lock().await.expected_stop {
+            return Ok(());
         }
 
         let port = self.amcp_port;
@@ -1436,6 +1439,8 @@ async fn run_adopted_process_watchdog<R: Runtime>(
                 terminate_orphaned_helpers(dead);
                 // Until it has gone its port can still answer, and would pass for a new engine.
                 wait_until_gone(dead, LEAVE_LIMIT, has_gone).await;
+                // The start below does not wait for it a second time.
+                supervisor.inner.lock().await.leaving = None;
             }
 
             let grace_started = Instant::now();
