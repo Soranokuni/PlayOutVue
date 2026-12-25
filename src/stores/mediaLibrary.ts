@@ -447,8 +447,35 @@ export const useMediaLibraryStore = defineStore('mediaLibrary',
          *   passes `false`: a snapshot that does not come from the registry
          *   must never mark server-backed rundown rows `missing`.
          */
-        function setAssets(next: LibraryAsset[], options: { reconcile?: boolean } = {}) {
-            const activeOnly = next.filter((a) => !a.deleted_at);
+        /**
+         * Trims saved here, kept until a list that was asked for after the save
+         * arrives. A list already on its way still carries the old trim, and it
+         * used to put it back in the library and in every rundown row (C-10).
+         */
+        const savedTrims = new Map<string, { inMs: number; outMs: number; at: number }>();
+
+        function noteSavedTrim(uuid: string, inMs: number, outMs: number) {
+            savedTrims.set(uuid, { inMs, outMs, at: Date.now() });
+            updateAsset(uuid, { trim_in_ms: inMs, trim_out_ms: outMs });
+        }
+
+        function withSavedTrim(asset: LibraryAsset, requestedAt: number): LibraryAsset {
+            const saved = savedTrims.get(asset.uuid);
+            if (!saved) return asset;
+            if (requestedAt > saved.at) {
+                savedTrims.delete(asset.uuid);
+                return asset;
+            }
+            return { ...asset, trim_in_ms: saved.inMs, trim_out_ms: saved.outMs };
+        }
+
+        /** `requestedAt`: when this list was asked for, not when it arrived. */
+        function setAssets(
+            next: LibraryAsset[],
+            options: { reconcile?: boolean; requestedAt?: number } = {}
+        ) {
+            const requestedAt = options.requestedAt ?? Infinity;
+            const activeOnly = next.filter((a) => !a.deleted_at).map((a) => withSavedTrim(a, requestedAt));
             const processed = activeOnly.map((asset) => {
                 // current_path-keyed override (local fallback assets).
                 const pathOverride = localVirtualFolders.value[asset.current_path];
@@ -1255,6 +1282,7 @@ export const useMediaLibraryStore = defineStore('mediaLibrary',
             clearSelection,
             setAssets,
             upsertAsset,
+            noteSavedTrim,
             updateAsset,
             navigateTo,
             toggleFolder,

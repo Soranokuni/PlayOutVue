@@ -36,6 +36,7 @@ import { contentTypeTone, ratingBadge, ratingTone } from '../lib/menuTones';
 import { GREEK_COMPLIANCE_PRESETS, GREEK_CONTENT_DESCRIPTORS, buildGreekAdvisoryText, parseDescriptorsFromText, type GreekCompliancePreset, type ContentDescriptorId } from '../lib/greekCompliance';
 import { buildVirtualFolderTree, type VirtualFolderNode } from '../stores/mediaLibrary';
 import { describeErrorMessage, rawErrorText } from '../lib/describeError';
+import { showToast } from '../lib/toasts';
 import EmptyState from './ui/EmptyState.vue';
 import BaseButton from './ui/BaseButton.vue';
 import DescriptorChips from './ui/DescriptorChips.vue';
@@ -613,9 +614,10 @@ async function fetchAssets(options: { force?: boolean } = {}) {
     fetchAssetsInFlight = true;
     isScanning.value = true;
     try {
+        const requestedAt = Date.now();
         const apiAssets = await fetchAssetsFromApi();
         if (apiAssets) {
-            mediaLibrary.setAssets(apiAssets);
+            mediaLibrary.setAssets(apiAssets, { requestedAt });
             ingestorStatus.setOnline(true);
             await mediaLibrary.fetchFolderColors();
             if (!options.force) {
@@ -878,6 +880,10 @@ watch(
 );
 
 function onAssetDoubleClick(asset: LibraryAsset) {
+    if (store.isRundownLocked) {
+        showToast('The rundown is locked. Unlock it to add clips.', 'warning');
+        return;
+    }
     store.addItem(makeRundownDraftFromAsset(asset));
 }
 
