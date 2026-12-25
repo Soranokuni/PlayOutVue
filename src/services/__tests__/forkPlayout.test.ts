@@ -261,7 +261,7 @@ describe('fork mode playout', () => {
     it('a new design leaves the next clip alone close to the cut, and reaches it on air', async () => {
         const settings = useSettingsStore();
         settings.updateCgAdvisoryFromDeployedPreset({ accentColor: '#111111' });
-        await startOn([item('a'), item('b'), item('c')]);
+        await startOn([item('a'), item('b', { complianceRating: '16' }), item('c')]);
         const { durationMs } = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'caspar_register_playback').at(-1)![1] as any;
         expect(durationMs).toBeGreaterThan(3_000);
         engine.log = [];
@@ -280,8 +280,54 @@ describe('fork mode playout', () => {
 
             engineCut();
             await settle();
-            const drawn = vi.mocked(invoke).mock.calls.filter(([cmd]) => /cg_(add|update)/.test(cmd)).at(-1) as any;
-            expect(JSON.stringify(drawn)).toContain('#222222');
+            const drawn = vi.mocked(invoke).mock.calls.filter(([cmd]) => /cg_(add|update)/.test(cmd)) as any[];
+            expect(drawn).toHaveLength(1);
+            expect(drawn[0][1].data).toMatchObject({ rating: '16', styling: { accentColor: '#222222' } });
+
+            // `c` was queued with the new design: nothing to draw again.
+            vi.mocked(invoke).mockClear();
+            engineCut();
+            await settle();
+            expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => /cg_(add|update)/.test(cmd))).toEqual([]);
+        } finally {
+            clock.mockRestore();
+        }
+    });
+
+    it.each(['trim', 'rating'])('a new %s still reaches the next clip at once close to the cut, with the new design', async (what) => {
+        const settings = useSettingsStore();
+        settings.updateCgAdvisoryFromDeployedPreset({ accentColor: '#111111' });
+        const items = [item('a'), item('b'), item('c')];
+        await startOn(items);
+        engine.log = [];
+        const now = Date.now;
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + 9_000);
+        try {
+            settings.updateCgAdvisoryFromDeployedPreset({ accentColor: '#222222' });
+            await casparPlayoutService.refreshQueue!([items[0], item('b', what === 'trim' ? { trim_out_ms: 8_000 } : { complianceRating: '18' }), items[2]]);
+            await settle();
+            expect(engine.log.slice(0, 2)).toEqual(['CLEAR EXPECT a', 'QUEUE b AUTO EXPECT a']);
+            expect(queuedAccent('b')).toBe('#222222');
+        } finally {
+            clock.mockRestore();
+        }
+    });
+
+    it('a STOP right after the cut is not undone by drawing the new design', async () => {
+        const settings = useSettingsStore();
+        settings.updateCgAdvisoryFromDeployedPreset({ accentColor: '#111111' });
+        await startOn([item('a'), item('b'), item('c')]);
+        const now = Date.now;
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + 9_000);
+        try {
+            settings.updateCgAdvisoryFromDeployedPreset({ accentColor: '#222222' });
+            await casparPlayoutService.reloadComplianceTemplate!();
+            await settle();
+            vi.mocked(invoke).mockClear();
+            engineCut();
+            await casparPlayoutService.stop();
+            await settle();
+            expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => /cg_(add|update)/.test(cmd))).toEqual([]);
         } finally {
             clock.mockRestore();
         }
@@ -699,6 +745,13 @@ describe('fork mode playout', () => {
         // Unknown waiting tags are never trusted: cleared and queued again.
         expect(engine.log).toContain('CLEAR EXPECT b:2');
         expect(engine.waiting).toEqual(['c', 'd']);
+
+        // 2 s are left: a new design now leaves the next clip alone here too.
+        engine.log = [];
+        useSettingsStore().updateCgAdvisoryFromDeployedPreset({ accentColor: '#222222' });
+        await casparPlayoutService.refreshQueue!(items);
+        await settle();
+        expect(engine.log[0]).toBe('CLEAR AFTER c EXPECT b:2');
     });
 
     it('does not adopt the fallback or an empty layer', async () => {

@@ -1226,9 +1226,15 @@ function onForkFallbackOnAir(event: EngineEvent) {
 async function redrawInNewDesign(tag: string, record: ForkClipRecord, item: PlayoutItem): Promise<void> {
     if (record.style === undefined) return;
     const style = await forkStyleKey();
-    if (record.style === style || forkForegroundTag !== tag || !isForkMode()) return;
+    if (record.style === style) return;
+    const settings = getSettingsSnapshot() as any;
+    const data = buildAdvisoryCgData(item, settings, await advisorySvgCache.get(settings));
+    // Nothing is awaited from here to the command: a take or a STOP meanwhile owns the graphics.
+    if (forkForegroundTag !== tag || currentKey !== record.rowId || !isForkMode()) return;
     record.style = style;
-    await casparPlayoutService.applyComplianceForItem?.(item);
+    // Being loaded again right now: `reloadComplianceTemplate` draws this row itself.
+    if (!isAdvisoryTemplateLoaded) return;
+    await invoke('caspar_cg_update', { channel: PROGRAM_CHANNEL, layer: CASPAR_LAYERS.explanation, data });
 }
 
 function onForkOnAir(event: EngineEvent) {
@@ -2676,6 +2682,7 @@ async function adoptForkOnAir(): Promise<boolean> {
     isCasparPlaying.value = true;
     playStartIndex.value = index;
     playStartTime.value = Date.now() - positionMs;
+    forkOnAirEndsAt = durationMs > 0 ? playStartTime.value + durationMs : 0;
     currentCasparDurationMs.value = durationMs;
     updateDisplayedTime(positionMs);
     store.setOnAirPlayingItemById(rowId);
