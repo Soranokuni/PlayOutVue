@@ -833,14 +833,21 @@ export const useMediaLibraryStore = defineStore('mediaLibrary',
                 selectedNodeId.value = `folder:${newPath}`;
             }
 
-            folderColors.value = Object.fromEntries(Object.entries(folderColors.value).map(
-                ([folder, color]) => [inside(oldPath, folder) ? newPath + folder.slice(oldPath.length) : folder, color],
-            ));
+            const recoloured = Object.entries(folderColors.value)
+                .filter(([folder]) => inside(oldPath, folder))
+                .map(([folder, color]) => ({ folder, to: newPath + folder.slice(oldPath.length), color }));
+            for (const { folder } of recoloured) delete folderColors.value[folder];
+            for (const { to, color } of recoloured) await setFolderColor(to, color);
 
             // The transcoder keeps the folder of each asset, not a list of folders.
             // Without this the next poll brought the old name back.
             let failed = 0;
-            for (const { uuid, folder } of moved) if (!(await moveAssetToFolder(uuid, folder, true))) failed++;
+            for (const { uuid, folder } of moved) {
+                if (await moveAssetToFolder(uuid, folder, true)) continue;
+                failed++;
+                // The next poll shows again where the transcoder has it.
+                delete folderOverrides.value[uuid];
+            }
             if (failed) showToast(`The new folder name was not saved to the Ingestor for ${failed} of ${moved.length} clips.`, 'error');
         }
 

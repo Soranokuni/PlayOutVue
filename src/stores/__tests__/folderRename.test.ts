@@ -45,6 +45,21 @@ describe('renaming a folder of the library', () => {
     expect(folders()).toEqual(['/News', '/News/Sport', '/Newsroom'])
   })
 
+  it('takes the colours along for everybody', async () => {
+    useMediaLibraryStore().folderColors = { '/News': 'red', '/News/Sport': 'blue', '/Newsroom': 'green' }
+    await useMediaLibraryStore().renameTransientFolder('/News', 'Bulletin')
+    expect(useMediaLibraryStore().folderColors).toEqual({ '/Bulletin': 'red', '/Bulletin/Sport': 'blue', '/Newsroom': 'green' })
+    const sent = invoke.mock.calls.filter(([cmd]) => cmd === 'set_ingestor_folder_color').map(([, args]) => [args.virtualFolder, args.color])
+    expect(sent).toEqual([['/Bulletin', 'red'], ['/Bulletin/Sport', 'blue']])
+  })
+
+  it('shows the folder of the transcoder again when it refused the new one', async () => {
+    invoke.mockRejectedValue(new Error('error sending request for url'))
+    await useMediaLibraryStore().renameTransientFolder('/News', 'Bulletin')
+    useMediaLibraryStore().setAssets(served)
+    expect(folders()).toEqual(['/News', '/News/Sport', '/Newsroom'])
+  })
+
   it('says so when the transcoder refuses', async () => {
     invoke.mockRejectedValue(new Error('error sending request for url'))
     await useMediaLibraryStore().renameTransientFolder('/News', 'Bulletin')
