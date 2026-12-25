@@ -158,33 +158,6 @@
       if (FONT_MAP[first]) return first;
       return 'system';
     }
-
-    function updateBroadcastFont(fontKey) {
-      const fontCss = resolveFontFamily(fontKey);
-      document.documentElement.style.setProperty('--cg-font-family', fontCss);
-      
-      const stText = document.getElementById('stencil-text');
-      const stOutline = document.getElementById('stencil-outline-text');
-      if (stText) stText.setAttribute('font-family', fontCss);
-      if (stOutline) stOutline.setAttribute('font-family', fontCss);
-      
-      const subLabel = document.getElementById('station-subtitle-label');
-      if (subLabel) subLabel.style.fontFamily = fontCss;
-
-      const rSel = document.getElementById('sel-rating-font');
-      if (rSel && Array.from(rSel.options).some(o => o.value === fontKey)) {
-        rSel.value = fontKey;
-      }
-      const bSel = document.getElementById('sel-broadcast-font');
-      if (bSel && Array.from(bSel.options).some(o => o.value === fontKey)) {
-        bSel.value = fontKey;
-      }
-
-      buildTimeline();
-      replayTimeline();
-      if (typeof renderTimelineBar === 'function') renderTimelineBar();
-      recordAction('THEME', 'Changed Broadcast Font: ' + fontKey);
-    }
   
     const WARNING_TEXT_MAP = {
       violence: 'ΣΚΗΝΕΣ ΒΙΑΣ',

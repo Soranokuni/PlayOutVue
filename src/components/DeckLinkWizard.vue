@@ -307,6 +307,7 @@ const applyConfig = async () => {
       outputDevice?: number;
       templates_deployed?: TemplateDeployResult;
       templatesDeployed?: TemplateDeployResult;
+      template_error?: string | null;
     }>(
       'apply_caspar_decklink_config',
       {
@@ -355,6 +356,11 @@ const applyConfig = async () => {
     }
 
     const backup = result.backup_path || result.backupPath || '';
+    if (result.template_error) {
+      // Stays open: closing after a moment would take the message with it.
+      errorMessage.value = `Configuration applied (backup: ${backup}), but the CG templates were not installed: ${result.template_error}`;
+      return;
+    }
     statusMessage.value = `Configuration applied successfully! Backup saved to ${backup}.`;
     setTimeout(() => emit('close'), 1800);
   } catch (error) {

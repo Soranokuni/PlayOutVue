@@ -12,7 +12,7 @@ import * as path from 'path';
  * three.
  */
 
-const templatePath = path.resolve(__dirname, '../../../public/templates/playout/advisory.html');
+const templatePath = path.resolve(__dirname, '../../../public/templates/playout/advisory_studio.html');
 const srcDir = path.resolve(__dirname, '../../../templates-src/advisory');
 
 /** Drops comments, so a test for a call cannot match a mention of it in prose. */
@@ -183,7 +183,7 @@ describe('CG advisory: studio UX', () => {
         const found = markup.match(new RegExp(EMOJI.source, 'gu')) || [];
         expect([...new Set(found)], 'emoji still in index.html').toEqual([]);
 
-        const presets = fs.readFileSync(path.join(srcDir, 'studio/presets.js'), 'utf-8');
+        const presets = ['core/presets.js', 'studio/presets.js'].map((f) => fs.readFileSync(path.join(srcDir, f), 'utf-8')).join('');
         const names = Array.from(presets.matchAll(/name: '([^']*)'/g)).map((m) => m[1]);
         const shouting = names.filter((n) => EMOJI.test(n));
         expect(shouting, 'preset names still carry emoji').toEqual([]);

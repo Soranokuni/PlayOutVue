@@ -125,8 +125,9 @@ Archive the matching `.pdb` from `…/release/` with every release so crash repo
   `cargo check` before each commit.
 - CI (`.github/workflows/ci.yml`) runs lint, type-check, tests, the frontend build, clippy, cargo tests and a
   dependency audit on every push and pull request. Renovate proposes dependency updates weekly.
-- The advisory template in `public/templates/playout/` and `src/assets/templates/playout/` is build output of
-  `templates-src/advisory`; edit the source and run `npm run build:cg`.
+- `advisory.html` (what CasparCG loads; in `public/templates/playout/` and `src/assets/templates/playout/`) and
+  `advisory_studio.html` (the CG Studio) are build output of `templates-src/advisory`; edit the source and run
+  `npm run build:cg`.
 
 ## Author and license
 

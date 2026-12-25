@@ -1,3 +1,9 @@
+    /* =========================================================================
+       SOTA 3-CARD WORKSTATION ARCHITECTURE (MCR BROADCAST DESIGN SYSTEM)
+       - Card 1 (Left): CONTROLS Panel (Vertical card, 460px, rounded 24px)
+       - Card 2 (Right Top): 16:9 PREVIEW Monitor (1080p Canvas, Center Scaled)
+       - Card 3 (Right Bottom): CONSOLE (Live SVG Attributes & Action History with Revert)
+       ========================================================================= */
     /* Studio Workstation Mode Background (only applied when ?studio=1 or ?editor=1) */
     html.studio-mode,
     body.studio-mode {
@@ -5,10 +11,12 @@
       background-color: #060913 !important;
     }
 
+    /* @onair-begin */
     svg {
       shape-rendering: geometricPrecision;
       text-rendering: geometricPrecision;
     }
+    /* @onair-end */
 
     /* Outer Workspace Grid: Left Column (460px), Right Column (1fr) */
     .studio-workstation-layout {
@@ -506,6 +514,7 @@
     }
 
     /* 1080p Broadcast Canvas: transform-origin 0 0 with exact center offsets calculated by JS */
+    /* @onair-begin */
     #broadcast-canvas {
       position: absolute;
       width: 1920px;
@@ -521,6 +530,7 @@
       box-shadow: 0 0 40px rgba(0, 0, 0, 0.8);
       transition: background 0.3s ease;
     }
+    /* @onair-end */
 
     /* Canvas Simulation Background Modes */
     #broadcast-canvas.bg-dark {

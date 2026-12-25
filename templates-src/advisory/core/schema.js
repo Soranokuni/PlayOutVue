@@ -296,14 +296,3 @@
       }
       return cur;
     }
-
-    /** Writes a possibly dotted preset key, creating the intermediate objects. */
-    function writePresetPath(obj, path, value) {
-      const parts = path.split('.');
-      let cur = obj;
-      for (let i = 0; i < parts.length - 1; i++) {
-        if (typeof cur[parts[i]] !== 'object' || cur[parts[i]] === null) cur[parts[i]] = {};
-        cur = cur[parts[i]];
-      }
-      cur[parts[parts.length - 1]] = value;
-    }

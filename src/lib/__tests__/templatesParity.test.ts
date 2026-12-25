@@ -11,6 +11,9 @@ function sliceFunction(content: string, declaration: string): string {
 }
 
 describe('Broadcast Templates Parity Verification', () => {
+    const pages = [['advisory.html'], ['advisory_studio.html']];
+    const pageContent = (file: string) => fs.readFileSync(path.resolve(__dirname, '../../../public/templates/playout', file), 'utf-8');
+
     const publicPath = path.resolve(__dirname, '../../../public/templates/playout/advisory.html');
     const assetsPath = path.resolve(__dirname, '../../assets/templates/playout/advisory.html');
 
@@ -27,12 +30,11 @@ describe('Broadcast Templates Parity Verification', () => {
         ).toBe(true);
     });
 
-    it('contains no duplicate IDs in the initial static DOM markup', () => {
-        const content = fs.readFileSync(publicPath, 'utf-8');
-        const scriptIndex = content.indexOf('<script');
-        const domMarkup = scriptIndex !== -1 ? content.slice(0, scriptIndex) : content;
+    it.each(pages)('contains no duplicate IDs in the initial static DOM markup of %s', (file) => {
+        const domMarkup = pageContent(file).replace(/<(script|style)[\s\S]*?<\/\1>/gi, '');
 
         const idMatches = Array.from(domMarkup.matchAll(/\bid=["']([^"']+)["']/g)).map(m => m[1]);
+        expect(idMatches.length).toBeGreaterThan(50);
         const seen = new Set<string>();
         const duplicates: string[] = [];
 
@@ -46,38 +48,47 @@ describe('Broadcast Templates Parity Verification', () => {
         expect(duplicates, `Found duplicate DOM IDs in static markup: ${duplicates.join(', ')}`).toEqual([]);
     });
 
-    it('uses semantic sitia-logo-chassis and contains zero references to sitia-squircle-rect', () => {
-        const content = fs.readFileSync(publicPath, 'utf-8');
+    it.each(pages)('uses semantic sitia-logo-chassis and contains zero references to sitia-squircle-rect: %s', (file) => {
+        const content = pageContent(file);
         expect(content).toContain('id="sitia-logo-chassis"');
         expect(content).not.toContain('id="sitia-squircle-rect"');
         expect(content).not.toContain('sitia-squircle-rect');
     });
 
-    it('implements toGreekUpper, escapeHtml, and RFC 2397 compliant SVG URIs', () => {
-        const content = fs.readFileSync(publicPath, 'utf-8');
+    it.each(pages)('implements toGreekUpper, escapeHtml, and RFC 2397 compliant SVG URIs: %s', (file) => {
+        const content = pageContent(file);
         expect(content).toContain('function toGreekUpper(');
         expect(content).toContain('function escapeHtml(');
-        expect(content).toContain('function hydrateDefaultPreset(');
         expect(content).toContain('function fitStationSubtitleText(');
 
-        // Verify that bg-movie uses RFC 2397 percent-encoded SVG
-        expect(content).toContain('%3Csvg%20xmlns');
+        // Verify that bg-movie, which only the Studio has, uses RFC 2397 percent-encoded SVG
+        if (file === 'advisory_studio.html') {
+            expect(content).toContain('function hydrateDefaultPreset(');
+            expect(content).toContain('%3Csvg%20xmlns');
+        }
         expect(content).not.toContain("url('data:image/svg+xml;utf8,<svg");
     });
 
-    it('routes both halves of the preset round trip through the schema', () => {
+    it.each(pages)('routes both halves of the preset round trip through the schema: %s', (file) => {
         // Audit 2.2's root cause: captureCurrentPresetPackage built the preset
         // from one hand-written property list and applyStylingVariables applied
         // it from a different, shorter one. Both are loops over CONTROL_SCHEMA
         // now, and advisorySchema.test.ts checks the round trip itself; this
         // pins the structure so nobody quietly reintroduces a hand list.
-        const content = fs.readFileSync(publicPath, 'utf-8');
+        const content = pageContent(file);
 
         expect(content).toContain('const CONTROL_SCHEMA = [');
-        expect(content).toContain('function stateToPreset(');
         expect(content).toContain('function stateFromPreset(');
         expect(content).toContain('function renderState(');
 
+        const apply = sliceFunction(content, 'function applyStylingVariables(');
+        expect(apply).toContain('stateFromPreset(style)');
+        expect(apply).toContain('writeStateToDom()');
+        expect(apply).toContain('renderState()');
+
+        // Only the Studio writes presets.
+        if (file !== 'advisory_studio.html') return;
+        expect(content).toContain('function stateToPreset(');
         const capture = sliceFunction(content, 'function captureCurrentPresetPackage(');
         expect(capture).toContain('readStateFromDom()');
         expect(capture).toContain('return stateToPreset(');
@@ -85,18 +96,13 @@ describe('Broadcast Templates Parity Verification', () => {
             (capture.match(/document\.getElementById\(/g) || []).length,
             'captureCurrentPresetPackage is reading controls by id again instead of using the schema'
         ).toBe(0);
-
-        const apply = sliceFunction(content, 'function applyStylingVariables(');
-        expect(apply).toContain('stateFromPreset(style)');
-        expect(apply).toContain('writeStateToDom()');
-        expect(apply).toContain('renderState()');
     });
 
-    it('vendors its web fonts instead of reaching for Google Fonts', () => {
+    it.each(pages)('vendors its web fonts instead of reaching for Google Fonts: %s', (file) => {
         // The CasparCG render host has no internet. A Google Fonts <link> meant
         // the studio previewed the real face while transmission fell through to
         // the local fallback stack, so the approved look was not the aired one.
-        const content = fs.readFileSync(publicPath, 'utf-8');
+        const content = pageContent(file);
         expect(content).not.toContain('fonts.googleapis.com');
         expect(content).not.toContain('fonts.gstatic.com');
         expect(content).toContain('@font-face');
@@ -116,10 +122,10 @@ describe('Broadcast Templates Parity Verification', () => {
         }
     });
 
-    it('has a schema entry for every key the baked default preset carries', () => {
+    it.each(pages)('has a schema entry for every key the baked default preset carries: %s', (file) => {
         // A preset key with no schema entry is a value the operator can design
         // and the template will silently drop, which is audit 2.2 exactly.
-        const content = fs.readFileSync(publicPath, 'utf-8');
+        const content = pageContent(file);
         const baked = /let BAKED_DEFAULT_PRESET = (\{.*?\});/.exec(content);
         expect(baked, 'BAKED_DEFAULT_PRESET anchor line not found').toBeTruthy();
         const preset = JSON.parse(baked![1]) as Record<string, unknown>;
@@ -146,20 +152,20 @@ describe('Broadcast Templates Parity Verification', () => {
         expect(orphaned, `baked preset keys with no schema entry: ${orphaned.join(', ')}`).toEqual([]);
     });
 
-    it('keeps the deferred-render guard that makes one update one build', () => {
+    it.each(pages)('keeps the deferred-render guard that makes one update one build: %s', (file) => {
         // Audit 2.3: a single window.update() fanned out into five to seven
         // buildTimeline() calls and killed the show-tag entry animation.
-        const content = fs.readFileSync(publicPath, 'utf-8');
+        const content = pageContent(file);
         expect(content).toContain('function beginDeferredRender(');
         expect(content).toContain('function endDeferredRender(');
         expect(content).toContain('if (!suppressSubtitleRender) renderStationSubtitle(');
         expect(content).toContain('if (deferredRenderDepth > 0) { pendingTimelineBuild = true; return; }');
     });
 
-    it('offers no rating cut-out mode the select cannot represent', () => {
+    it.each(pages)('offers no rating cut-out mode the select cannot represent: %s', (file) => {
         // Audit 2.3.4: ratingCutout: 'stencil' shipped in all seven master
         // presets and was a silent no-op on #sel-rating-cutout.
-        const content = fs.readFileSync(publicPath, 'utf-8');
+        const content = pageContent(file);
         expect(content).toContain('function normalizeRatingCutout(');
 
         const options = Array.from(
@@ -173,8 +179,8 @@ describe('Broadcast Templates Parity Verification', () => {
         }
     });
 
-    it('ensures all embedded script blocks in advisory.html have zero syntax errors', () => {
-        const content = fs.readFileSync(publicPath, 'utf-8');
+    it.each(pages)('ensures all embedded script blocks have zero syntax errors: %s', (file) => {
+        const content = pageContent(file);
         const scriptMatches = content.match(/<script[\s\S]*?<\/script>/gi) || [];
         expect(scriptMatches.length).toBeGreaterThan(0);
 
@@ -184,7 +190,7 @@ describe('Broadcast Templates Parity Verification', () => {
             expect(() => {
                 // eslint-disable-next-line no-new-func -- compile-only syntax check of the template's script blocks; never invoked
                 new Function(code);
-            }, `Syntax error detected in advisory.html script block #${i}`).not.toThrow();
+            }, `Syntax error detected in ${file} script block #${i}`).not.toThrow();
         }
     });
 });

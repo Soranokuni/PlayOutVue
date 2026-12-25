@@ -332,6 +332,8 @@ pub struct DeckLinkApplyResult {
     pub channel_index: usize,
     pub output_device: i32,
     pub templates_deployed: Option<TemplateDeployResult>,
+    /// Why the graphics were not installed. The rest of the configuration was.
+    pub template_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -342,9 +344,51 @@ pub struct TemplateDeployResult {
 }
 
 pub const TEMPLATE_ADVISORY: &str = include_str!("../../public/templates/playout/advisory.html");
+pub const TEMPLATE_ADVISORY_STUDIO: &str = include_str!("../../public/templates/playout/advisory_studio.html");
 pub const TEMPLATE_CRAWL: &str = include_str!("../../public/templates/playout/crawl.html");
 pub const TEMPLATE_GSAP: &str = include_str!("../../public/templates/playout/vendor/gsap.min.js");
 pub const TEMPLATE_ESR_PRESETS: &str = include_str!("../../public/templates/playout/esr_presets.json");
+
+/// A page that `scripts/build-advisory.mjs` builds.
+pub struct AdvisoryPage {
+    pub file: &'static str,
+    /// What its head says it is. Up to 3.x the Studio was called `advisory.html`,
+    /// so the name of a file on the disk does not tell what is in it.
+    marker: &'static str,
+    embedded: &'static str,
+}
+
+/// What CasparCG loads for `playout/advisory`.
+pub const ADVISORY_ON_AIR: AdvisoryPage = AdvisoryPage {
+    file: "advisory.html",
+    marker: r#"<meta name="aether-template" content="advisory-onair">"#,
+    embedded: TEMPLATE_ADVISORY,
+};
+pub const ADVISORY_STUDIO: AdvisoryPage = AdvisoryPage {
+    file: "advisory_studio.html",
+    marker: r#"<meta name="aether-template" content="advisory-studio">"#,
+    embedded: TEMPLATE_ADVISORY_STUDIO,
+};
+
+impl AdvisoryPage {
+    /// The page with the preset baked in: from the workspace when there is one, else the embedded copy.
+    pub fn with_preset(&self, preset: Option<&serde_json::Value>) -> String {
+        let rel = format!("public/templates/playout/{}", self.file);
+        self.find_in(&crate::studio_server::resolve_all_workspace_targets(&rel), preset)
+    }
+
+    fn find_in(&self, candidates: &[PathBuf], preset: Option<&serde_json::Value>) -> String {
+        let content = candidates
+            .iter()
+            .filter_map(|path| std::fs::read_to_string(path).ok())
+            .find(|content| content.contains(self.marker))
+            .unwrap_or_else(|| self.embedded.to_string());
+        match preset {
+            Some(preset) => crate::studio_server::bake_preset_into_template_content(&content, preset),
+            None => content,
+        }
+    }
+}
 
 /// Vendored broadcast faces, Greek + Latin subsets.
 ///
@@ -421,6 +465,82 @@ fn resolve_caspar_template_dir<R: Runtime>(app: Option<&AppHandle<R>>, explicit:
         .unwrap_or_else(|| PathBuf::from("./templates"))
 }
 
+/// Writes a file and reads it back: a deploy must not say "done" about a file
+/// that CasparCG cannot read, or that something else changed on the way.
+fn write_and_verify(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    crate::atomic_fs::write_atomic(path, bytes)
+        .map_err(|e| format!("Failed to write template '{}': {}", path.display(), e))?;
+    let written = std::fs::read(path)
+        .map_err(|e| format!("Failed to read back template '{}': {}", path.display(), e))?;
+    if written != bytes {
+        return Err(format!("Template '{}' does not contain what was written to it", path.display()));
+    }
+    Ok(())
+}
+
+/// Installs the templates in `target_dir`. Returns what was written and what was left alone.
+fn write_template_files(
+    target_dir: &Path,
+    on_air: &str,
+    studio: &str,
+    preset: Option<&serde_json::Value>,
+    overwrite: bool,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    for (what, dir) in [
+        ("template", target_dir.to_path_buf()),
+        ("vendor", target_dir.join("vendor")),
+        ("fonts", target_dir.join("fonts")),
+    ] {
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Failed to create {} directory '{}': {}", what, dir.display(), e))?;
+    }
+
+    let mut files: Vec<(String, &[u8])> = vec![
+        (ADVISORY_ON_AIR.file.into(), on_air.as_bytes()),
+        ("crawl.html".into(), TEMPLATE_CRAWL.as_bytes()),
+        ("esr_presets.json".into(), TEMPLATE_ESR_PRESETS.as_bytes()),
+        ("vendor/gsap.min.js".into(), TEMPLATE_GSAP.as_bytes()),
+    ];
+    // The vendored faces the template's @font-face rules point at.
+    files.extend(TEMPLATE_FONTS.iter().map(|(name, bytes)| (format!("fonts/{name}"), *bytes)));
+
+    let mut deployed = Vec::new();
+    let mut skipped = Vec::new();
+    for (name, bytes) in files {
+        let path = target_dir.join(&name);
+        if path.exists() && !overwrite {
+            skipped.push(format!("playout/{name}"));
+        } else {
+            write_and_verify(&path, bytes)?;
+            deployed.push(format!("playout/{name}"));
+        }
+    }
+
+    // The graphics are complete here. CasparCG reads neither of the next two (the Studio opens from
+    // Aether, and the pages carry the preset themselves), so a failure is said, not returned.
+    let mut extras = Vec::new();
+    if target_dir.join(ADVISORY_STUDIO.file).exists() && !overwrite {
+        skipped.push(format!("playout/{}", ADVISORY_STUDIO.file));
+    } else {
+        extras.push((ADVISORY_STUDIO.file, studio.to_string()));
+    }
+    // The standalone advisory_default_preset.json, for sidecar visibility.
+    if let Some(preset_json) = preset.and_then(|p| serde_json::to_string_pretty(p).ok()) {
+        extras.push(("advisory_default_preset.json", preset_json));
+    }
+    for (name, content) in extras {
+        match write_and_verify(&target_dir.join(name), content.as_bytes()) {
+            Ok(()) => deployed.push(format!("playout/{name}")),
+            Err(why) => {
+                log::error!("{why}");
+                skipped.push(format!("playout/{name} ({why})"));
+            }
+        }
+    }
+
+    Ok((deployed, skipped))
+}
+
 #[tauri::command]
 pub async fn deploy_caspar_templates<R: Runtime>(
     app: AppHandle<R>,
@@ -430,77 +550,17 @@ pub async fn deploy_caspar_templates<R: Runtime>(
 ) -> Result<TemplateDeployResult, String> {
     let base_dir = resolve_caspar_template_dir(Some(&app), template_path.as_deref());
     let target_dir = base_dir.join("playout");
-    std::fs::create_dir_all(&target_dir)
-        .map_err(|e| format!("Failed to create template directory '{}': {}", target_dir.display(), e))?;
-
-    let vendor_dir = target_dir.join("vendor");
-    std::fs::create_dir_all(&vendor_dir)
-        .map_err(|e| format!("Failed to create vendor directory '{}': {}", vendor_dir.display(), e))?;
-
-    let fonts_dir = target_dir.join("fonts");
-    std::fs::create_dir_all(&fonts_dir)
-        .map_err(|e| format!("Failed to create fonts directory '{}': {}", fonts_dir.display(), e))?;
-
     let overwrite_files = overwrite.unwrap_or(false);
-    let mut deployed = Vec::new();
-    let mut skipped = Vec::new();
-    let mut advisory_content = {
-        let mut found = None;
-        for cand in crate::studio_server::resolve_all_workspace_targets("public/templates/playout/advisory.html") {
-            if cand.exists() && cand.is_file() {
-                if let Ok(disk_content) = std::fs::read_to_string(&cand) {
-                    found = Some(disk_content);
-                    break;
-                }
-            }
-        }
-        found.unwrap_or_else(|| TEMPLATE_ADVISORY.to_string())
-    };
 
-    // Check if a saved custom default preset exists, and bake it directly into advisory.html
-    if let Some(preset_val) = crate::studio_server::load_saved_default_preset(&app) {
-        advisory_content = crate::studio_server::bake_preset_into_template_content(&advisory_content, &preset_val);
-    }
-
-    let files: [(&str, &str, PathBuf); 4] = [
-        ("advisory.html", &advisory_content, target_dir.clone()),
-        ("crawl.html", TEMPLATE_CRAWL, target_dir.clone()),
-        ("esr_presets.json", TEMPLATE_ESR_PRESETS, target_dir.clone()),
-        ("vendor/gsap.min.js", TEMPLATE_GSAP, target_dir.clone()),
-    ];
-
-    for (name, content, dir) in files {
-        let file_path = dir.join(name);
-        if file_path.exists() && !overwrite_files {
-            skipped.push(format!("playout/{}", name));
-        } else {
-            crate::atomic_fs::write_atomic(&file_path, content.as_bytes())
-                .map_err(|e| format!("Failed to write template '{}': {}", file_path.display(), e))?;
-            deployed.push(format!("playout/{}", name));
-        }
-    }
-
-    // The vendored faces the template's @font-face rules point at.
-    for (name, bytes) in crate::caspar_config::TEMPLATE_FONTS {
-        let file_path = fonts_dir.join(name);
-        if file_path.exists() && !overwrite_files {
-            skipped.push(format!("playout/fonts/{}", name));
-        } else {
-            crate::atomic_fs::write_atomic(&file_path, bytes)
-                .map_err(|e| format!("Failed to write font '{}': {}", file_path.display(), e))?;
-            deployed.push(format!("playout/fonts/{}", name));
-        }
-    }
-
-    // Also deploy the standalone advisory_default_preset.json for sidecar visibility
-    if let Some(preset_val) = crate::studio_server::load_saved_default_preset(&app) {
-        if let Ok(preset_json_pretty) = serde_json::to_string_pretty(&preset_val) {
-            let preset_path = target_dir.join("advisory_default_preset.json");
-            if crate::atomic_fs::write_atomic(&preset_path, preset_json_pretty.as_bytes()).is_ok() {
-                deployed.push("playout/advisory_default_preset.json".into());
-            }
-        }
-    }
+    // Check if a saved custom default preset exists, and bake it directly into the pages
+    let preset = crate::studio_server::load_saved_default_preset(&app);
+    let (mut deployed, mut skipped) = write_template_files(
+        &target_dir,
+        &ADVISORY_ON_AIR.with_preset(preset.as_ref()),
+        &ADVISORY_STUDIO.with_preset(preset.as_ref()),
+        preset.as_ref(),
+        overwrite_files,
+    )?;
 
     // PlayOut fork: the fallback slate (`FALLBACK 1-10 "playout/emergency" LOOP`)
     // lives in the media folder, next to the clips.
@@ -523,8 +583,7 @@ pub async fn deploy_caspar_templates<R: Runtime>(
         None => skipped.push("media/playout/emergency.png (no media folder configured)".into()),
     }
 
-    let deployed_preset = crate::studio_server::load_saved_default_preset(&app);
-    let _ = app.emit("caspar://template-deployed", deployed_preset.as_ref());
+    let _ = app.emit("caspar://template-deployed", preset.as_ref());
 
     Ok(TemplateDeployResult {
         template_dir: target_dir.to_string_lossy().into_owned(),
@@ -543,25 +602,35 @@ pub(crate) fn strip_verbatim_prefix(path_str: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct StudioOpened {
+    pub url: String,
+    /// Why the graphics were not deployed on the way. The Studio opens all the same.
+    pub deploy_error: Option<String>,
+}
+
 #[tauri::command]
 pub async fn open_cg_studio_in_browser<R: Runtime>(
     app: AppHandle<R>,
     template_path: Option<String>,
-) -> Result<String, String> {
+) -> Result<StudioOpened, String> {
     // 1. Ensure templates are deployed to the resolved template directory
-    let _ = deploy_caspar_templates(app.clone(), template_path.clone(), None, Some(true)).await;
+    let deploy_error = deploy_caspar_templates(app.clone(), template_path.clone(), None, Some(true)).await.err();
+    if let Some(why) = &deploy_error {
+        log::error!("the templates were not deployed while opening CG Studio: {why}");
+    }
 
-    // 2. Resolve template target path - opens advisory.html
+    // 2. Resolve template target path - opens advisory_studio.html
     let base_dir = resolve_caspar_template_dir(Some(&app), template_path.as_deref());
-    let advisory_file = base_dir.join("playout").join("advisory.html");
+    let studio_file = base_dir.join("playout").join(ADVISORY_STUDIO.file);
 
-    let resolved_file = if advisory_file.exists() {
-        advisory_file
+    let resolved_file = if studio_file.exists() {
+        studio_file
     } else {
         // Fallback to app data directory
         let fallback = dirs_next::data_dir()
-            .map(|d| d.join(crate::app_identity::template_folder()).join("templates").join("playout").join("advisory.html"))
-            .unwrap_or_else(|| PathBuf::from("./templates/playout/advisory.html"));
+            .map(|d| d.join(crate::app_identity::template_folder()).join("templates").join("playout").join(ADVISORY_STUDIO.file))
+            .unwrap_or_else(|| PathBuf::from("./templates/playout").join(ADVISORY_STUDIO.file));
         if !fallback.exists() {
             if let Some(parent) = fallback.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -569,7 +638,7 @@ pub async fn open_cg_studio_in_browser<R: Runtime>(
                 let _ = std::fs::write(parent.join("vendor").join("gsap.min.js"), TEMPLATE_GSAP);
                 let _ = std::fs::write(parent.join("esr_presets.json"), TEMPLATE_ESR_PRESETS);
             }
-            let _ = std::fs::write(&fallback, TEMPLATE_ADVISORY);
+            let _ = std::fs::write(&fallback, TEMPLATE_ADVISORY_STUDIO);
         }
         fallback
     };
@@ -624,7 +693,7 @@ pub async fn open_cg_studio_in_browser<R: Runtime>(
             .map_err(|e| format!("Failed to open browser: {}", e))?;
     }
 
-    Ok(target_url)
+    Ok(StudioOpened { url: target_url, deploy_error })
 }
 
 #[tauri::command]
@@ -927,6 +996,7 @@ pub async fn apply_caspar_decklink_config<R: Runtime>(
 
     // Optional template deployment
     let mut templates_deployed = None;
+    let mut template_error = None;
     if payload.deploy_templates.unwrap_or(true) {
         let template_base = payload.template_path
             .clone()
@@ -934,8 +1004,12 @@ pub async fn apply_caspar_decklink_config<R: Runtime>(
             .unwrap_or_else(|| "C:/CasparCG/template/".to_string());
 
         let media_base = config.paths.media_path.clone();
-        if let Ok(res) = deploy_caspar_templates(app.clone(), Some(template_base), media_base, Some(true)).await {
-            templates_deployed = Some(res);
+        match deploy_caspar_templates(app.clone(), Some(template_base), media_base, Some(true)).await {
+            Ok(res) => templates_deployed = Some(res),
+            Err(why) => {
+                log::error!("the templates were not deployed with the DeckLink configuration: {why}");
+                template_error = Some(why);
+            }
         }
     }
 
@@ -949,6 +1023,7 @@ pub async fn apply_caspar_decklink_config<R: Runtime>(
         channel_index: payload.channel_index,
         output_device: payload.output_device,
         templates_deployed,
+        template_error,
     })
 }
 
@@ -1289,5 +1364,99 @@ mod tests {
         assert_eq!(super::strip_verbatim_prefix(r"\\?\D:\PlayOut\templates"), r"D:\PlayOut\templates");
         assert_eq!(super::strip_verbatim_prefix(r"\\?\UNC\server\share\file.html"), r"\\server\share\file.html");
         assert_eq!(super::strip_verbatim_prefix(r"D:\normal\path"), r"D:\normal\path");
+    }
+
+    /// A folder of its own for one test, removed at the end.
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("playout_templates_{}_{}", tag, std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn deploy_to(dir: &Path, preset: &serde_json::Value, overwrite: bool) -> Result<(Vec<String>, Vec<String>), String> {
+        let page = |page: &AdvisoryPage| page.find_in(&[], Some(preset));
+        write_template_files(dir, &page(&ADVISORY_ON_AIR), &page(&ADVISORY_STUDIO), Some(preset), overwrite)
+    }
+
+    #[test]
+    fn a_deploy_writes_both_pages_with_the_preset() {
+        let dir = TempDir::new("both");
+        let target = dir.0.join("playout");
+        let preset = serde_json::json!({ "id": "default", "wordmark": "ΔΟΚΙΜΗ" });
+        let (deployed, skipped) = deploy_to(&target, &preset, false).unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(deployed.len(), 6 + TEMPLATE_FONTS.len());
+
+        for page in [&ADVISORY_ON_AIR, &ADVISORY_STUDIO] {
+            assert!(deployed.contains(&format!("playout/{}", page.file)));
+            let content = std::fs::read_to_string(target.join(page.file)).unwrap();
+            assert!(content.contains(page.marker), "{} is another page", page.file);
+            assert!(content.contains(r#"let BAKED_DEFAULT_PRESET = {"id":"default","wordmark":"ΔΟΚΙΜΗ"};"#), "{}", page.file);
+        }
+        for name in deployed {
+            assert!(dir.0.join(&name).is_file(), "{name}");
+        }
+
+        // Without overwrite, what is there stays.
+        std::fs::write(target.join("advisory.html"), "mine").unwrap();
+        let (_, skipped) = deploy_to(&target, &preset, false).unwrap();
+        assert!(skipped.contains(&"playout/advisory.html".to_string()));
+        assert_eq!(std::fs::read_to_string(target.join("advisory.html")).unwrap(), "mine");
+        deploy_to(&target, &preset, true).unwrap();
+        assert_ne!(std::fs::read_to_string(target.join("advisory.html")).unwrap(), "mine");
+    }
+
+    #[test]
+    fn a_page_from_the_disk_must_be_the_right_one() {
+        let dir = TempDir::new("candidates");
+        let write = |name: &str, content: String| {
+            std::fs::write(dir.0.join(name), content).unwrap();
+            dir.0.join(name)
+        };
+        // An advisory.html of 3.x, which was the Studio, and one that is the Studio of today.
+        let old = write("old.html", "<html>window.update".into());
+        let studio = write("studio.html", TEMPLATE_ADVISORY_STUDIO.into());
+        let missing = dir.0.join("missing.html");
+        let wrong = [missing.clone(), old.clone(), studio.clone()];
+        assert_eq!(ADVISORY_ON_AIR.find_in(&wrong, None), TEMPLATE_ADVISORY);
+        assert_eq!(ADVISORY_STUDIO.find_in(&[write("onair.html", TEMPLATE_ADVISORY.into())], None), TEMPLATE_ADVISORY_STUDIO);
+
+        let edited = format!("{TEMPLATE_ADVISORY}<!-- edited -->");
+        let right = write("right.html", edited.clone());
+        assert_eq!(ADVISORY_ON_AIR.find_in(&[missing, old, studio, right], None), edited);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_written_is_named() {
+        let dir = TempDir::new("blocked");
+        let preset = serde_json::json!({ "id": "default" });
+        // A folder with the name of the file: nothing can be renamed over it.
+        let blocked = |name: &str| {
+            let target = dir.0.join(name);
+            std::fs::create_dir_all(target.join(name).join("inside")).unwrap();
+            target
+        };
+        for name in ["advisory.html", "crawl.html"] {
+            let target = blocked(name);
+            let why = deploy_to(&target, &preset, true).unwrap_err();
+            assert!(why.contains(&target.join(name).display().to_string()), "{why}");
+        }
+
+        // What CasparCG does not read is not worth a failed deploy, but it is said.
+        for name in ["advisory_studio.html", "advisory_default_preset.json"] {
+            let (deployed, skipped) = deploy_to(&blocked(name), &preset, true).unwrap();
+            assert!(deployed.contains(&"playout/advisory.html".to_string()));
+            assert_eq!(skipped.len(), 1);
+            assert!(skipped[0].starts_with(&format!("playout/{name} (Failed to write")), "{skipped:?}");
+        }
     }
 }

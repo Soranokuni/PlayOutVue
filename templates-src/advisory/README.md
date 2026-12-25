@@ -1,14 +1,18 @@
-# CG advisory template — source
+# CG advisory pages — source
 
-The on-air CasparCG template and the CG Studio workstation are one document:
-`public/templates/playout/advisory.html`, with a byte-identical twin at
-`src/assets/templates/playout/advisory.html`. CasparCG needs a single
-self-contained HTML file plus `vendor/` and `fonts/`, so those two copies are
-**build output**. This directory is the source.
+Two pages come out of this directory:
+
+| Page | What it is | Where |
+|---|---|---|
+| `advisory.html` | What CasparCG loads for `playout/advisory`: the graphics, nothing else | `public/templates/playout/`, with a byte-identical twin in `src/assets/templates/playout/` |
+| `advisory_studio.html` | The CG Studio, with the same graphics in its preview | `public/templates/playout/` |
+
+CasparCG needs a single self-contained HTML file plus `vendor/` and `fonts/`,
+so those files are **build output**. This directory is the source.
 
 ```
-npm run build:cg                        # write both copies
-node scripts/build-advisory.mjs --check # fail if they are stale (CI)
+npm run build:cg                        # write every copy
+node scripts/build-advisory.mjs --check # fail if one is stale (CI)
 ```
 
 `predev` and `prebuild` run the build, and `src/lib/__tests__/advisoryBuild.test.ts`
@@ -17,32 +21,49 @@ generated files by hand works right up until the next build reverts it.
 
 ## Layout
 
-| Part | What is in it |
-|---|---|
-| `index.html` | The skeleton: head, body markup, and the three `/* @… */` markers the build splices into |
-| `mode.js` | Mode detection, which runs before first paint so transparency is never late |
-| `css/fonts.css` | `@font-face` for the vendored faces in `public/templates/playout/fonts/` |
-| `css/onair-*.css` | Tokens, the two broadcast stages, and the on-air override block |
-| `css/studio-*.css` | Workstation chrome only: shell, cards, console, widgets |
-| `core/*.js` | Things transmission needs: assets, theme tables, text, render, timeline, subtitle, and the `window.update`/`play`/`stop` contract |
-| `studio/*.js` | Things only the operator's browser needs: canvas drag, console, boot, presets, tags, dialogs |
+| Part | What is in it | Page |
+|---|---|---|
+| `core/*.js` | What draws the graphics: assets, theme tables, text, render, timeline, tags, default preset, and the `window.update`/`play`/`stop` contract | both |
+| `studio/*.js` | What only the operator's browser needs: canvas drag, console, presets, AI, undo, dialogs | Studio |
+| `onair/` | Skeleton, mode, start, and the empty hooks for what core calls and only the Studio has | on air |
+| `index.html`, `mode.js` | Skeleton and mode detection, which runs before first paint so transparency is never late | Studio |
+| `css/fonts.css`, `css/onair-*.css` | `@font-face`, tokens, the two broadcast stages, the on-air override block | both |
+| `css/studio-*.css` | Workstation chrome: cards, console, widgets | Studio |
 
-## Two things to know before moving code
+`TARGETS` in `scripts/build-advisory.mjs` lists the parts of each page.
 
-**The concatenation order is the file.** `CSS_PARTS` and `JS_PARTS` in
-`scripts/build-advisory.mjs` are cascade order and evaluation order
-respectively. Everything lands in one classic `<script>` scope, so function
+## What the on-air page takes from the Studio
+
+Nothing is copied by hand:
+
+- **Marked lines.** What stands between `@onair-begin` and `@onair-end` in
+  `index.html` (the two stages) and in `css/studio-*.css` (the few rules that
+  reach the graphics) goes into both pages.
+- **Controls.** The graphics read their values from the controls of the rail.
+  The build finds the ids that the on-air script names and puts those controls,
+  bare and hidden, in the page. They are real ones, so a slider clamps a value
+  and a colour field cleans it exactly as in the Studio.
+- **Hidden icons.** `onair/index.html` starts with a hidden block of empty
+  filters. It keeps the icons of the show tags (all but LIVE) off the air, where
+  they never were: see the comment there before you remove it.
+
+`advisory.html` is on air however it is opened. With `?studio` or `?editor`, and
+outside CasparCG, it goes to `advisory_studio.html`. Each page says which one it
+is in `<meta name="aether-template">`; a deploy reads that.
+
+## Before moving code
+
+**The order is the file.** The lists in `TARGETS` are cascade order and
+evaluation order. Everything lands in one classic `<script>` scope, so function
 declarations hoist between parts but top-level `let`/`const` do not: a part
 that declares a table must come before any part that reads it at evaluation
 time.
 
-**The split is a cut, not a re-layering.** These parts were sliced out of the
-single file in source order so the build reproduces it byte-for-byte, which is
-what makes the split verifiable. Several `core/` parts still contain
-studio-only functions and vice versa; the file names say which side each part
-mostly serves, not which side every line in it serves. Separating them means
-moving code, and that belongs with the schema refactor that rewrites these
-functions anyway — not with the cut.
+**Core must not need the Studio.** What core calls is in core, is an empty hook
+in `onair/hooks.js`, or is asked for first (`typeof renderTimelineBar`).
+`src/lib/__tests__/advisoryPages.test.ts` finds a name or an element that the
+on-air page does not have. Some functions in core (`setStudioDisplayMode`) are
+of use only in the Studio, but the state code names them.
 
 ## The one line you cannot reshape
 

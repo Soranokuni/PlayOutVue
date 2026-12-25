@@ -1,9 +1,3 @@
-    /* =========================================================================
-       SOTA 3-CARD WORKSTATION ARCHITECTURE (MCR BROADCAST DESIGN SYSTEM)
-       - Card 1 (Left): CONTROLS Panel (Vertical card, 460px, rounded 24px)
-       - Card 2 (Right Top): 16:9 PREVIEW Monitor (1080p Canvas, Center Scaled)
-       - Card 3 (Right Bottom): CONSOLE (Live SVG Attributes & Action History with Revert)
-       ========================================================================= */
     :root {
       /* Stage 1: Station Logo Positions & Dimensions */
       --cg-logo-top: 60px;

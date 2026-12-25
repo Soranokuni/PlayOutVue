@@ -16,7 +16,7 @@ import * as path from 'path';
  * one rather than asserted in aggregate.
  */
 
-const templatePath = path.resolve(__dirname, '../../../public/templates/playout/advisory.html');
+const templates = path.resolve(__dirname, '../../../public/templates/playout');
 
 interface SanitizerHarness {
     sanitizeSvgMarkup: (markup: string) => SVGElement | null;
@@ -55,8 +55,9 @@ function installGsapStub() {
     };
 }
 
-function loadHarness(): SanitizerHarness {
-    const html = fs.readFileSync(templatePath, 'utf-8');
+/** The page's own functions. The on-air page has the sanitiser and not the validators. */
+function loadHarness(file: string): SanitizerHarness {
+    const html = fs.readFileSync(path.join(templates, file), 'utf-8');
     document.documentElement.innerHTML = html
         .replace(/<script[\s\S]*?<\/script>/gi, '')
         .replace(/^[\s\S]*?<html[^>]*>/i, '')
@@ -66,14 +67,15 @@ function loadHarness(): SanitizerHarness {
     const blocks = Array.from(html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi)).map((m) => m[1]);
     let harness: SanitizerHarness | undefined;
     for (const code of blocks) {
-        const exported = code.includes('function validateAiAsset(')
-            ? code + '\n;return { sanitizeSvgMarkup, validateAiAsset, checkBroadcastLuma, validateStylePackage };'
+        const validators = code.includes('function validateAiAsset(') ? ', validateAiAsset, checkBroadcastLuma, validateStylePackage' : '';
+        const exported = code.includes('function sanitizeSvgMarkup(')
+            ? code + '\n;return { sanitizeSvgMarkup' + validators + ' };'
             : code;
         // eslint-disable-next-line no-new-func -- evaluating the template under test
         const result = new Function(exported).call(globalThis);
         if (result) harness = result as SanitizerHarness;
     }
-    if (!harness) throw new Error('validateAiAsset block not found in the template');
+    if (!harness) throw new Error('sanitizeSvgMarkup block not found in the template');
     return harness;
 }
 
@@ -81,17 +83,11 @@ function loadHarness(): SanitizerHarness {
 const GOOD_GLYPH = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
     + '<path d="M4 4h24v24H4z" fill="#c8c8c8" stroke="#202020" stroke-width="1.5"/></svg>';
 
-describe('CG advisory: SVG asset validation', () => {
+describe.each(['advisory.html', 'advisory_studio.html'])('CG advisory: SVG sanitiser of %s', (file) => {
     let h: SanitizerHarness;
 
     beforeAll(() => {
-        h = loadHarness();
-    });
-
-    it('accepts a well-formed glyph', () => {
-        const result = h.validateAiAsset(GOOD_GLYPH, 'glyph', 'glyph-violence');
-        expect(result.reasons).toEqual([]);
-        expect(result.ok).toBe(true);
+        h = loadHarness(file);
     });
 
     it('strips script, event handlers and external references', () => {
@@ -121,6 +117,20 @@ describe('CG advisory: SVG asset validation', () => {
         expect(node.querySelector('rect')!.namespaceURI).toBe('http://www.w3.org/2000/svg');
         // Nothing to add it to: refused, not tried for ever.
         expect(h.sanitizeSvgMarkup('<!-- <svg > --><svg><rect/></svg>')).toBeNull();
+    });
+});
+
+describe('CG advisory: SVG asset validation', () => {
+    let h: SanitizerHarness;
+
+    beforeAll(() => {
+        h = loadHarness('advisory_studio.html');
+    });
+
+    it('accepts a well-formed glyph', () => {
+        const result = h.validateAiAsset(GOOD_GLYPH, 'glyph', 'glyph-violence');
+        expect(result.reasons).toEqual([]);
+        expect(result.ok).toBe(true);
     });
 
     it('enforces the viewBox each asset contract names', () => {

@@ -238,9 +238,10 @@ async function launchBrowserStudio() {
     try {
         const baseDir = detectedCasparDir.value;
         const templatePath = baseDir ? `${baseDir}/template` : null;
-        await invoke('open_cg_studio_in_browser', {
+        const opened = await invoke<{ deploy_error?: string | null }>('open_cg_studio_in_browser', {
             templatePath
         });
+        if (opened?.deploy_error) showToast('CG Studio is open, but the graphics did not reach CasparCG.', 'error', opened.deploy_error);
     } catch (e) {
         // The fallback used to open the template straight off the dev server,
         // without the studio bridge's per-launch token. CG Studio came up

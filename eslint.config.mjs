@@ -25,7 +25,8 @@ export default defineConfigWithVueTs(
       // concatenated into one classic <script> scope by
       // scripts/build-advisory.mjs, so every cross-part reference reads as an
       // undefined global and every handler as an unused function. The template's
-      // own guard tests cover it (advisoryBuild, advisoryOnAir, templatesParity).
+      // own guard tests cover it (advisoryPages looks for undefined
+      // names in the finished pages; advisoryBuild, advisoryOnAir, templatesParity).
       'templates-src/**',
     ],
   },

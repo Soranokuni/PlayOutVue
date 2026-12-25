@@ -1,21 +1,18 @@
 #!/usr/bin/env node
 /**
- * Builds the CG advisory template from templates-src/advisory/.
+ * Builds the CG advisory templates from templates-src/advisory/.
  *
- * CasparCG needs one self-contained HTML file plus vendor/ and fonts/. That
- * does not mean the source has to be one 6,800-line file, so the source is a
- * directory and this script concatenates it back into the two committed
- * copies, which must stay byte-identical (templatesParity.test.ts).
+ * CasparCG needs one self-contained HTML file plus vendor/ and fonts/, so the
+ * source is a directory and this script concatenates it. Two pages come out of
+ * the same parts (TARGETS below):
  *
- * The concatenation order below IS the file: these parts are spliced in
- * source order, so the emitted bytes match what the single file used to be.
- * The split is a cut, not a re-layering — the on-air and studio concerns are
- * still interleaved inside several of these parts, because untangling them
- * means moving code, which belongs with the schema refactor rather than here.
- * The file names say which side each part mostly serves.
+ *   advisory.html         what CasparCG loads: the graphics and nothing else.
+ *                         A twin in src/assets must stay byte-identical.
+ *   advisory_studio.html  the CG Studio, which draws the same graphics in its
+ *                         preview.
  *
- *   node scripts/build-advisory.mjs           # write both copies
- *   node scripts/build-advisory.mjs --check   # fail if they are out of date
+ *   node scripts/build-advisory.mjs           # write every copy
+ *   node scripts/build-advisory.mjs --check   # fail if one is out of date
  *
  * The `let BAKED_DEFAULT_PRESET = {...};` line is generated from
  * advisory_default_preset.json rather than stored, so the sidecar and the
@@ -29,61 +26,146 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SRC = path.join(ROOT, 'templates-src', 'advisory');
-const PRESET = path.join(ROOT, 'public', 'templates', 'playout', 'advisory_default_preset.json');
-
-export const OUTPUTS = [
-    path.join(ROOT, 'public', 'templates', 'playout', 'advisory.html'),
-    path.join(ROOT, 'src', 'assets', 'templates', 'playout', 'advisory.html'),
-];
-
-/** Stylesheet parts, in cascade order. Renaming or reordering changes the look. */
-const CSS_PARTS = [
-    'css/fonts.css',
-    'css/studio-shell.css',
-    'css/onair-foundation.css',
-    'css/studio-chrome.css',
-    'css/onair-stages.css',
-    'css/studio-console.css',
-    'css/onair-override.css',
-    'css/studio-widgets.css',
-];
+const PUBLIC = path.join(ROOT, 'public', 'templates', 'playout');
+const ASSETS = path.join(ROOT, 'src', 'assets', 'templates', 'playout');
+const PRESET = path.join(PUBLIC, 'advisory_default_preset.json');
 
 /**
- * Script parts, in evaluation order. Everything lands in one classic <script>
- * scope, so function declarations hoist but top-level `let`/`const` do not:
- * a part that declares a table has to come before any part that reads it at
- * evaluation time.
+ * The lines between `@onair-begin` and `@onair-end` in a Studio file: what the
+ * on-air page takes from it, instead of a copy.
  */
-const JS_PARTS = [
+const onAirPartOf = (file) => ({ file, onAirOnly: true });
+
+/**
+ * What draws the graphics, in evaluation order. Everything lands in one classic
+ * <script> scope, so function declarations hoist but top-level `let`/`const` do
+ * not: a part that declares a table has to come before any part that reads it
+ * at evaluation time.
+ */
+const CORE_JS = [
     'core/state.js',
     'core/assets.js',
     'core/theme.js',
     'core/text.js',
     'core/measure.js',
     'core/config.js',
-    'core/aiAssets.js',
+    'core/presetAssets.js',
     'core/schema.js',
     'core/store.js',
     'core/render.js',
-    'studio/controls.js',
+    'core/controls.js',
+    'core/canvas.js',
     'core/timeline.js',
     'core/caspar.js',
-    'studio/icons.js',
-    'studio/rail.js',
-    'studio/header.js',
-    'studio/canvas.js',
-    'studio/select.js',
-    'studio/timelineBar.js',
-    'studio/ai.js',
-    'studio/history.js',
-    'studio/boot.js',
-    'studio/presets.js',
+    'core/showTags.js',
+    'core/presets.js',
     'core/subtitle.js',
-    'studio/tags.js',
-    'studio/saveAs.js',
+    'core/start.js',
 ];
 
-const read = (rel) => fs.readFileSync(path.join(SRC, rel), 'utf8');
+/**
+ * One page each. `css` is in cascade order: reordering changes the look, and a
+ * rule that both pages have must keep its place relative to the others.
+ */
+export const TARGETS = {
+    onair: {
+        outputs: [path.join(PUBLIC, 'advisory.html'), path.join(ASSETS, 'advisory.html')],
+        shell: 'onair/index.html',
+        mode: 'onair/mode.js',
+        css: [
+            'css/fonts.css',
+            'css/onair-tokens.css',
+            'css/onair-foundation.css',
+            onAirPartOf('css/studio-chrome.css'),
+            'css/onair-stages.css',
+            'css/onair-override.css',
+            onAirPartOf('css/studio-widgets.css'),
+        ],
+        js: [...CORE_JS, 'onair/hooks.js', 'onair/boot.js'],
+    },
+    studio: {
+        outputs: [path.join(PUBLIC, 'advisory_studio.html')],
+        shell: 'index.html',
+        mode: 'mode.js',
+        css: [
+            'css/fonts.css',
+            'css/onair-tokens.css',
+            'css/onair-foundation.css',
+            'css/studio-chrome.css',
+            'css/onair-stages.css',
+            'css/studio-console.css',
+            'css/onair-override.css',
+            'css/studio-widgets.css',
+        ],
+        js: [
+            ...CORE_JS,
+            'studio/store.js',
+            'studio/aiAssets.js',
+            'studio/controls.js',
+            'studio/icons.js',
+            'studio/rail.js',
+            'studio/header.js',
+            'studio/canvas.js',
+            'studio/select.js',
+            'studio/timelineBar.js',
+            'studio/ai.js',
+            'studio/history.js',
+            'studio/boot.js',
+            'studio/presets.js',
+            'studio/tags.js',
+            'studio/saveAs.js',
+        ],
+    },
+};
+
+const MARK = /^[ \t]*(?:\/\*|<!--) @onair-(begin|end) (?:\*\/|-->)\r?\n/gm;
+
+/** A source part as it goes into a page, without its markers. */
+function read(part) {
+    const { file, onAirOnly } = typeof part === 'string' ? { file: part } : part;
+    const text = fs.readFileSync(path.join(SRC, file), 'utf8');
+    if (!onAirOnly) return text.replace(MARK, '');
+
+    // Between the markers are the odd pieces: outside, begin, inside, end, outside…
+    const pieces = text.split(MARK);
+    const inside = [];
+    for (let i = 1; i < pieces.length; i += 4) {
+        if (pieces[i] !== 'begin' || pieces[i + 2] !== 'end') {
+            throw new Error(`build-advisory: @onair markers in ${file} do not pair up`);
+        }
+        inside.push(pieces[i + 1]);
+    }
+    if (!inside.length) throw new Error(`build-advisory: ${file} has no @onair markers`);
+    return inside.join('');
+}
+
+/** What decides the value of a control. Its look and its handlers stay behind. */
+const CONTROL_ATTRIBUTES = new Set(['id', 'type', 'min', 'max', 'step', 'value', 'checked', 'selected', 'disabled', 'multiple', 'maxlength']);
+
+/**
+ * The form controls of the Studio that `js` names, bare. The graphics read
+ * their values from them, so the on-air page has them too, hidden.
+ */
+export function controlsUsedBy(js, markup) {
+    const names = new Set(Array.from(js.matchAll(/(['"`])([\w-]+)\1/g), (m) => m[2]));
+    // 'txt-tag-' + key, or `btn-logo-shape-${s}`
+    const prefixes = Array.from(js.matchAll(/getElementById\(\s*(?:'([\w-]+)'\s*\+|`([\w-]+)\$\{)/g), (m) => m[1] ?? m[2]);
+    const out = [];
+    for (const [element, id] of markup.matchAll(/<(?:input\b[^>]*?\bid="([^"]+)"[^>]*>|(select|textarea)\b[^>]*>[\s\S]*?<\/\2>)/g)) {
+        const own = id ?? /^<[^>]*?\bid="([^"]+)"/.exec(element)?.[1];
+        if (!own || !(names.has(own) || prefixes.some((p) => own.startsWith(p)))) continue;
+        const bare = element
+            .replace(/<!--[\s\S]*?-->/g, '')
+            .replace(/<([a-z]+)((?:\s+[\w-]+(?:="[^"]*")?)*)\s*(\/?)>/g, (_tag, name, attributes) => {
+                const kept = Array.from(attributes.matchAll(/[\w-]+(?:="[^"]*")?/g), (m) => m[0])
+                    .filter((a) => CONTROL_ATTRIBUTES.has(a.split('=')[0]));
+                return `<${[name, ...kept].join(' ')}>`;
+            })
+            .replace(/>\s+</g, '><');
+        out.push(`    ${bare}\r\n`);
+    }
+    return out.join('');
+}
 
 /**
  * Rebuilds the baked default preset line from the sidecar JSON.
@@ -106,45 +188,53 @@ function splice(source, marker, replacement) {
     return parts[0] + replacement + parts[1];
 }
 
-export function buildAdvisory() {
-    let out = read('index.html');
+/** Builds one page of TARGETS. */
+export function buildAdvisory(name) {
+    const target = TARGETS[name];
+    const js = target.js.map(read).join('');
+    let out = read(target.shell);
 
-    out = splice(out, '    /* @mode.js */\r\n', read('mode.js'));
-    out = splice(out, '    /* @css */\r\n', CSS_PARTS.map(read).join(''));
-    out = splice(out, '    /* @js */\r\n', JS_PARTS.map(read).join(''));
+    out = splice(out, '    /* @mode.js */\r\n', read(target.mode));
+    out = splice(out, '    /* @css */\r\n', target.css.map(read).join(''));
+    if (name !== 'studio') {
+        out = splice(out, '    <!-- @stages -->\r\n', read(onAirPartOf('index.html')));
+        out = splice(out, '    <!-- @controls -->\r\n', controlsUsedBy(js, read('index.html')));
+    }
+    out = splice(out, '    /* @js */\r\n', js);
 
-    // studio/presets.js carries a `null` placeholder so the source stays
+    // core/presets.js carries a `null` placeholder so the source stays
     // syntactically valid on its own; the real constant is generated here.
     // [^\r\n] rather than `.`: the sources are CRLF and `.` would eat the \r.
     const anchor = /^ {4}let BAKED_DEFAULT_PRESET = [^\r\n]*/m;
     if (!anchor.test(out)) {
         throw new Error('build-advisory: BAKED_DEFAULT_PRESET anchor line not found in the assembled output');
     }
-    out = out.replace(anchor, bakedPresetLine());
-
-    return out;
+    // A function, so that a `$&` inside the preset is not read as a pattern.
+    return out.replace(anchor, () => bakedPresetLine());
 }
 
 function main() {
-    const built = buildAdvisory();
     const check = process.argv.includes('--check');
     let stale = false;
 
-    for (const target of OUTPUTS) {
-        const current = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : null;
-        if (current === built) continue;
-        stale = true;
-        if (check) {
-            console.error(`build-advisory: ${path.relative(ROOT, target)} is out of date; run "npm run build:cg"`);
-        } else {
-            fs.mkdirSync(path.dirname(target), { recursive: true });
-            fs.writeFileSync(target, built);
-            console.log(`wrote ${path.relative(ROOT, target)}`);
+    for (const name of Object.keys(TARGETS)) {
+        const built = buildAdvisory(name);
+        for (const target of TARGETS[name].outputs) {
+            const current = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : null;
+            if (current === built) continue;
+            stale = true;
+            if (check) {
+                console.error(`build-advisory: ${path.relative(ROOT, target)} is out of date; run "npm run build:cg"`);
+            } else {
+                fs.mkdirSync(path.dirname(target), { recursive: true });
+                fs.writeFileSync(target, built);
+                console.log(`wrote ${path.relative(ROOT, target)}`);
+            }
         }
     }
 
     if (check && stale) process.exit(1);
-    if (!stale) console.log('build-advisory: both copies already up to date');
+    if (!stale) console.log('build-advisory: every copy already up to date');
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

@@ -7,8 +7,8 @@
     // rather than hand-written property lists and cannot drift apart.
     //
     // The DOM is still the rail the operator touches, so the store keeps it in
-    // sync in both directions: readStateFromDom() pulls the controls in before
-    // a capture, writeStateToDom() pushes the state out after a load, and the
+    // sync in both directions: readStateFromDom() (studio/store.js) pulls the
+    // controls in before a capture, writeStateToDom() pushes the state out after a load, and the
     // existing composite renderers then read the controls as they always have.
     // That is the seam. Moving the renderers onto the state directly is the
     // next step, and it lands with the rail that is generated from the schema
@@ -129,31 +129,6 @@
       return true;
     }
 
-    /** Sets many keys at once. @returns {string[]} the keys that changed. */
-    function stateSetMany(values) {
-      const changed = [];
-      Object.keys(values).forEach(function (key) {
-        if (stateSet(key, values[key])) changed.push(key);
-      });
-      return changed;
-    }
-
-    /** Pulls the current control values into the state. */
-    function readStateFromDom() {
-      CONTROL_SCHEMA.forEach(function (entry) {
-        const accessor = STATE_ACCESSORS[entry.key];
-        if (accessor) {
-          cgState[entry.key] = coerceValue(entry, accessor.read());
-          return;
-        }
-        if (!entry.control) return;
-        const el = document.getElementById(entry.control);
-        if (!el) return;
-        cgState[entry.key] = coerceValue(entry, entry.type === 'bool' ? el.checked : el.value);
-      });
-      return cgState;
-    }
-
     /**
      * Keys that have to be written before the rest, because writing them
      * re-applies a whole group that later keys then override. The blueprint is
@@ -190,32 +165,6 @@
     // -------------------------------------------------------------------------
     // Preset round trip
     // -------------------------------------------------------------------------
-
-    /**
-     * Serialises the state to a preset.
-     *
-     * Every entry writes its canonical key and every legacy alias, because
-     * operators have presets in localStorage under the old names and PlayOut's
-     * updateCgAdvisoryFromDeployedPreset reads the flat names today. Adding a
-     * key never renames one.
-     */
-    function stateToPreset(extra) {
-      const preset = {};
-      Object.keys(cgPassthrough).forEach(function (k) { preset[k] = cgPassthrough[k]; });
-
-      CONTROL_SCHEMA.forEach(function (entry) {
-        const value = cgState[entry.key];
-        writePresetPath(preset, entry.preset, value);
-        (entry.legacy || []).forEach(function (alias) { writePresetPath(preset, alias, value); });
-      });
-
-      // Artwork rides along with the look it belongs to.
-      const assets = getPresetAssets();
-      if (assets && Object.keys(assets).length) preset.assets = assets;
-
-      if (extra) Object.keys(extra).forEach(function (k) { preset[k] = extra[k]; });
-      return preset;
-    }
 
     /**
      * Loads a preset into the state.
@@ -302,48 +251,4 @@
       } finally {
         endDeferredRender();
       }
-    }
-
-    // -------------------------------------------------------------------------
-    // Undo / redo
-    // -------------------------------------------------------------------------
-
-    const UNDO_LIMIT = 200;
-    const undoStack = [];
-    const redoStack = [];
-
-    /** Snapshots the state so a later undo can put it back. */
-    function pushUndoSnapshot(label) {
-      undoStack.push({ label: label || 'Change', values: Object.assign({}, cgState) });
-      if (undoStack.length > UNDO_LIMIT) undoStack.shift();
-      redoStack.length = 0;
-    }
-
-    function restoreSnapshot(snapshot) {
-      const changed = [];
-      Object.keys(snapshot.values).forEach(function (key) {
-        if (cgState[key] !== snapshot.values[key]) {
-          cgState[key] = snapshot.values[key];
-          changed.push(key);
-        }
-      });
-      writeStateToDom(changed);
-      renderState(changed);
-      replayTimeline();
-    }
-
-    function undoState() {
-      const snapshot = undoStack.pop();
-      if (!snapshot) return false;
-      redoStack.push({ label: snapshot.label, values: Object.assign({}, cgState) });
-      restoreSnapshot(snapshot);
-      return true;
-    }
-
-    function redoState() {
-      const snapshot = redoStack.pop();
-      if (!snapshot) return false;
-      undoStack.push({ label: snapshot.label, values: Object.assign({}, cgState) });
-      restoreSnapshot(snapshot);
-      return true;
     }
