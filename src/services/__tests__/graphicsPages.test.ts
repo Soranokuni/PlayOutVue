@@ -1408,7 +1408,9 @@ describe('a restart', () => {
     it.each(['once', 'always'] as const)('of Aether, and the engine does not answer about 30 (%s): still one logo', async (how) => {
         await start();
         await take('a');
-        engine.bootInfo = { previousHandled: false, previousCheckpoint: { onAir: null, graphics: engine.checkpoint.graphics } };
+        // The second answer is enough, also when the checkpoint does not know of the logo.
+        const graphics = { ...engine.checkpoint.graphics, logoOnAir: how === 'always' };
+        engine.bootInfo = { previousHandled: false, previousCheckpoint: { onAir: null, graphics } };
         engine.refuse = /^INFO 1-30$/;
         if (how === 'once') engine.hook = { at: /^INFO 1-30 again$/, run: () => { engine.refuse = null; } };
         clean();
@@ -1539,7 +1541,11 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         engine.hook = { at: /^CLEAR 1-10$/, run: () => { videoOff = Date.now() - from; } };
         void stop().then(() => { done = Date.now() - from; });
         await pass(ms);
-        return { videoOff, done };
+        // The commands of a STOP, and no wait.
+        expect(videoOff).toBeGreaterThanOrEqual(0);
+        expect(videoOff).toBeLessThanOrEqual(50);
+        expect(done).toBeGreaterThanOrEqual(videoOff);
+        expect(done).toBeLessThanOrEqual(350);
     };
     /** Aether with the first logo read and row `a` on air, then a change that makes it read again. */
     const onAir = async (files: Files, change: 'path' | 'deploy') => {
@@ -1560,10 +1566,7 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         again();
         await pass(0);
         clean();
-        const { videoOff, done } = await timedStop(2000);
-        expect(videoOff).toBeGreaterThanOrEqual(0);
-        expect(videoOff).toBeLessThanOrEqual(300);
-        expect(done).toBeLessThanOrEqual(300);
+        await timedStop(2000);
         expect(engine.foreground).toBe('');
         expect(screen().rating).toBe('');
         expect(screen().tag).toBe('');
@@ -1637,9 +1640,7 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         let answer = () => {};
         engine.disk = new Promise((resolve) => { answer = resolve; });
         again();
-        const { videoOff, done } = await timedStop(1000);
-        expect(videoOff).toBeGreaterThanOrEqual(0);
-        expect(Math.max(videoOff, done)).toBeLessThanOrEqual(300);
+        await timedStop(1000);
         expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
         void aether.casparPlayoutService.play(show(), 1);
         await pass(1000);
@@ -1668,6 +1669,60 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         expect(drawnLogo()).toBe('<svg>first.svg</svg>');
     });
 
+    it('a deploy while such a take waits, and only the read before it ends: it goes out all the same, with the logo', async () => {
+        await onAir('new', 'path');
+        let answer = () => {};
+        engine.disk = new Promise((resolve) => { answer = resolve; });
+        aether.isCasparConnected.value = false;
+        await start({ connect: false });
+        logo('first.svg');
+        void aether.casparPlayoutService.connect();
+        await pass(200);
+        const waiting = [...engine.waiting];
+        expect(waiting.length).toBeGreaterThan(0);
+        void aether.casparPlayoutService.play(show(), 3);
+        await pass(500);
+        engine.disk = never;
+        void aether.casparPlayoutService.reloadComplianceTemplate!();
+        await pass(500);
+        answer();
+        await pass(3000);
+        expect(engine.foreground).toMatch(/^d/);
+        expect(screen().logos).toBe(1);
+        expect(drawnLogo()).toBe('<svg>first.svg</svg>');
+    });
+
+    it.each(['new', 'old'] as const)('a take right behind the STOP: its clip is not cleared (%s files)', async (files) => {
+        const again = await onAir(files, 'path');
+        engine.disk = never;
+        again();
+        await pass(0);
+        clean();
+        void stop();
+        void aether.casparPlayoutService.play(show(), 1);
+        await pass(1000);
+        const log = sent();
+        expect(log).toContain('CLEAR 1-10');
+        expect(log.lastIndexOf('CLEAR 1-10')).toBeLessThan(log.findIndex((line) => line.startsWith('LOADBG b')));
+        expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
+    });
+
+    it('when it answers, the rows that wait are queued again with the new logo, before any cut', async () => {
+        const again = await onAir('new', 'path');
+        let answer = () => {};
+        engine.disk = new Promise((resolve) => { answer = resolve; });
+        again();
+        // As the settings do after a save.
+        aether.forkGraphicsChanged();
+        await pass(1000);
+        const logoOf = (tag: string) => engine.lines.get(tag)!.find((action) => action.layer === 30)!.data.customLogoSvg;
+        expect(logoOf(engine.waiting[0]!)).toBe('<svg>first.svg</svg>');
+        answer();
+        await pass(3000);
+        expect(engine.foreground).toBe('a');
+        expect(logoOf(engine.waiting[0]!)).toBe('<svg>second.svg</svg>');
+    });
+
     it.each(['new', 'old'] as const)('STOP when nothing was ever read: no badge stays, and no logo that is not ours comes (%s files)', async (files) => {
         await onAir(files, 'path');
         // Another Aether, on the engine as it is.
@@ -1678,9 +1733,7 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         void aether.casparPlayoutService.connect();
         await pass(3000);
         clean();
-        const { videoOff } = await timedStop(2000);
-        expect(videoOff).toBeGreaterThanOrEqual(0);
-        expect(videoOff).toBeLessThanOrEqual(300);
+        await timedStop(2000);
         expect(screen().rating).toBe('');
         // One page for both has to go, the logo on its own stays.
         expect(screen().logos).toBe(files === 'new' ? 1 : 0);

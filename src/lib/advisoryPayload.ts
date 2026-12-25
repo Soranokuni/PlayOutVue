@@ -194,7 +194,11 @@ export function createAdvisorySvgCache(readSvg: (path: string) => Promise<string
         file.askedAt = now;
         file.waitUntil = now + (file.hasFailed ? ARTWORK_RETRY_WAIT_MS : ARTWORK_WAIT_MS);
         const pending: Promise<void> = read().then((markup) => {
-            if (file.pending !== pending) return;
+            if (file.pending !== pending) {
+                // Asked for again meanwhile. Until that is read, this is better than nothing.
+                file.markup ??= markup;
+                return;
+            }
             Object.assign(file, { markup, isFresh: true, hasFailed: false, pending: null });
         }, (err) => {
             if (file.pending !== pending) return;
