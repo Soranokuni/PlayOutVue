@@ -21,6 +21,7 @@ mod filesystem;
 mod ingestor_api;
 mod transcoder_sidecar;
 mod caspar_process;
+mod secrets;
 mod studio_server;
 mod ai_designer;
 mod recovery;
@@ -42,7 +43,7 @@ use diagnostics::{clear_diagnostic_logs, export_diagnostic_logs, get_diagnostic_
 use tauri::Manager;
 use tauri::menu::MenuBuilder;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use runtime_settings::{apply_runtime_settings, RuntimeSettingsState};
+use runtime_settings::{apply_runtime_settings, get_app_profile, set_app_profile, RuntimeSettingsState};
 use scanner::{get_media_probe_status, save_media_trim_profile, scan_media, scan_directory, start_media_probe, warm_media_cache, DbState, MediaProbeState};
 use stream::extract_web_stream;
 use trimmer::{get_media_preview_info, compute_frame_trim, parse_timecode};
@@ -222,6 +223,7 @@ pub fn run() {
         }
     };
     let settings_state = RuntimeSettingsState::default();
+    let secrets_state = secrets::SecretsState::open(&settings_state);
     let debug_enabled = settings_state.snapshot().debug_enabled;
     let diagnostics = DiagnosticState::default();
     diagnostics.set_enabled(debug_enabled);
@@ -257,6 +259,7 @@ pub fn run() {
         )
         .manage(diagnostics)
         .manage(settings_state)
+        .manage(secrets_state)
         .manage(DbState(media_db))
         .manage(MediaProbeState::default())
         .manage(CasparOscListenerState::default())
@@ -272,6 +275,12 @@ pub fn run() {
             get_media_probe_status,
             save_media_trim_profile,
             apply_runtime_settings,
+            get_app_profile,
+            set_app_profile,
+            secrets::secrets_status,
+            secrets::secret_set,
+            secrets::secret_delete,
+            secrets::secret_adopt,
             get_diagnostic_logs,
             clear_diagnostic_logs,
             export_diagnostic_logs,
@@ -376,8 +385,7 @@ pub fn run() {
         .setup(|app| {
             init_background_logger();
             let app_handle = app.handle().clone();
-            spawn_ingestor_heartbeat(app_handle.clone());
-            studio_server::start_studio_server(app_handle);
+            spawn_ingestor_heartbeat(app_handle);
 
             let recovery = app.state::<recovery::RecoveryState>().inner().clone();
             recovery.spawn_writer(app.handle().clone());

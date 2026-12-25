@@ -11,10 +11,10 @@
 
 import type { IconName } from '../components/ui/icons';
 
-export type SettingsSection = 'appearance' | 'playout' | 'hardware' | 'media' | 'graphics' | 'qc' | 'advanced';
+export type SettingsSection = 'appearance' | 'playout' | 'hardware' | 'media' | 'graphics' | 'qc' | 'performance' | 'advanced';
 
 /**
- * UI §4.1: the Settings rail, seven groups. SettingsModalConfirmation.test.ts
+ * UI §4.1: the Settings rail, eight groups. SettingsModalConfirmation.test.ts
  * looks for the word "Playout" in one of these labels.
  */
 export const SETTINGS_RAIL: { id: SettingsSection; label: string; icon: IconName }[] = [
@@ -24,6 +24,7 @@ export const SETTINGS_RAIL: { id: SettingsSection; label: string; icon: IconName
   { id: 'media', label: 'Media & ingest', icon: 'film' },
   { id: 'graphics', label: 'Graphics (CG)', icon: 'ticker' },
   { id: 'qc', label: 'QC & compliance', icon: 'check' },
+  { id: 'performance', label: 'Performance', icon: 'zap' },
   { id: 'advanced', label: 'Advanced', icon: 'settings' },
 ];
 
@@ -64,6 +65,9 @@ export const SETTINGS_INDEX: SettingsIndexEntry[] = [
   { section: 'graphics', title: 'Template identifiers', terms: ['advisory template', 'layer 32', 'crawl template', 'layer 33', 'ticker'] },
 
   { section: 'qc', title: 'Warning sensitivity', terms: ['qc', 'compliance', 'strict', 'lenient', 'production', 'warnings'] },
+
+  { section: 'performance', title: 'Profile', terms: ['light', 'normal', 'full', 'slow', 'weak pc', 'cpu', 'gpu', 'blur', 'animations', 'motion'] },
+  { section: 'performance', title: 'Optional parts', terms: ['modules', 'cg studio', 'turn off', 'disable', 'ports'] },
 
   { section: 'advanced', title: 'Debug tools', terms: ['enable debug tools', 'diagnostics', 'log', 'developer'] },
   { section: 'advanced', title: 'Layout', terms: ['reset panel sizes', 'library width', 'folder tree', 'panels'] },

@@ -141,7 +141,7 @@ The graphics lines (section 7) are also covered by `npx vitest run --config vite
 
 ## 8. CG Studio
 
-- [ ] S1 Opens in the browser from Settings, only for this PC and this launch.
+- [ ] S1 Opens in the browser from Settings, only for this PC and this launch. Its port opens then, not at start.
 - [ ] S2 Seven built-in presets and the user's own; save, save as, use at start, delete with undo, import and export JSON.
 - [ ] S3 `Deploy`: what was designed is what goes on air, and it stays after closing the Studio. State shown: Deployed, Modified, Not deployed, Bridge offline. **[air]**
 - [ ] S4 Content: rating, warnings, ΤΠ, explanation and warning wordings, the ten tags with their text and `On air` switch.
@@ -158,7 +158,7 @@ The graphics lines (section 7) are also covered by `npx vitest run --config vite
 
 ## 9. Settings
 
-- [ ] C1 Seven sections, `Find a setting…`, one Save with checks, a question before losing changes.
+- [ ] C1 Eight sections, `Find a setting…`, one Save with checks, a question before losing changes.
 - [ ] C2 Appearance: six themes and three densities, seen before saving.
 - [ ] C3 Playout engine: server location and config file, start, stop, restart, and which engine is connected.
 - [ ] C4 Supervision: start with Aether, leave running on exit, relaunch after a crash, resume the clip.
@@ -171,6 +171,8 @@ The graphics lines (section 7) are also covered by `npx vitest run --config vite
 - [ ] C11 AI key, model, effort, monthly limit. FFmpeg folder. Recycle Bin retention and `Empty now`.
 - [ ] C12 Graphics: open the Studio, deploy templates, open their folder, station ID, advisory and crawl template files.
 - [ ] C13 QC sensitivity. Debug tools, reset of panel sizes.
+- [ ] C14 Performance: Light, Normal and Full, with the one that fits this PC suggested. Light keeps every feature; it drops blur and motion in the window.
+- [ ] C15 The token and the AI key are in Windows Credential Manager. Settings shows only that there is one, and can replace or remove it.
 
 ## 10. Running, safety and logs
 
