@@ -832,11 +832,27 @@ pub async fn save_default_preset_and_sync<R: Runtime>(
     app: &AppHandle<R>,
     preset: &serde_json::Value,
 ) -> Result<PresetSaved, String> {
-    let previous = std::fs::read_to_string(get_preset_storage_path(app)).ok();
-    write_preset_file(app, preset)?;
-    // Not waited for: the bank must not hold up what goes on air.
-    crate::graphics::look_saved(app, previous, preset.clone());
-    Ok(deploy_preset(app, preset).await)
+    save_look(
+        &get_preset_storage_path(app),
+        || write_preset_file(app, preset),
+        |previous| crate::graphics::look_saved(app, previous, preset.clone()),
+        deploy_preset(app, preset),
+    )
+    .await
+}
+
+/// `record` gets what the file held before. It is not waited for: the bank must not hold up what
+/// goes on air.
+async fn save_look(
+    file: &std::path::Path,
+    write: impl FnOnce() -> Result<(), String>,
+    record: impl FnOnce(Option<String>),
+    deploy: impl std::future::Future<Output = PresetSaved>,
+) -> Result<PresetSaved, String> {
+    let previous = std::fs::read_to_string(file).ok();
+    write()?;
+    record(previous);
+    Ok(deploy.await)
 }
 
 /// The same without a new version in the bank, for a version that comes from there.
@@ -923,6 +939,38 @@ mod tests {
             .deployed()
             .unwrap_err();
         assert!(err.contains("saved") && err.contains("X:/advisory.html"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_saved_look_is_recorded_with_the_one_before_it_and_then_deployed() {
+        let file = std::env::temp_dir().join(format!("aether_look_{}.json", std::process::id()));
+        std::fs::write(&file, "old").unwrap();
+        let steps = std::cell::RefCell::new(Vec::new());
+        let step = |what: String| steps.borrow_mut().push(what);
+        let save = |written: Result<(), String>| {
+            save_look(
+                &file,
+                || {
+                    step("write".into());
+                    std::fs::write(&file, "new").unwrap();
+                    written
+                },
+                |previous| step(format!("record after {previous:?}")),
+                async {
+                    step("deploy".into());
+                    PresetSaved { deploy_error: None }
+                },
+            )
+        };
+        save(Ok(())).await.unwrap();
+        assert_eq!(steps.take(), ["write", "record after Some(\"old\")", "deploy"]);
+        save(Err("disk full".into())).await.unwrap_err();
+        assert_eq!(steps.take(), ["write"], "what was not saved is neither recorded nor deployed");
+        let _ = std::fs::remove_file(&file);
+
+        // Every way to save goes through this one, and what it records goes to the bank.
+        let source = include_str!("studio_server.rs").split("mod tests {").next().unwrap();
+        assert_eq!(source.matches("|previous| crate::graphics::look_saved(app, previous, preset.clone())").count(), 1);
     }
 
     #[test]

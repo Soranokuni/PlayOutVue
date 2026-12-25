@@ -115,6 +115,39 @@ describe('CG Studio: presets in the graphics bank', () => {
         expect(localStorage.getItem(FLAG)).not.toBeNull();
     });
 
+    it('leaves out only the preset that the server cannot read', async () => {
+        const bad = { id: 'preset_2', name: '\ud800' };
+        localStorage.setItem('PLAYOUT_USER_PRESETS', JSON.stringify([mine, bad]));
+        before = stored();
+        const kept: unknown[] = [];
+        serve((url, body) => {
+            if (JSON.stringify(body).includes('\\ud800')) return { status: 400 };
+            kept.push(...body.presets);
+            return asStored(url, body);
+        });
+        await studio.importPresetsToBank();
+        expect(kept).toEqual([mine, live, { id: 'default' }]);
+        expect(localStorage.getItem(FLAG)).toBeNull();
+        expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('1 of 4 presets'));
+    });
+
+    it('asks once when the bank itself cannot be used', async () => {
+        serve(() => ({ status: 500 }));
+        await studio.importPresetsToBank();
+        expect(sent.every((request) => request.body.presets.length === 3)).toBe(true);
+    });
+
+    it('sends no more presets at once than the server takes', async () => {
+        const looks = fs.readFileSync(path.resolve(__dirname, '../../../src-tauri/src/graphics/looks.rs'), 'utf-8');
+        const most = Number(/const MAX_PRESETS: usize = (\d+);/.exec(looks)![1]);
+        localStorage.setItem('PLAYOUT_USER_PRESETS', JSON.stringify(Array.from({ length: most + 1 }, (_, n) => ({ id: `preset_${n}` }))));
+        before = stored();
+        serve(asStored);
+        await studio.importPresetsToBank();
+        expect(sent.map((request) => request.body.presets.length)).toEqual([most, 3]);
+        expect(localStorage.getItem(FLAG)).not.toBeNull();
+    });
+
     it('asks nothing without a token or without presets', async () => {
         serve(asStored);
         sessionStorage.clear();
