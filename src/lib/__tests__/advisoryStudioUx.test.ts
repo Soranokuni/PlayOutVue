@@ -50,6 +50,7 @@ interface StudioHarness {
     hydrateStudioIcons: (root?: ParentNode) => void;
     enhanceControlRail: () => void;
     STUDIO_ICONS: Record<string, string>;
+    renderAiStatus: (status: unknown) => void;
 }
 
 /** Loads the template in studio mode and runs the two chrome upgrades. */
@@ -69,7 +70,7 @@ function loadStudio(): StudioHarness {
     let harness: StudioHarness | undefined;
     for (const code of blocks) {
         const exported = code.includes('const CONTROL_SCHEMA')
-            ? code + '\n;return { CONTROL_SCHEMA, hydrateStudioIcons, enhanceControlRail, STUDIO_ICONS };'
+            ? code + '\n;return { CONTROL_SCHEMA, hydrateStudioIcons, enhanceControlRail, STUDIO_ICONS, renderAiStatus };'
             : code;
         // eslint-disable-next-line no-new-func -- evaluating the template under test
         const result = new Function(exported).call(globalThis);
@@ -105,6 +106,20 @@ describe('CG advisory: studio UX', () => {
             }
         }
         expect(missing).toEqual([]);
+    });
+
+    it('shows the month\'s AI cost against its cap, and names the pane that has the key', () => {
+        const status = { configured: true, model: 'claude-opus-5', effort: 'medium', monthlyCapUsd: 25, monthSpentUsd: 3.5 };
+        h.renderAiStatus(status);
+        expect(document.getElementById('ai-status-note')!.textContent).toContain('Cap $25 a month');
+        expect(document.getElementById('ai-usage')!.textContent).toBe('This month: $3.50 of $25.00.');
+
+        h.renderAiStatus({ ...status, monthlyCapUsd: 0, monthSpentUsd: 0 });
+        expect(document.getElementById('ai-usage')!.textContent).toBe('');
+
+        h.renderAiStatus({ configured: false });
+        // There is no "AI" pane; the section is under Media & ingest.
+        expect(document.getElementById('ai-status-note')!.textContent).toContain('Media & ingest');
     });
 
     it('labels every generated field, so a screen reader can name it', () => {

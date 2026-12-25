@@ -182,7 +182,9 @@
 
       // --- Look ---------------------------------------------------------------
       { key: 'look.theme', label: "Blueprint", preset: 'themeName', legacy: ['theme'], control: null, type: 'enum', section: 'look', tier: 'basic',
-        options: ['frosted', 'matte-slate', 'obsidian', 'aurora', 'newsroom', 'cinema', 'kids'], default: 'frosted', invalidates: 'theme' },
+        // The blueprints themselves (theme.js) are the list. A second copy here
+        // had other names, and turned four of the six back into 'frosted'.
+        options: Object.keys(THEME_PRESETS), default: 'frosted', invalidates: 'theme' },
 
       // --- Show tag ------------------------------------------------------------
       { key: 'tag.key', label: "Show tag", preset: 'showTag', control: null, type: 'enum', section: 'tag', tier: 'basic',

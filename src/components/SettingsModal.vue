@@ -23,7 +23,7 @@ import { useMediaRootSettings } from '../composables/useMediaRootSettings';
 import { afterTemplatesDeployed, fallbackSettingsChanged } from '../services/fallbackMonitor';
 import { isAbsoluteClipPath } from '../lib/fallbackHealth';
 import { applyForkFallbackSettings, engineMode } from '../services/caspar';
-import { describeError, describeErrorMessage } from '../lib/describeError';
+import { describeError, describeErrorMessage, rawErrorText } from '../lib/describeError';
 import { showToast } from '../lib/toasts';
 import BaseModal from './ui/BaseModal.vue';
 import BaseButton from './ui/BaseButton.vue';
@@ -803,10 +803,12 @@ const saveSettings = async () => {
     } catch (_) {}
 
     settings.updateSettings(localState.value);
+    let graphicsProblem = '';
     try {
         await invoke('save_studio_default_preset', { preset: localState.value.cgAdvisoryConfig });
     } catch (err) {
         console.warn('[Settings] Failed to persist studio default preset on save:', err);
+        graphicsProblem = rawErrorText(err) || 'The graphics did not reach CasparCG.';
     }
     try {
         await invoke('configure_caspar_osc_listener', { port: localState.value.casparOscPort });
@@ -819,7 +821,8 @@ const saveSettings = async () => {
     // tell a save from a mis-click on Cancel.
     savedSnapshot.value = snapshotOf(localState.value);
     isSaving.value = false;
-    showToast('Settings saved');
+    if (graphicsProblem) showToast(`Settings saved, but not the graphics. ${graphicsProblem}`, 'error');
+    else showToast('Settings saved');
     emit('close');
 };
 
@@ -1533,8 +1536,8 @@ const openTemplateDir = async () => {
                   data-testid="ai-monthly-cap"
                 />
                 <p class="field-hint">
-                  US dollars, 0 for none. Advisory: CG Studio shows the running total against it rather than
-                  refusing to generate.
+                  US dollars, 0 for none. CG Studio shows the month's total, and stops generating once it
+                  reaches the cap.
                 </p>
               </div>
             </div>

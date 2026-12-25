@@ -5140,7 +5140,9 @@
 
       // --- Look ---------------------------------------------------------------
       { key: 'look.theme', label: "Blueprint", preset: 'themeName', legacy: ['theme'], control: null, type: 'enum', section: 'look', tier: 'basic',
-        options: ['frosted', 'matte-slate', 'obsidian', 'aurora', 'newsroom', 'cinema', 'kids'], default: 'frosted', invalidates: 'theme' },
+        // The blueprints themselves (theme.js) are the list. A second copy here
+        // had other names, and turned four of the six back into 'frosted'.
+        options: Object.keys(THEME_PRESETS), default: 'frosted', invalidates: 'theme' },
 
       // --- Show tag ------------------------------------------------------------
       { key: 'tag.key', label: "Show tag", preset: 'showTag', control: null, type: 'enum', section: 'tag', tier: 'basic',
@@ -8188,12 +8190,10 @@
     let aiVariants = [];
 
     /** Cumulative tokens this session, for the spend readout. */
-    const aiUsage = { input: 0, output: 0, cacheRead: 0 };
+    const aiUsage = { input: 0, output: 0, cacheRead: 0, usd: 0 };
 
-    /** Published rates, so the readout is a number rather than a token count. */
-    const AI_RATE_INPUT_PER_MTOK = 5.0;
-    const AI_RATE_OUTPUT_PER_MTOK = 25.0;
-    const AI_RATE_CACHE_READ_PER_MTOK = 0.5;
+    /** What the bridge last said: the month's total and its cap, in dollars. */
+    const aiSpend = { month: 0, cap: 0 };
 
     let aiGenerating = false;
 
@@ -8224,31 +8224,35 @@
         return;
       }
       if (!status.configured) {
-        note.textContent = 'No API key yet. Add one in PlayOut › Settings › AI and reopen this page.';
+        note.textContent = 'No API key yet. Add one in PlayOut › Settings › Media & ingest, under AI designer, and reopen this page.';
         note.className = 'studio-group-note is-warn';
         form.hidden = true;
         return;
       }
 
       note.textContent = 'Using ' + status.model + ' at ' + status.effort + ' effort.'
-        + (status.monthlyCapUsd ? ' Soft cap $' + status.monthlyCapUsd + '/month.' : '');
+        + (status.monthlyCapUsd ? ' Cap $' + status.monthlyCapUsd + ' a month.' : '');
       note.className = 'studio-group-note';
       form.hidden = false;
+      aiSpend.month = Number(status.monthSpentUsd) || 0;
+      aiSpend.cap = Number(status.monthlyCapUsd) || 0;
+      renderAiUsage();
       if (btn) btn.disabled = false;
     }
 
-    /** Running spend, from the token counts the bridge relays. */
+    /** Running spend. The bridge prices it, so the page holds no rates. */
     function renderAiUsage() {
       const el = document.getElementById('ai-usage');
       if (!el) return;
-      const dollars =
-        (aiUsage.input / 1e6) * AI_RATE_INPUT_PER_MTOK +
-        (aiUsage.output / 1e6) * AI_RATE_OUTPUT_PER_MTOK +
-        (aiUsage.cacheRead / 1e6) * AI_RATE_CACHE_READ_PER_MTOK;
-      el.textContent = aiUsage.input + aiUsage.output === 0
+      const session = aiUsage.input + aiUsage.output === 0
         ? ''
         : 'This session: ' + (aiUsage.input + aiUsage.cacheRead).toLocaleString() + ' in, '
-          + aiUsage.output.toLocaleString() + ' out ≈ $' + dollars.toFixed(2);
+          + aiUsage.output.toLocaleString() + ' out ≈ $' + aiUsage.usd.toFixed(2) + '. ';
+      const month = aiSpend.month > 0 || aiSpend.cap > 0
+        ? 'This month: $' + aiSpend.month.toFixed(2)
+          + (aiSpend.cap > 0 ? ' of $' + aiSpend.cap.toFixed(2) : '') + '.'
+        : '';
+      el.textContent = (session + month).trim();
     }
 
     /**
@@ -8421,6 +8425,8 @@
             aiUsage.input += payload.inputTokens || 0;
             aiUsage.output += payload.outputTokens || 0;
             aiUsage.cacheRead += payload.cacheReadTokens || 0;
+            aiUsage.usd += payload.costUsd || 0;
+            if (payload.monthSpentUsd !== undefined) aiSpend.month = payload.monthSpentUsd;
             renderAiUsage();
           } else if (event === 'result') {
             outcome.package = payload;
