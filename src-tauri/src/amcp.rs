@@ -1453,6 +1453,9 @@ mod tests {
             assert!(validate_amcp_command(&cmd).is_err(), "the check let {cmd} by");
             assert!(validate_amcp_command(&format!("ONAIR 1-10 {id} {add}")).is_err());
         }
+        let hidden_by_the_target = format!("ONAIR \"1-10-a b PLAY c\" row-1 {add}");
+        assert!(validate_amcp_command(&hidden_by_the_target).is_err());
+        assert!(validate_amcp_command("ONAIR 1-10 row-1 CLEAR 1-31").is_ok());
         assert!(validate_amcp_command("REQ r1 PLAY 1-10 \"my clip\"").is_ok());
         assert!(is_allowed_passthrough_command("REQ r1 PLAY 1-10 \"my clip\""));
     }

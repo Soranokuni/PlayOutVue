@@ -37,7 +37,11 @@ pub fn check_cg_layer(cmd: &str) -> Result<(), String> {
         verb = tokens.next().unwrap_or("");
     }
     if verb.eq_ignore_ascii_case("ONAIR") {
-        tokens.next();
+        // The same quoting trick works on the target.
+        let target = tokens.next().unwrap_or("");
+        if !is_plain_target(target) {
+            return Err(format!("Invalid CasparCG target '{target}'"));
+        }
         check_id(tokens.next())?;
         verb = tokens.next().unwrap_or("");
     }
@@ -58,6 +62,13 @@ pub fn check_cg_layer(cmd: &str) -> Result<(), String> {
             target
         )),
     }
+}
+
+/// `<channel>-<layer>`, digits only.
+fn is_plain_target(target: &str) -> bool {
+    target
+        .split_once('-')
+        .is_some_and(|(channel, layer)| channel.parse::<u16>().is_ok() && layer.parse::<u16>().is_ok())
 }
 
 fn check_id(id: Option<&str>) -> Result<(), String> {
