@@ -15,6 +15,8 @@ export interface LookAheadRow {
     id: string;
     path: string;
     playoutvueId: string | null;
+    /** For a sub-clip, the asset whose file it plays. */
+    parentId: string | null;
     /** Scheduled start, epoch ms. */
     startsAtMs: number;
 }
@@ -53,6 +55,7 @@ export function selectLookAheadRows(
     maxRows: number,
     maxMinutes: number,
     haveAdvertisedRoot: boolean,
+    parentOf: (playoutvueId: string) => string | undefined = () => undefined,
 ): LookAheadRow[] {
     const horizon = nowMs + Math.max(0, maxMinutes) * 60_000;
     const rows: LookAheadRow[] = [];
@@ -63,7 +66,7 @@ export function selectLookAheadRows(
         if (item.type !== 'video' || !item.path || item.ingestorStatus === 'error') continue;
         const registry = isRegistryId(item.playoutvueId);
         if (registry && !haveAdvertisedRoot) continue;
-        rows.push({ id: item.id, path: item.path, playoutvueId: item.playoutvueId ?? null, startsAtMs });
+        rows.push({ id: item.id, path: item.path, playoutvueId: item.playoutvueId ?? null, parentId: (item.playoutvueId && parentOf(item.playoutvueId)) || null, startsAtMs });
     }
     return rows;
 }

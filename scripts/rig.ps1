@@ -284,7 +284,7 @@ poll_secs = 2
     $settings = [ordered]@{
         ingestorApiBaseUrl = $api; localMediaPath = "$rootSlash/library"
         casparcgExecutablePath = (Join-Path $Root 'engine\casparcg.exe'); casparcgConfigFilename = 'casparcg.config'
-        casparAutoStart = $false; casparAutoRelaunchOnCrash = $false; playoutAutoRestart = $false; relaunchCountdownS = 0
+        casparAutoStart = $false; casparAutoStartIsTheOperators = $true; casparAutoRelaunchOnCrash = $false; playoutAutoRestart = $false; relaunchCountdownS = 0
     }
     $items = New-Object 'Collections.Generic.Dictionary[string,string]'
     $items['settings'] = ($settings | ConvertTo-Json -Compress)

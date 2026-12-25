@@ -9,6 +9,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { message } from '@tauri-apps/plugin-dialog';
 import { normalizePurgeOutcome, type PurgeOutcome } from '../lib/ingestorFeedback';
 import { releaseAssetsBeforeDelete } from '../lib/assetRelease';
+import { describeErrorMessage } from '../lib/describeError';
+import { showToast } from '../lib/toasts';
 
 export interface QcFinding {
     severity: 'info' | 'warning' | 'error' | string;
@@ -61,6 +63,8 @@ export interface LibraryAsset {
     loudness?: LoudnessMetadata;
     deleted_at?: string;
     original_virtual_folder?: string;
+    /** The full-length asset a sub-clip was cut from. A sub-clip plays its parent's file. */
+    parent_uuid?: string;
 }
 
 export interface TreeNode {
@@ -445,8 +449,35 @@ export const useMediaLibraryStore = defineStore('mediaLibrary',
          *   passes `false`: a snapshot that does not come from the registry
          *   must never mark server-backed rundown rows `missing`.
          */
-        function setAssets(next: LibraryAsset[], options: { reconcile?: boolean } = {}) {
-            const activeOnly = next.filter((a) => !a.deleted_at);
+        /**
+         * Trims saved here, kept until a list that was asked for after the save
+         * arrives. A list already on its way still carries the old trim, and it
+         * used to put it back in the library and in every rundown row (C-10).
+         */
+        const savedTrims = new Map<string, { inMs: number; outMs: number; at: number }>();
+
+        function noteSavedTrim(uuid: string, inMs: number, outMs: number) {
+            savedTrims.set(uuid, { inMs, outMs, at: Date.now() });
+            updateAsset(uuid, { trim_in_ms: inMs, trim_out_ms: outMs });
+        }
+
+        function withSavedTrim(asset: LibraryAsset, requestedAt: number): LibraryAsset {
+            const saved = savedTrims.get(asset.uuid);
+            if (!saved) return asset;
+            if (requestedAt > saved.at) {
+                savedTrims.delete(asset.uuid);
+                return asset;
+            }
+            return { ...asset, trim_in_ms: saved.inMs, trim_out_ms: saved.outMs };
+        }
+
+        /** `requestedAt`: when this list was asked for, not when it arrived. */
+        function setAssets(
+            next: LibraryAsset[],
+            options: { reconcile?: boolean; requestedAt?: number } = {}
+        ) {
+            const requestedAt = options.requestedAt ?? Infinity;
+            const activeOnly = next.filter((a) => !a.deleted_at).map((a) => withSavedTrim(a, requestedAt));
             const processed = activeOnly.map((asset) => {
                 // current_path-keyed override (local fallback assets).
                 const pathOverride = localVirtualFolders.value[asset.current_path];
@@ -568,7 +599,9 @@ export const useMediaLibraryStore = defineStore('mediaLibrary',
             return normalized;
         }
 
-        async function moveAssetToFolder(uuid: string, folderPath: string) {
+        /** False when the transcoder did not take it. `quiet`: the caller says so itself. */
+        async function moveAssetToFolder(uuid: string, folderPath: string, quiet = false): Promise<boolean> {
+            let saved = true;
             const normalized = normalizeVirtualFolder(folderPath);
             updateAsset(uuid, { virtual_folder: normalized });
 
@@ -588,10 +621,13 @@ export const useMediaLibraryStore = defineStore('mediaLibrary',
                     });
                 } catch (e) {
                     console.warn('[LibraryStore] Failed to update backend virtual_folder:', e);
+                    saved = false;
+                    if (!quiet) showToast(describeErrorMessage(e, 'The folder was not saved to the Ingestor.'), 'error');
                 }
             }
 
             ensureExpanded(normalized);
+            return saved;
         }
 
         /// Move an entire virtual folder (and all descendant folders and assets) under `targetParentFolder`
@@ -723,7 +759,7 @@ export const useMediaLibraryStore = defineStore('mediaLibrary',
             }
         }
 
-        function renameTransientFolder(oldPath: string, newName: string) {
+        async function renameTransientFolder(oldPath: string, newName: string) {
             const trimmed = newName.trim();
             if (!trimmed || trimmed.includes('/')) {
                 void message('Invalid folder name.', {
@@ -737,7 +773,9 @@ export const useMediaLibraryStore = defineStore('mediaLibrary',
             parts[parts.length - 1] = trimmed;
             const newPath = parts.join('/');
 
-            if (transientFolders.value[newPath]) {
+            if (newPath === oldPath) return;
+            const inside = (folder: string, vf: string) => vf === folder || vf.startsWith(folder + '/');
+            if (transientFolders.value[newPath] || assets.value.some((a) => inside(newPath, normalizeVirtualFolder(a.virtual_folder)))) {
                 void message('A folder with that name already exists.', {
                     title: 'Folder Exists',
                     kind: 'warning'
@@ -763,6 +801,9 @@ export const useMediaLibraryStore = defineStore('mediaLibrary',
                 }
             }
 
+            const moved = assets.value
+                .filter((a) => inside(oldPath, normalizeVirtualFolder(a.virtual_folder)))
+                .map((a) => ({ uuid: a.uuid, folder: newPath + normalizeVirtualFolder(a.virtual_folder).slice(oldPath.length) }));
             const nextAssets = [...assets.value];
             let assetsUpdated = false;
             for (let i = 0; i < nextAssets.length; i++) {
@@ -791,6 +832,23 @@ export const useMediaLibraryStore = defineStore('mediaLibrary',
             if (selectedNodeId.value === `folder:${oldPath}`) {
                 selectedNodeId.value = `folder:${newPath}`;
             }
+
+            const recoloured = Object.entries(folderColors.value)
+                .filter(([folder]) => inside(oldPath, folder))
+                .map(([folder, color]) => ({ folder, to: newPath + folder.slice(oldPath.length), color }));
+            for (const { folder } of recoloured) delete folderColors.value[folder];
+            for (const { to, color } of recoloured) await setFolderColor(to, color);
+
+            // The transcoder keeps the folder of each asset, not a list of folders.
+            // Without this the next poll brought the old name back.
+            let failed = 0;
+            for (const { uuid, folder } of moved) {
+                if (await moveAssetToFolder(uuid, folder, true)) continue;
+                failed++;
+                // The next poll shows again where the transcoder has it.
+                delete folderOverrides.value[uuid];
+            }
+            if (failed) showToast(`The new folder name was not saved to the Ingestor for ${failed} of ${moved.length} clips.`, 'error');
         }
 
         function getNodeDefaultCompliance(node: TreeNode): ComplianceRating {
@@ -880,7 +938,13 @@ export const useMediaLibraryStore = defineStore('mediaLibrary',
             // 3. Update backend database
             if (!uuid.startsWith('local:')) {
                 try {
-                    if (updates.complianceRating !== undefined || updates.complianceText !== undefined || updates.complianceDescriptors !== undefined) {
+                    // The rating string carries the content type and the texts too.
+                    // A change of type alone was never sent, and the next poll undid it.
+                    if (
+                        updates.complianceRating !== undefined || updates.complianceText !== undefined ||
+                        updates.complianceDescriptors !== undefined || updates.content_type !== undefined ||
+                        updates.timeline !== undefined
+                    ) {
                         await invoke('update_ingestor_rating', {
                             uuid,
                             rating: serialized,
@@ -896,6 +960,7 @@ export const useMediaLibraryStore = defineStore('mediaLibrary',
                     }
                 } catch (error) {
                     console.error('[LibraryStore] Failed to update backend metadata:', error);
+                    showToast(describeErrorMessage(error, 'The change was not saved to the Ingestor.'), 'error');
                 }
             }
         }
@@ -1253,6 +1318,7 @@ export const useMediaLibraryStore = defineStore('mediaLibrary',
             clearSelection,
             setAssets,
             upsertAsset,
+            noteSavedTrim,
             updateAsset,
             navigateTo,
             toggleFolder,

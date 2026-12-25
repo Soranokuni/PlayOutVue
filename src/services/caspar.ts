@@ -26,7 +26,8 @@ import {
     type ForkQueueInfo,
     type ForkReply
 } from '../lib/forkQueue';
-import { advisoryTemplateName, buildAdvisoryCgData, createAdvisorySvgCache } from '../lib/advisoryPayload';
+import casparLayers from '../lib/casparLayers.json';
+import { advisoryStyleKey, advisoryTemplateName, buildAdvisoryCgData, createAdvisorySvgCache } from '../lib/advisoryPayload';
 import { registerAssetReleaseHandler } from '../lib/assetRelease';
 import { initEndGuard, registerPlayStart, activeGuard, stopEndGuard } from '../lib/endGuard';
 import { clearPlaybackState, loadPlaybackState, savePlaybackState } from '../lib/playbackPersistence';
@@ -134,26 +135,9 @@ async function dispatchPlayWithRetry(
     throw lastError;
 }
 
-// --- Layer registry (TS mirror of src-tauri/src/caspar_layers.rs) ---
-// Single source of truth for layer numbers on the program channel. Keep in
-// sync with the Rust enum — see plan §1.1.
-//
-// CROSS-REFERENCE: src-tauri/src/caspar_layers.rs defines the Rust-side
-// `CasparLayer` enum with identical numeric values. Any layer added here MUST
-// also be added there, and vice-versa. The Rust `from_layer()` + `layer()`
-// methods must map the same numbers. Run `cargo test` in src-tauri after
-// changing either side to ensure the layer_numbers_match_registry_table test
-// still passes.
-export const CASPAR_LAYERS = {
-    video: 10,
-    live: 20,
-    stationLogo: 30,
-    rating: 31,
-    explanation: 32,
-    crawl: 33,
-    tp: 34,
-    stationId: 35,
-} as const;
+// Layer numbers on the program channel. A Rust test keeps `caspar_layers.rs`
+// equal to this file.
+export const CASPAR_LAYERS = casparLayers;
 
 const jitter = () => Math.floor(Math.random() * 201) - 100;
 
@@ -709,6 +693,10 @@ let positionConfirmUnlisten: (() => void) | null = null;
 let prematureTransitionUnlisten: (() => void) | null = null;
 let templateDeployedUnlisten: (() => void) | null = null;
 let lastAppliedComplianceItem: PlayoutItem | null = null;
+/** When the last graphics command of our own (not of a row's `ONAIR` lines) was answered. */
+let advisoryDrawnAt = 0;
+/** The engine can report a cut this much after it made it, and after a command of ours that came later. */
+const LATE_CUT_REPORT_MS = 2_000;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectAttempt = 0;
 let reconnectRequested = false;
@@ -769,6 +757,8 @@ interface ForkClipRecord extends ForkClip {
     rowId: string;
     tag: string;
     fingerprint: string;
+    /** `forkStyleKey()` of its graphics. A take is drawn with the design of that moment. */
+    style?: string;
     /** Its `ONAIR` lines add the advisory template (instead of updating it). */
     addsTemplate: boolean;
 }
@@ -783,6 +773,13 @@ const forkClips = new Map<string, ForkClipRecord>();
 let forkWaitingTags: string[] = [];
 /** The logical foreground: the take just PLAYed, or the item last reported on air. */
 let forkForegroundTag: string | null = null;
+/** When the item on air reaches its end, by our clock. 0: not known. */
+let forkOnAirEndsAt = 0;
+/**
+ * Closer to the cut than this, a new design does not touch the next clip. Queued again so late it
+ * is not decoded in time, and the clip on air freezes on its last frame (4 frames at 0.3 s).
+ */
+const FORK_DESIGN_GUARD_MS = 3_000;
 /** A take whose `onair` has not arrived yet. */
 let forkPendingTakeTag: string | null = null;
 let forkTakeCounter = 0;
@@ -831,6 +828,7 @@ function resetForkState() {
     forkClips.clear();
     forkWaitingTags = [];
     forkForegroundTag = null;
+    forkOnAirEndsAt = 0;
     forkPendingTakeTag = null;
     forkTemplateScheduled = false;
     forkLiveOnAir = false;
@@ -838,8 +836,8 @@ function resetForkState() {
     clearForkTimers();
 }
 
-/** Everything that ends up in a row's `QUEUE` and `ONAIR` lines. */
-function forkFingerprint(item: PlayoutItem): string {
+/** Everything that ends up in a row's `QUEUE` and `ONAIR` lines; `style` is `forkStyleKey()`. */
+function forkFingerprint(item: PlayoutItem, style = ''): string {
     const hydrated = hydratePlayoutItem(item);
     return JSON.stringify([
         item.path || item.shortPath || '',
@@ -850,7 +848,19 @@ function forkFingerprint(item: PlayoutItem): string {
         item.complianceDescriptors || [],
         !!item.tp_flag,
         item.content_type || 'none',
+        style,
     ]);
+}
+
+/** The design every row's graphics are drawn with. A waiting row carries the one it was queued with. */
+async function forkStyleKey(): Promise<string> {
+    const settings = getSettingsSnapshot() as any;
+    return advisoryStyleKey(settings, await advisorySvgCache.get(settings));
+}
+
+/** The design changed: queue the waiting rows again with it. The clip on air is not touched. */
+export function forkGraphicsChanged(): void {
+    scheduleForkSync();
 }
 
 function isAssetReleased(item: PlayoutItem): boolean {
@@ -1004,6 +1014,8 @@ async function runForkSync(): Promise<void> {
     const onAirTag = forkForegroundTag;
     const token = playToken;
     const isStale = () => token !== playToken || forkForegroundTag !== onAirTag || !isForkMode();
+    const style = await forkStyleKey();
+    if (isStale()) return;
 
     const currentIndex = queuedItems.findIndex((it) => queueKey(it) === currentKey);
     if (currentIndex < 0) return;
@@ -1023,12 +1035,36 @@ async function runForkSync(): Promise<void> {
         rows.push(item);
     }
 
-    const desired = rows.map((row) => ({ id: row.id, fingerprint: forkFingerprint(row) }));
+    const desired = rows.map((row) => ({ id: row.id, fingerprint: forkFingerprint(row, style) }));
+    const next = forkClips.get(forkWaitingTags[0] ?? '');
+    if (next && next.rowId === rows[0]?.id && forkOnAirEndsAt > 0 && forkOnAirEndsAt - Date.now() < FORK_DESIGN_GUARD_MS
+        && next.fingerprint === forkFingerprint(rows[0], next.style)) {
+        // Only the design differs. It gets the new one on air (`redrawIfBehind`).
+        desired[0]!.fingerprint = next.fingerprint;
+    }
     const known = new Map<string, string>([...forkClips].map(([tag, clip]) => [tag, clip.fingerprint]));
     const channel = PROGRAM_CHANNEL;
     const layer = CASPAR_LAYERS.video;
 
+    type PreparedRow = { clip: ForkClip } & Awaited<ReturnType<typeof forkComplianceActions>>;
+    const prepared = new Map<number, PreparedRow>();
+    const prepareRow = async (index: number): Promise<PreparedRow | null> => {
+        const row = rows[index]!;
+        try {
+            const clip = await prepareForkClip(hydratePlayoutItem(row), 'queue');
+            return { clip, ...(await forkComplianceActions(row)) };
+        } catch (error) {
+            flagForkRowError(row, `Queue of ${describeForkItem(row)} failed: ${String((error as any)?.message || error)}`);
+            return null;
+        }
+    };
+
     const result = await syncForkQueue(onAirTag, desired, known, {
+        prepare: async (index) => {
+            const ready = await prepareRow(index);
+            if (ready) prepared.set(index, ready);
+            return !!ready;
+        },
         queueInfo: async () => {
             const info = await invoke<ForkQueueInfo | null>('caspar_fork_probe', { channel, layer });
             return info ? { foregroundTag: info.foreground?.tag ?? '', waiting: info.waiting.map((w) => w.tag) } : null;
@@ -1045,21 +1081,17 @@ async function runForkSync(): Promise<void> {
         },
         queue: async (index, tag, expect) => {
             const row = rows[index]!;
-            let clip: ForkClip;
-            try {
-                clip = await prepareForkClip(hydratePlayoutItem(row), 'queue');
-            } catch (error) {
-                flagForkRowError(row, `Queue of ${describeForkItem(row)} failed: ${String((error as any)?.message || error)}`);
-                return 422;
-            }
-            const { actions, addsTemplate } = await forkComplianceActions(row);
+            const ready = prepared.get(index) ?? await prepareRow(index);
+            prepared.delete(index);
+            if (!ready) return 422;
+            const { clip, actions, addsTemplate } = ready;
             if (isStale()) return 409;
             const reply = await dispatchForkItem('queue', channel, layer, clip, tag, { auto: true, expect });
             if (reply.code >= 400) {
                 if (reply.code !== 409) flagForkRowError(row, `QUEUE of ${describeForkItem(row)} refused: ${reply.body}`);
                 return reply.code;
             }
-            forkClips.set(tag, { ...clip, rowId: row.id, tag, fingerprint: desired[index]!.fingerprint, addsTemplate });
+            forkClips.set(tag, { ...clip, rowId: row.id, tag, fingerprint: desired[index]!.fingerprint, style, addsTemplate });
             if (addsTemplate) forkTemplateScheduled = true;
             forkWaitingTags = [...forkWaitingTags, tag];
             await attachForkOnair(tag, actions);
@@ -1178,6 +1210,24 @@ function onForkFallbackOnAir(event: EngineEvent) {
     }
 }
 
+/**
+ * The row's own `ONAIR` lines drew its graphics on its first frame. Draw them again if they carried an
+ * older design, or if a command of ours for the row before it may have reached the engine after the cut.
+ */
+async function redrawIfBehind(tag: string, record: ForkClipRecord, item: PlayoutItem): Promise<void> {
+    const drawnOver = Date.now() - advisoryDrawnAt < LATE_CUT_REPORT_MS;
+    const style = await forkStyleKey();
+    if (!drawnOver && (record.style === undefined || record.style === style)) return;
+    const settings = getSettingsSnapshot() as any;
+    const data = buildAdvisoryCgData(item, settings, await advisorySvgCache.get(settings));
+    // Nothing is awaited from here to the command: a take or a STOP meanwhile owns the graphics.
+    if (forkForegroundTag !== tag || currentKey !== record.rowId || !isForkMode()) return;
+    record.style = style;
+    // Being loaded again right now: `applyComplianceForItem` ends on this row itself.
+    if (!isAdvisoryTemplateLoaded) return;
+    await invoke('caspar_cg_update', { channel: PROGRAM_CHANNEL, layer: CASPAR_LAYERS.explanation, data });
+}
+
 function onForkOnAir(event: EngineEvent) {
     const tag = event.tag;
     if (!tag) return;
@@ -1227,6 +1277,7 @@ function onForkOnAir(event: EngineEvent) {
     consecutiveSkips = 0;
     const offsetMs = resumeOffsetFor(rowId);
     const durationMs = record?.durationMs ?? 0;
+    forkOnAirEndsAt = durationMs > 0 ? Date.now() + durationMs : 0;
     updateDisplayedTime(offsetMs);
     currentCasparDurationMs.value = durationMs + offsetMs;
     useRundownStore().startPlaybackProgressTimer(rowId, durationMs + offsetMs, Date.now() - offsetMs);
@@ -1244,6 +1295,9 @@ function onForkOnAir(event: EngineEvent) {
             elapsedMs: record.trimInMs,
         }).catch((error: any) => console.warn('[CasparCG] Failed to register the on-air clock', error));
     }
+    if (record && item) {
+        redrawIfBehind(tag, record, item).catch((error) => console.warn('[CasparCG] Could not draw the new design', error));
+    }
     pushCheckpoint(natural ? 'advance' : offsetMs > 0 ? 'resume' : 'take');
     pruneForkClips();
     scheduleForkSync();
@@ -1256,13 +1310,19 @@ function onForkOnAir(event: EngineEvent) {
  */
 function onForkEnded(event: EngineEvent) {
     const tag = event.tag;
-    if (!tag || tag !== forkForegroundTag) return;
+    if (!tag) return;
+    const rowId = tagBase(tag);
+    // The fallback can reach air first, also while a refill is in flight.
+    const overNow = () => tag === forkForegroundTag
+        || (isFallbackTag(forkForegroundTag) && !forkPendingTakeTag && rowId === currentKey);
+    if (!overNow()) return;
+    const token = playToken;
     // A refill in flight may still queue the next row; the engine then plays
     // it at once (an AUTO item on an ended layer) and reports it on air.
     // Taking it explicitly as well would restart it.
     void forkSyncIdle.then(() => {
-        const rowId = tagBase(tag);
-        if (tag !== forkForegroundTag || rowId !== currentKey || forkWaitingTags.length > 0) return;
+        // The operator may have taken something meanwhile, also this same row.
+        if (token !== playToken || !overNow() || rowId !== currentKey || forkWaitingTags.length > 0) return;
         advanceNext(true, rowId).catch((error) => console.error('[CasparCG] advance after ended failed', error));
     });
 }
@@ -2505,6 +2565,7 @@ const ensureFeedbackListener = async () => {
                             } as any;
                         await casparPlayoutService.applyComplianceForItem?.(itemToAdd);
                     }
+                    forkGraphicsChanged();
                 }, 120);
             });
         }
@@ -2612,6 +2673,7 @@ async function adoptForkOnAir(): Promise<boolean> {
     isCasparPlaying.value = true;
     playStartIndex.value = index;
     playStartTime.value = Date.now() - positionMs;
+    forkOnAirEndsAt = durationMs > 0 ? playStartTime.value + durationMs : 0;
     currentCasparDurationMs.value = durationMs;
     updateDisplayedTime(positionMs);
     store.setOnAirPlayingItemById(rowId);
@@ -4272,6 +4334,8 @@ export const casparPlayoutService: PlayoutService = {
             }
             await sendRawCommand(`CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.video}`);
             await sendRawCommand(`CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}`);
+        } else {
+            await this.clearOverlays?.();
         }
         resetForkState();
         fallbackHealth.onAir = null;
@@ -4581,37 +4645,47 @@ export const casparPlayoutService: PlayoutService = {
         // Custom SVGs (swappable without code changes) are read once per set
         // of paths, not on every item.
         const svgs = await advisorySvgCache.get(settings as any);
-        const cgData = buildAdvisoryCgData(item, settings as any, svgs);
+        // In fork mode the engine cuts by itself, also while we wait here: the row on air by then
+        // decides what is drawn, or nothing after a STOP. Otherwise the rating of the row before it
+        // would stay on the new one.
+        const wanted = () => (isForkMode() ? lastAppliedComplianceItem : item);
+        let drawn: PlayoutItem | null = null;
+        for (let target = wanted(); target && target !== drawn; target = wanted()) {
+            drawn = target;
+            const cgData = buildAdvisoryCgData(target, settings as any, svgs);
 
-        if (isAdvisoryTemplateLoaded) {
-            // Template already running on layer 32: update in-place without reload,
-            // so station ID logo NEVER blinks, flashes, or respawns!
-            await invoke('caspar_cg_update', {
-                channel: PROGRAM_CHANNEL,
-                layer: CASPAR_LAYERS.explanation,
-                data: cgData
-            }).catch(async (e: any) => {
-                console.warn('[CasparCG] Failed to update CG on layer 32, attempting re-add:', e);
-                isAdvisoryTemplateLoaded = false;
-            });
-        }
+            if (isAdvisoryTemplateLoaded) {
+                // Template already running on layer 32: update in-place without reload,
+                // so station ID logo NEVER blinks, flashes, or respawns!
+                await invoke('caspar_cg_update', {
+                    channel: PROGRAM_CHANNEL,
+                    layer: CASPAR_LAYERS.explanation,
+                    data: cgData
+                }).catch(async (e: any) => {
+                    console.warn('[CasparCG] Failed to update CG on layer 32, attempting re-add:', e);
+                    isAdvisoryTemplateLoaded = false;
+                });
+            }
 
-        if (!isAdvisoryTemplateLoaded) {
-            // First run, post-deployment refresh, or recovery:
-            // Ensure previous instance is cleanly cleared so CasparCG offscreen CEF loads the updated HTML from disk
-            await invoke('caspar_clear_layer', { channel: PROGRAM_CHANNEL, layer: CASPAR_LAYERS.explanation }).catch(() => {});
+            if (!isAdvisoryTemplateLoaded) {
+                // First run, post-deployment refresh, or recovery:
+                // Ensure previous instance is cleanly cleared so CasparCG offscreen CEF loads the updated HTML from disk
+                await invoke('caspar_clear_layer', { channel: PROGRAM_CHANNEL, layer: CASPAR_LAYERS.explanation }).catch(() => {});
+                if (wanted() !== target) continue;
 
-            await invoke('caspar_cg_add', {
-                channel: PROGRAM_CHANNEL,
-                layer: CASPAR_LAYERS.explanation,
-                template,
-                play: true,
-                data: cgData
-            }).then(() => {
-                isAdvisoryTemplateLoaded = true;
-            }).catch((e: any) => {
-                console.warn('[CasparCG] Failed to add unified advisory CG', e);
-            });
+                await invoke('caspar_cg_add', {
+                    channel: PROGRAM_CHANNEL,
+                    layer: CASPAR_LAYERS.explanation,
+                    template,
+                    play: true,
+                    data: cgData
+                }).then(() => {
+                    isAdvisoryTemplateLoaded = true;
+                }).catch((e: any) => {
+                    console.warn('[CasparCG] Failed to add unified advisory CG', e);
+                });
+            }
+            advisoryDrawnAt = Date.now();
         }
         pushCheckpoint('');
     },
@@ -4651,10 +4725,13 @@ export const casparPlayoutService: PlayoutService = {
                 complianceDescriptors: [],
             } as any;
         await casparPlayoutService.applyComplianceForItem?.(item);
+        forkGraphicsChanged();
     },
 
     /// Clears the on-demand crawl layer (33). (plan §B / §3.2)
     async clearOverlays() {
+        // Also while the engine is away: a reconnect puts an active crawl back.
+        if (getSettingsSnapshot().cgCrawlActive) useSettingsStore().updateSettings({ cgCrawlActive: false });
         if (!isCasparConnected.value) return;
         await invoke('caspar_clear_layer', { channel: PROGRAM_CHANNEL, layer: CASPAR_LAYERS.crawl }).catch(() => {});
     },

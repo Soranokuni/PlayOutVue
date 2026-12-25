@@ -5,6 +5,7 @@ import type { ContentType } from '../lib/contentTypes';
 import { invoke } from '@tauri-apps/api/core';
 import { msToTimecode, parseTimecode, snapMsToFrame, getFrameRate, isDropFrameSupported } from '../lib/timecode';
 import { activeTrimmerContext } from '../composables/useOperatorShortcuts';
+import type { TrimmerCommandContext } from '../services/commandRegistry';
 import { createVirtualSubclip } from '../services/virtualSubclipService';
 import { describeErrorMessage } from '../lib/describeError';
 import { saveAssetTrim, hasServerIdentity } from '../lib/trimSave';
@@ -20,6 +21,7 @@ import {
   nudgeBoundary,
   validateTrim,
   isTrimDirty,
+  savedTrim,
   revertTrim,
   type TrimDraft
 } from '../lib/trimController';
@@ -649,9 +651,7 @@ const trimDraft = computed<TrimDraft>(() =>
 );
 
 const isTrimDirtyState = computed(() => {
-  const baselineIn = item.value?.inPoint !== undefined ? Math.round(item.value.inPoint * 1000) : (item.value?.trim_in_ms ?? 0);
-  const baselineOut = item.value?.outPoint !== undefined ? Math.round(item.value.outPoint * 1000) : (item.value?.trim_out_ms ?? (totalDurationMs.value || 0));
-  return isTrimDirty(trimDraft.value, { inMs: baselineIn, outMs: baselineOut });
+  return isTrimDirty(trimDraft.value, savedTrim(item.value, totalDurationMs.value));
 });
 
 const setInPoint = (ms = Math.round(currentVideoMs())) => {
@@ -681,9 +681,7 @@ const nudgeMarkerBoundary = (boundary: 'in' | 'out', deltaFrames: number) => {
 };
 
 const revertTrimToBaseline = () => {
-  const baselineIn = item.value?.trim_in_ms ?? 0;
-  const baselineOut = item.value?.trim_out_ms ?? (totalDurationMs.value || 0);
-  const reverted = revertTrim(trimDraft.value, { inMs: baselineIn, outMs: baselineOut });
+  const reverted = revertTrim(trimDraft.value, savedTrim(item.value, totalDurationMs.value));
   inMs.value = reverted.inMs;
   outMs.value = reverted.outMs;
   setTrimStatus('Reverted trim points to baseline.');
@@ -711,6 +709,35 @@ const applySpeed = (s: number) => {
   else v.pause();
   syncPlaybackState();
 };
+const shuttle = (direction: -1 | 0 | 1) => {
+  if (direction === 0) return applySpeed(0);
+  const fast = 2 * direction;
+  applySpeed(speed.value === fast ? 0 : (speed.value === 0 ? direction : fast));
+};
+
+// The J K L , . I O and Ctrl+Enter commands of the registry act through this.
+// It exists only while the panel is open.
+const trimmerContext: TrimmerCommandContext = {
+  get itemId() { return item.value?.uuid; },
+  get playheadMs() { return currentVideoMs(); },
+  get inMs() { return inMs.value; },
+  get outMs() { return outMs.value; },
+  get isDirty() { return isTrimDirtyState.value; },
+  onShuttle: shuttle,
+  onStepFrame: nudge,
+  onSetIn: () => setInPoint(),
+  onSetOut: () => setOutPoint(),
+  onClearIn: () => setInPoint(0),
+  onClearOut: () => setOutPoint(totalDurationMs.value),
+  onNudge: nudgeMarkerBoundary,
+  onSave: () => saveNonDestructive(),
+  onRevert: revertTrimToBaseline,
+  onClose: () => emit('close'),
+};
+watch(() => props.isOpen && !!item.value, (open) => {
+  activeTrimmerContext.value = open ? trimmerContext : null;
+}, { immediate: true });
+
 const handleKey = (e: KeyboardEvent) => {
     if (!props.isOpen) return;
     const tag = (e.target as HTMLElement).tagName.toLowerCase();
@@ -773,9 +800,9 @@ const handleKey = (e: KeyboardEvent) => {
   }
 
   switch (e.key.toLowerCase()) {
-    case 'j': e.preventDefault(); applySpeed(speed.value === -2 ? 0 : (speed.value === 0 ? -1 : -2)); break;
-    case 'k': e.preventDefault(); applySpeed(0); break;
-    case 'l': e.preventDefault(); applySpeed(speed.value === 2 ? 0 : (speed.value === 0 ? 1 : 2)); break;
+    case 'j': e.preventDefault(); shuttle(-1); break;
+    case 'k': e.preventDefault(); shuttle(0); break;
+    case 'l': e.preventDefault(); shuttle(1); break;
     case 'i': e.preventDefault(); setInPoint(); break;
     case 'o': e.preventDefault(); setOutPoint(); break;
     case 'm': e.preventDefault(); trimAudio.toggleMute(); break;
@@ -787,6 +814,7 @@ onMounted(()  => {
     window.addEventListener('mouseup', onWindowMouseUp);
 });
 onUnmounted(() => {
+    activeTrimmerContext.value = null;
     window.removeEventListener('mousemove', onWindowMouseMove);
     window.removeEventListener('mouseup', onWindowMouseUp);
   if (seekAnimationFrame) cancelAnimationFrame(seekAnimationFrame);
@@ -1146,7 +1174,7 @@ const saveAsSubclip = () => {
 
           <!-- Actions Bar -->
           <div class="trim-actions">
-            <button class="action-btn btn-save" @click="saveNonDestructive">
+            <button class="action-btn btn-save" title="Save the trim [Ctrl+Enter]" @click="saveNonDestructive">
               <AppIcon name="save" :size="14" /> Save Trim Points
             </button>
             <button

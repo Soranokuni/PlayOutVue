@@ -10,6 +10,7 @@ import { resetAdvertisedMediaRoot, setAdvertisedMediaRoot } from '../../lib/medi
 const NOW = Date.UTC(2026, 9, 16, 12, 0, 0);
 const MIN = 60_000;
 const UUID = '0b9f6a3e-6f0c-4c1e-9a55-1f2d3c4b5a69';
+const SUB = '9d1c1e52-7a35-4a0e-8f0b-6f2f6f6f0001';
 
 function clip(id: string, over: Partial<LookAheadCandidate> = {}): LookAheadCandidate {
   return { id, type: 'video', path: `D:/Mezz/videos/${id}.mp4`, playoutvueId: UUID, ingestorStatus: 'ready', ...over };
@@ -25,6 +26,11 @@ describe('look-ahead row selection', () => {
     expect(rows[1]!.startsAtMs).toBe(NOW + 10 * MIN);
   });
 
+  it('names the asset whose file a sub-clip plays', () => {
+    const rows = selectLookAheadRows([clip('a'), clip('b', { playoutvueId: 'sub' })], [NOW, NOW], -1, NOW, 5, 30, true, (uuid) => (uuid === 'sub' ? UUID : undefined));
+    expect(rows.map((r) => r.parentId)).toEqual([null, UUID]);
+  });
+
   it('stops at the row limit', () => {
     expect(selectLookAheadRows(items, starts, -1, NOW, 2, 120, true).map((r) => r.id)).toEqual(['a', 'b']);
   });
@@ -37,8 +43,8 @@ describe('look-ahead row selection', () => {
 
 describe('issue merging', () => {
   const rows = [
-    { id: 'b', path: 'x', playoutvueId: UUID, startsAtMs: NOW + 5 * MIN },
-    { id: 'c', path: 'y', playoutvueId: UUID, startsAtMs: NOW + 10 * MIN },
+    { id: 'b', path: 'x', playoutvueId: UUID, parentId: null, startsAtMs: NOW + 5 * MIN },
+    { id: 'c', path: 'y', playoutvueId: UUID, parentId: null, startsAtMs: NOW + 10 * MIN },
   ];
 
   it('adds failures, drops fixed rows and keeps unchecked ones', () => {
@@ -79,10 +85,17 @@ describe('look-ahead store', () => {
     const { useRundownStore } = await import('../rundown');
     const { useSettingsStore } = await import('../settings');
     const { useLookAheadStore } = await import('../lookAhead');
+    const { useMediaLibraryStore } = await import('../mediaLibrary');
     const rundown = useRundownStore();
     useSettingsStore().updateSettings({ localMediaPath: 'E:/Mezz', lookAheadRows: 5, lookAheadMinutes: 30 });
     setAdvertisedMediaRoot('D:/Mezz');
-    const items = [clip('a'), clip('b')];
+    const items = [clip('a'), clip('b', { playoutvueId: SUB })];
+    // `b` was cut from a sub-clip, which was cut from the whole file.
+    const MIDDLE = '33333333-3333-4333-8333-333333333333';
+    useMediaLibraryStore().setAssets([
+      { uuid: SUB, parent_uuid: MIDDLE, current_path: 'D:/Mezz/videos/b.mp4', virtual_folder: '/' },
+      { uuid: MIDDLE, parent_uuid: UUID, current_path: 'D:/Mezz/videos/b.mp4', virtual_folder: '/' },
+    ] as any);
     vi.spyOn(rundown, 'activeItems', 'get').mockReturnValue(items as any);
     vi.spyOn(rundown, 'activeItemsETAs', 'get').mockReturnValue([{ epochMs: NOW }, { epochMs: NOW + 5 * MIN }] as any);
     invokeMock.mockResolvedValueOnce([
@@ -93,8 +106,8 @@ describe('look-ahead store', () => {
     await store.run(NOW);
     expect(invokeMock).toHaveBeenCalledWith('preflight_rows', {
       rows: [
-        { id: 'a', path: 'D:/Mezz/videos/a.mp4', playoutvueId: UUID },
-        { id: 'b', path: 'D:/Mezz/videos/b.mp4', playoutvueId: UUID },
+        { id: 'a', path: 'D:/Mezz/videos/a.mp4', playoutvueId: UUID, parentId: null },
+        { id: 'b', path: 'D:/Mezz/videos/b.mp4', playoutvueId: SUB, parentId: UUID },
       ],
       mediaRoot: 'E:/Mezz',
       advertisedRoot: 'D:/Mezz',

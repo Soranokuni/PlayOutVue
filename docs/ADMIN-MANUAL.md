@@ -70,12 +70,11 @@ From a source checkout, `scripts/download-ffmpeg.ps1` fetches a build into `Requ
 
 ### Supervision
 
-Aether is the engine's supervisor when it launched it (or when **Server location** is set and the engine is
-stopped at launch).
+Aether is the engine's supervisor when it launched it.
 
 | Setting (Playout engine › Supervision) | Default | Effect |
 |---|---|---|
-| Start the server when Aether launches | off | Start the engine at launch. A *configured but stopped* engine is started at launch regardless. |
+| Start the server when Aether launches | off; on after an upgrade from 3.x | Start the engine at launch. Off = a stopped engine stays stopped until somebody starts it. 3.x started it whatever the setting said, so the first start after the upgrade turns it on. From then on Aether keeps what you choose. |
 | Leave the server running when Aether exits | on | 24/7 continuity. Off = the engine is tied to Aether and dies with it. |
 | Relaunch the server after a crash | on | Backoff 0.5 s → 2 s → 5 s. More than 3 crashes in 60 s trips the breaker (**Crash loop**); clear it with **Relaunch & Reset** on the connection chip. |
 | Resume the clip from its crash-time position | on | After a relaunch, Aether resumes the on-air clip at its position, or takes the next row if it had ended. |
@@ -152,7 +151,8 @@ The fork's as-run log is written to `recovery\asrun-YYYY-MM-DD.jsonl` (UTC days)
 ### AI designer (optional)
 
 CG Studio can generate style variants with Claude. Configure it in **Settings › Media & ingest › AI designer**:
-API key (empty = off), model, effort and an advisory monthly cap (not enforced). Calls go from the Aether backend
+API key (empty = off), model, effort and a monthly cap in dollars. Once the month's cost reaches the cap, nothing
+more is generated until the cap is raised or the month changes. Calls go from the Aether backend
 to `https://api.anthropic.com`; the key never reaches CasparCG or the browser.
 
 > The API key and the PlayoutTranscode token are stored in plain text in `runtime_config.json` and in the

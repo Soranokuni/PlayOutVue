@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia';
 import type { PlayoutEngine } from '../services/playout';
 import { DEFAULT_THEME_ID, THEME_IDS, type ThemeId } from '../config/themes';
+import { keepStartingAfterUpgrade } from '../lib/engineStartup';
 
 export interface CgAdvisoryTemplateConfig {
     themeName?: string;
@@ -278,6 +279,7 @@ export const useSettingsStore = defineStore('settings', {
         casparcgExecutablePath: '',
         casparcgConfigFilename: 'casparcg.config',
         casparAutoStart: false,
+        casparAutoStartIsTheOperators: false,   // see keepStartingAfterUpgrade
         casparKeepAliveOnExit: true,
         casparAutoRelaunchOnCrash: true,
 
@@ -450,6 +452,9 @@ export const useSettingsStore = defineStore('settings', {
             // Defaults are the store's own initial state.
             const defaults = (ctx.store.$options?.state?.() ?? {}) as Record<string, any>;
             sanitizeSettingsState(ctx.store.$state as Record<string, any>, defaults);
+            // A station that never changed a setting has only its rundown stored.
+            const usedBefore = ['settings', 'rundown'].some((key) => localStorage.getItem(key) !== null);
+            if (keepStartingAfterUpgrade(ctx.store.$state, usedBefore)) ctx.store.$persist();
         }
     }
 });
