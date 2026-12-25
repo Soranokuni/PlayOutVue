@@ -85,7 +85,7 @@ function unguardedElements(html: string, code: string): string[] {
     const rule = {
         create(context: any) {
             const source = context.sourceCode;
-            const mentions = (node: any, name: string) => new RegExp(`(^|[^\\w.$])${name.replace(/\$/g, '\\$')}(?![\\w$])`).test(source.getText(node));
+            const mentions = (node: any, name: string) => new RegExp(`(^|[^\\w.$])${name.replace(/[$\\]/g, '\\$&')}(?![\\w$])`).test(source.getText(node));
             const leaves = (node: any): boolean => (node.type === 'BlockStatement' ? node.body.some(leaves) : ['ReturnStatement', 'ThrowStatement', 'ContinueStatement'].includes(node.type));
             /** Whether this use of the variable comes after a look at it. */
             const looked = (use: any, name: string) => {
