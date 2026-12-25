@@ -131,6 +131,9 @@ export function splitGraphicsData<T extends LogoCgData>(data: T) {
     return { logo, badge: { ...badge, logo_layer: LOGO_LAYER } };
 }
 
+/** How long a STOP or a take waits for the custom SVGs. */
+export const SVG_WAIT_MS = 300;
+
 /**
  * Reads the custom SVGs once per set of paths. They used to be read from
  * disk on every item (one IPC per file per cut); now a path change or
@@ -139,6 +142,11 @@ export function splitGraphicsData<T extends LogoCgData>(data: T) {
 export function createAdvisorySvgCache(readSvg: (path: string) => Promise<string>) {
     let cachedKey: string | null = null;
     let cached: Promise<AdvisorySvgs> | null = null;
+    /** The last ones that were read, also when the paths have changed since. */
+    let known: AdvisorySvgs | null = null;
+    let isRead = false;
+    /** One limit for each read, however many ask. */
+    let limit: Promise<void> | null = null;
 
     async function load(settings: AdvisorySettings): Promise<AdvisorySvgs> {
         const config = settings.cgAdvisoryConfig;
@@ -165,14 +173,37 @@ export function createAdvisorySvgCache(readSvg: (path: string) => Promise<string
         return svgs;
     }
 
+    function get(settings: AdvisorySettings): Promise<AdvisorySvgs> {
+        const config = settings.cgAdvisoryConfig;
+        const key = JSON.stringify([config?.customLogoSvgPath || '', config?.customRatingSvgPaths || {}]);
+        if (cached && cachedKey === key) return cached;
+        cachedKey = key;
+        isRead = false;
+        limit = null;
+        const reading = load(settings);
+        cached = reading;
+        void reading.then((svgs) => {
+            if (cached !== reading) return;
+            known = svgs;
+            isRead = true;
+        });
+        return reading;
+    }
+
     return {
-        get(settings: AdvisorySettings): Promise<AdvisorySvgs> {
-            const config = settings.cgAdvisoryConfig;
-            const key = JSON.stringify([config?.customLogoSvgPath || '', config?.customRatingSvgPaths || {}]);
-            if (cached && cachedKey === key) return cached;
-            cachedKey = key;
-            cached = load(settings);
-            return cached;
+        get,
+        /**
+         * For what must not wait for a disk that does not answer. After `SVG_WAIT_MS` it
+         * gives the last ones that were read, or null when nothing was read yet.
+         */
+        async getSoon(settings: AdvisorySettings): Promise<{ svgs: AdvisorySvgs; isLate: false } | { svgs: AdvisorySvgs | null; isLate: true }> {
+            const reading = get(settings);
+            if (!isRead) {
+                limit ??= new Promise((resolve) => { setTimeout(resolve, SVG_WAIT_MS); });
+                const isInTime = await Promise.race([reading.then(() => true), limit.then(() => false)]);
+                if (!isInTime) return { svgs: known, isLate: true };
+            }
+            return { svgs: await reading, isLate: false };
         },
         invalidate() {
             cachedKey = null;

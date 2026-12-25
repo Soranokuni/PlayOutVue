@@ -27,7 +27,7 @@ import {
     type ForkReply
 } from '../lib/forkQueue';
 import casparLayers from '../lib/casparLayers.json';
-import { advisoryStyleKey, advisoryTemplateName, buildAdvisoryCgData, createAdvisorySvgCache } from '../lib/advisoryPayload';
+import { advisoryStyleKey, advisoryTemplateName, buildAdvisoryCgData, createAdvisorySvgCache, type AdvisorySvgs } from '../lib/advisoryPayload';
 import {
     ADVISORY_TEMPLATE,
     IDLE_ITEM_ID,
@@ -197,6 +197,8 @@ let graphicsMode: GraphicsMode = 'combined';
 /// the mode is loaded, also while nothing plays, so that the next row only has to
 /// update them. True from the first draw until an explicit clear.
 let graphicsWanted = false;
+/// The Aether before this one had the logo on its own layer. Asked once, at the first connect.
+let hadLogoPage = false;
 
 function forgetPage(page: GraphicsPage) {
     page.loaded = false;
@@ -413,6 +415,7 @@ async function ensureBootInfo() {
             // Desired graphics state from before the restart: the reconnect
             // reconciliation restores the station ID even before any take.
             if (checkpoint?.graphics?.advisoryOnAir || checkpoint?.graphics?.logoOnAir) graphicsWanted = true;
+            hadLogoPage = !!checkpoint?.graphics?.logoOnAir;
             if (checkpoint?.onAir) {
                 relaunchCandidate = { checkpoint, onAir: checkpoint.onAir, source };
             } else if (!info.previousHandled) {
@@ -951,8 +954,21 @@ function forkFingerprint(item: PlayoutItem, style = ''): string {
 /** The design every row's graphics are drawn with, and by which pages. A waiting row carries the one it was queued with. */
 async function forkStyleKey(): Promise<string> {
     const settings = getSettingsSnapshot() as any;
-    const design = advisoryStyleKey(settings, await advisorySvgCache.get(settings));
-    return `${graphicsMode} ${design}`;
+    return styleKey(settings, await advisorySvgCache.get(settings));
+}
+const styleKey = (settings: any, svgs: AdvisorySvgs) => `${graphicsMode} ${advisoryStyleKey(settings, svgs)}`;
+
+/**
+ * `forkStyleKey()` for what must not wait for a disk that does not answer: the queue
+ * behind the clip on air. It is filled with the SVGs of before, and again with the new
+ * ones when they are read.
+ */
+async function forkStyleKeySoon(): Promise<string> {
+    const settings = getSettingsSnapshot() as any;
+    const { svgs, isLate } = await advisorySvgCache.getSoon(settings);
+    if (!svgs) return forkStyleKey();
+    if (isLate) void advisorySvgCache.get(settings).then(scheduleForkSync);
+    return styleKey(settings, svgs);
 }
 
 /** The design changed: queue the waiting rows again with it. The clip on air is not touched. */
@@ -981,7 +997,10 @@ function isAssetReleased(item: PlayoutItem): boolean {
  */
 async function forkComplianceActions(item: PlayoutItem, tag: string) {
     const settings = getSettingsSnapshot();
-    const svgs = await advisorySvgCache.get(settings as any);
+    // A take does not wait for a disk that does not answer: it goes with the SVGs of before.
+    // Without any it waits, or another logo than that of the station would go on air.
+    const soon = await advisorySvgCache.getSoon(settings as any);
+    const svgs = soon.svgs ?? await advisorySvgCache.get(settings as any);
     const data = buildAdvisoryCgData(item, settings as any, svgs);
     const mode = graphicsMode;
     const { actions, addsBadge: addsTemplate, addsLogo, clearsLogo } = rowGraphicsActions(
@@ -989,7 +1008,9 @@ async function forkComplianceActions(item: PlayoutItem, tag: string) {
         pageDraws(mode, data, advisoryTemplateName(settings as any), tag),
         { logo: logoPage.loaded || isPageScheduled(logoPage), badge: badgePage.loaded || isPageScheduled(badgePage) },
     );
-    return { actions, record: { mode, addsTemplate, addsLogo, clearsLogo } };
+    // With its design on the record, `redrawIfBehind` gives it the new SVGs when they are read.
+    const style = soon.isLate ? { style: styleKey(settings, svgs) } : {};
+    return { actions, record: { mode, addsTemplate, addsLogo, clearsLogo, ...style } };
 }
 
 async function attachForkOnair(tag: string, actions: OnairAction[]) {
@@ -1016,6 +1037,9 @@ async function forkTake(
 ): Promise<ForkClipRecord | null> {
     fenceForkNaturalCuts();
     const clip = await prepareForkClip(hydratePlayoutItem(item), 'take', resumeSeekMs);
+    // Before the queue is touched: from here on there are SVGs, and `getSoon` never waits long.
+    const settings = getSettingsSnapshot() as any;
+    if (!(await advisorySvgCache.getSoon(settings)).svgs) await advisorySvgCache.get(settings);
     if (isStale()) return null;
     forkTakeCounter += 1;
     const tag = takeTag(item.id, forkForegroundTag, forkTakeCounter);
@@ -1109,7 +1133,7 @@ async function runForkSync(): Promise<void> {
     const onAirTag = forkForegroundTag;
     const token = playToken;
     const isStale = () => token !== playToken || forkForegroundTag !== onAirTag || !isForkMode();
-    const style = await forkStyleKey();
+    const style = await forkStyleKeySoon();
     if (isStale()) return;
 
     const currentIndex = queuedItems.findIndex((it) => queueKey(it) === currentKey);
@@ -3095,6 +3119,13 @@ async function probeLayer(layer: number): Promise<{ occupancy: LayerOccupancy; i
         return { occupancy: /code 4\d\d/i.test(message) ? 'empty' : 'unknown', info: '' };
     }
 }
+/// Once more when the answer was cut off: taking it for "nothing there" would put a second logo on air.
+async function probePage(layer: number) {
+    const first = await probeLayer(layer);
+    if (first.occupancy !== 'unknown') return first;
+    await wait(100);
+    return await probeLayer(layer);
+}
 const probeLayerOccupancy = async (layer: number) => (await probeLayer(layer)).occupancy;
 
 const idleStationIdItem = () => ({
@@ -3292,7 +3323,18 @@ async function takeBadgeOff(): Promise<void> {
     }
     if (!staysLogo) return;
     const settings = getSettingsSnapshot() as any;
-    const data = buildAdvisoryCgData(idleStationIdItem(), settings, await advisorySvgCache.get(settings));
+    // The video is still on air: a disk that does not answer must not keep it there.
+    const { svgs } = await advisorySvgCache.getSoon(settings);
+    if (!svgs) {
+        // Nothing was read yet, so we cannot say how the logo looks. Its own page stays as
+        // it is. A page with the badge on it goes.
+        if (graphicsMode === 'combined' && badgePage.loaded) {
+            forgetPage(badgePage);
+            await invoke('caspar_clear_layer', { channel: PROGRAM_CHANNEL, layer: badgePage.layer }).catch(() => {});
+        }
+        return;
+    }
+    const data = buildAdvisoryCgData(idleStationIdItem(), settings, svgs);
     const loaded = pageDraws(graphicsMode, data, advisoryTemplateName(settings)).filter((draw) => pageOf(draw).loaded);
     // One that does not take the update is cleared, and loaded again by the next draw.
     await Promise.all(loaded.map((draw) => drawPage(draw, () => false)));
@@ -3305,6 +3347,21 @@ async function takeBadgeOff(): Promise<void> {
  */
 async function finishStopGraphics(): Promise<void> {
     if (staysLogoAtStop()) {
+        const token = playToken;
+        const settings = getSettingsSnapshot() as any;
+        const { isLate } = await advisorySvgCache.getSoon(settings);
+        if (token !== playToken) return;
+        if (isLate) {
+            // The STOP ends here all the same. The rest is done when the files are read,
+            // unless something else was ordered meanwhile.
+            await takeBadgeOff();
+            const order = graphicsOrders;
+            void advisorySvgCache.get(settings).then(async () => {
+                if (token === playToken && order === graphicsOrders && isCasparConnected.value) await finishStopGraphics();
+            }).catch((error) => console.warn('[CasparCG] Drawing the logo after STOP failed', error));
+            pushCheckpoint('');
+            return;
+        }
         await drawGraphics(idleStationIdItem());
         convertToSplit();
         return;
@@ -3332,18 +3389,20 @@ async function isEngineIdle(): Promise<boolean> {
 /// later compliance apply a `CG UPDATE` into nothing -- station ID and
 /// advisories stayed off air until PlayOut was restarted.
 async function reconcileGraphicsLayers(freshEngine: boolean): Promise<{ isBadgeUnknown: boolean }> {
-    const badge = await probeLayer(badgePage.layer);
-    const logo = await probeLayer(logoPage.layer);
+    const badge = await probePage(badgePage.layer);
+    const logo = await probePage(logoPage.layer);
     // Pages that run are updated in place from now on (no reload, no blink),
     // including after a PlayOut restart against an engine that kept running.
     const before = graphicsMode;
     const found = pagesAfterConnect(
-        { mode: graphicsMode, logoLoaded: logoPage.loaded, badgeLoaded: badgePage.loaded },
+        // Still no answer about 30: what the Aether before this one had there.
+        { mode: graphicsMode, logoLoaded: logoPage.loaded || (hadLogoPage && !freshEngine), badgeLoaded: badgePage.loaded },
         { badge: badge.occupancy, logo: logo.occupancy, logoIsOurs: isLogoPage(logo.info) },
         freshEngine,
     );
     badgePage.loaded = found.badgeLoaded;
     logoPage.loaded = found.logoLoaded;
+    hadLogoPage = false;
     setGraphicsMode(found.mode, 'its page runs in the engine');
     if (badge.occupancy === 'present' || found.logoLoaded) graphicsWanted = true;
     const isIdle = await isEngineIdle();
