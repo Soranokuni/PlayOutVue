@@ -34,6 +34,7 @@
         let userPresets = getUserPresetsList();
         userPresets.push(pkg);
         localStorage.setItem('PLAYOUT_USER_PRESETS', JSON.stringify(userPresets));
+        savePresetToBank(pkg);
         currentMasterPresetId = pkg.id;
         refreshMasterPresetDropdown();
         closeSaveAsDialog();

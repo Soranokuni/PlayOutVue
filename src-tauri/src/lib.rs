@@ -24,6 +24,7 @@ mod caspar_process;
 mod secrets;
 mod studio_server;
 mod ai_designer;
+mod graphics;
 mod recovery;
 mod media_root;
 mod fallback_media;
@@ -374,6 +375,17 @@ pub fn run() {
             caspar_process_check_port,
             save_studio_default_preset,
             get_studio_default_preset,
+            graphics::bank_status,
+            graphics::bank_list,
+            graphics::bank_get,
+            graphics::bank_save,
+            graphics::bank_versions,
+            graphics::bank_restore,
+            graphics::bank_duplicate,
+            graphics::bank_update_meta,
+            graphics::bank_delete,
+            graphics::bank_undelete,
+            graphics::bank_log,
             frontend_ready,
             recovery::recovery_boot_info,
             recovery::recovery_ack_previous,

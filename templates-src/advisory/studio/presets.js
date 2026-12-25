@@ -382,6 +382,9 @@
         recordAction('PRESET', `Updated "${pkg.name || 'Default'}"`);
       }
 
+      // The default look reaches the bank with the deploy itself.
+      if (pkg.id !== 'default') savePresetToBank(pkg);
+
       setDeployInFlight(true);
       try {
         try {

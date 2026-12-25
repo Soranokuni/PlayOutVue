@@ -38,6 +38,7 @@ try {
     # --- Aether -----------------------------------------------------------------------------
     if (-not (Test-Path -LiteralPath $paths.aetherRoaming)) { throw "Aether's data folder was not found: $($paths.aetherRoaming)" }
     $out = Join-Path $target 'aether\roaming'
+    # With the graphics bank (graphics\bank.db, its journal and its pictures): nothing writes to it now.
     Copy-Tree $paths.aetherRoaming $out -ExcludeNames 'runtime_config.json' -ExcludePatterns 'runtime_config.json.*', '*.log', '*.log.*', '*.bak*' -ExcludeDirs 'crash-reports'
     $rc = Join-Path $paths.aetherRoaming 'runtime_config.json'
     if (Test-Path -LiteralPath $rc) { Write-Utf8 (Join-Path $out 'runtime_config.json') (Hide-JsonSecrets (Read-Utf8 $rc) 'runtime_config.json' $removed) }
