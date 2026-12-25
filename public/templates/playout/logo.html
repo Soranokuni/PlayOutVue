@@ -3346,8 +3346,14 @@
         showLogoWithoutData();
         return;
       }
-      if (masterTL) masterTL.play(0);
+      // CG ADD calls update(), which starts the timeline, and then this. The
+      // badge may have begun to come in by now: it does not begin again.
+      const isComingIn = startedByUpdate && !!masterTL && !masterTL.paused() && masterTL.time() < 1;
+      if (masterTL && !isComingIn) masterTL.play(0);
+      startedByUpdate = false;
     };
+
+    let startedByUpdate = false;
 
     window.stop = function() {
       if (masterTL) masterTL.pause();
@@ -3421,7 +3427,11 @@
         showPage();
       }
       if (window.__cgDebug) window.__cgDebug.updates++;
-      if (!goesOn) window.play();
+      if (!goesOn) {
+        startedByUpdate = false;
+        window.play();
+        startedByUpdate = true;
+      }
     };
 
     /** The data of the last update that had a `row`, without what only the tag needs. */

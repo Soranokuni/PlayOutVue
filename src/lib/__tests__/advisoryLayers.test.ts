@@ -242,6 +242,35 @@ describe.each(['advisory.html', 'logo.html'])('the first paint of %s', (file) =>
     });
 });
 
+describe('play() after update()', () => {
+    const opacity = () => Number(el('advisory-stage').style.opacity);
+
+    it('does not begin the entrance of the badge again: CG ADD sends both', () => {
+        const page = open('advisory.html', { engine: true });
+        page.update(payload());
+        page.pass(0.06);
+        const before = opacity();
+        expect(before).toBeGreaterThan(0);
+        expect(before).toBeLessThan(1);
+        page.play();
+        page.pass(0.01);
+        expect(opacity()).toBeGreaterThan(before);
+    });
+
+    it('shows the row again when it comes by itself', () => {
+        const page = open('advisory.html', { engine: true });
+        page.update(payload());
+        page.play();
+        page.pass(0.06);
+        const early = opacity();
+        page.pass(3);
+        expect(opacity()).toBe(1);
+        page.play();
+        page.pass(0.06);
+        expect(opacity()).toBeCloseTo(early, 1);
+    });
+});
+
 describe('the first row of a flipped look', () => {
     it.each([['default', 'flipped'], ['flipped', 'default']])('puts the badge where the second one does: %s, then %s', (before, after) => {
         const page = open('advisory.html');
