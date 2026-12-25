@@ -1290,11 +1290,13 @@ function onForkEnded(event: EngineEvent) {
     const overNow = () => tag === forkForegroundTag
         || (isFallbackTag(forkForegroundTag) && !forkPendingTakeTag && rowId === currentKey);
     if (!overNow()) return;
+    const token = playToken;
     // A refill in flight may still queue the next row; the engine then plays
     // it at once (an AUTO item on an ended layer) and reports it on air.
     // Taking it explicitly as well would restart it.
     void forkSyncIdle.then(() => {
-        if (!overNow() || rowId !== currentKey || forkWaitingTags.length > 0) return;
+        // The operator may have taken something meanwhile, also this same row.
+        if (token !== playToken || !overNow() || rowId !== currentKey || forkWaitingTags.length > 0) return;
         advanceNext(true, rowId).catch((error) => console.error('[CasparCG] advance after ended failed', error));
     });
 }

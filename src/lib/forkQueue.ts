@@ -200,7 +200,9 @@ export async function syncForkQueue(
         const plan = planForkQueue(onAirTag, desired, info.waiting, known);
         let conflict = false;
         if (plan.clear) {
-            if (plan.keep === 0 && desired.length > 0 && deps.prepare) {
+            // A row that left the rundown goes at once: it must not air meanwhile.
+            const nextStays = desired.some((row) => row.id === tagBase(info.waiting[0]!));
+            if (plan.keep === 0 && nextStays && deps.prepare) {
                 const ready = await deps.prepare(0);
                 if (deps.isStale()) return { status: 'stale', tags: [], attempts };
                 if (!ready) return { status: 'failed', tags: info.waiting, failedIndex: 0, attempts };

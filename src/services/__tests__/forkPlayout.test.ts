@@ -312,6 +312,51 @@ describe('fork mode playout', () => {
         expect(engine.log.filter((line) => line === 'PLAY 1-10')).toHaveLength(1);
     });
 
+    it('a row the operator takes again while the queue is rebuilt stays on air', async () => {
+        const items = [item('a'), item('b'), item('c')];
+        await startOn(items);
+
+        let taking: Promise<unknown> | undefined;
+        engine.beforeNext = () => {
+            engine.beforeNext = () => {
+                engine.foreground = 'fallback';
+                event('onair', 'fallback', 'ended');
+                event('ended', 'a', 'ended');
+                taking = casparPlayoutService.play(items, 0);
+            };
+        };
+        await casparPlayoutService.refreshQueue!([items[0], item('b', { trim_out_ms: 8_000 }), items[2]]);
+        await settle();
+        await taking;
+        await settle();
+
+        expect(engine.foreground).toMatch(/^a(:t\d+)?$/);
+        expect(fork.state().currentKey).toBe('a');
+    });
+
+    it('takes a live row once when the clip before it ends on the fallback', async () => {
+        await startOn([item('a'), item('live', { type: 'live', path: 'DECKLINK 1' }), item('c')]);
+        engine.foreground = 'fallback';
+        event('onair', 'fallback', 'ended');
+        event('ended', 'a', 'ended');
+        await settle();
+        expect(fork.state().currentKey).toBe('live');
+        expect(engine.log.filter((line) => line === 'PLAY 1-20 DECKLINK 1')).toHaveLength(1);
+    });
+
+    it('ignores a late "ended" of an earlier play of the row', async () => {
+        const items = [item('a'), item('b')];
+        await startOn(items);
+        await casparPlayoutService.play(items, 0);
+        await settle();
+        event('onair', engine.foreground, 'take');
+        await settle();
+        event('ended', 'a', 'ended');
+        await settle();
+        expect(fork.state().currentKey).toBe('a');
+        expect(engine.foreground).toMatch(/^a:t\d+$/);
+    });
+
     it('a cut during an edit is refused (409) and the queue is rebuilt behind the new item', async () => {
         const items = [item('a'), item('b'), item('c'), item('d'), item('e')];
         await startOn(items);
