@@ -56,20 +56,32 @@
       });
     }
 
-    /** The data of a row as an object, or null. */
-    function readRowData(data) {
+    /** The data of an update as an object, or null when it cannot be read. */
+    function readData(data) {
       let parsed = data;
       if (typeof data === 'string') {
         try { parsed = JSON.parse(data); } catch(e) { return null; }
       }
-      return parsed && typeof parsed === 'object' && parsed.rating !== undefined ? parsed : null;
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    }
+
+    /** Whether it says enough for a first picture: the page of the logo is sent no rating. */
+    function isWholeRow(parsed) {
+      return !!parsed && (document.getElementById('advisory-stage') ? parsed.rating : parsed.show_tag) !== undefined;
     }
 
     // Counters for the on-air guard test (advisoryOnAir.test.ts). Only ever
     // created by a harness that sets window.__cgDebug = { ... } before load;
     // nothing in the template turns it on.
     window.update = function(data) {
-      if (isWaitingForData() && !readRowData(data)) {
+      const parsed = readData(data);
+      if (!isWaitingForData()) {
+        // What is on air stays: without a rating or a layer nothing here can be decided.
+        if (!parsed && document.documentElement.classList.contains('on-air')) {
+          console.warn('[advisory] data that cannot be read');
+          return;
+        }
+      } else if (!isWholeRow(parsed)) {
         console.warn('[advisory] the first data cannot be read');
         // Even so it may say who has the logo: never two of them.
         logoIsElsewhere = /logo_layer\W+30\b/.test(String(data)) && !!document.getElementById('advisory-stage');
