@@ -903,6 +903,8 @@ const saveSettings = async () => {
         // Closing now would drop them.
         showToast(t('brand.settingsSavedNotKit'), 'warning');
         activeSection.value = 'graphics';
+        // With a search in the rail, the button of the section may not be there.
+        sectionFilter.value = '';
         // Save is off now, and on the body the keys would belong to the rundown.
         await nextTick();
         moveFocus(modalBodyRef.value?.parentElement?.querySelector<HTMLElement>('.settings-tab-btn.active') ?? null);

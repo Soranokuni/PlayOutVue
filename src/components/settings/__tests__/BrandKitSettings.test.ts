@@ -498,6 +498,16 @@ describe('the Brand Kit inside the Settings', () => {
       expect(focused()).toBe(button('Graphics (CG)'));
     });
 
+    it('stays there also with a search in the list of sections', async () => {
+      const settings = await openSettings();
+      const search = document.body.querySelector<HTMLInputElement>('input[placeholder^="Find a setting"]')!;
+      search.value = 'debug';
+      search.dispatchEvent(new Event('input'));
+      await flushPromises();
+      expect(await saveSettings(settings)).toBe(0);
+      expect(focused()).toBe(button('Graphics (CG)'));
+    });
+
     it('goes to Import after the edits are undone', async () => {
       await openSettings();
       await click(at('brand-discard'));
