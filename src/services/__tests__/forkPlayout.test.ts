@@ -272,6 +272,46 @@ describe('fork mode playout', () => {
         expect(engine.log.filter((line) => /^(CLEAR|QUEUE)/.test(line))).toEqual([]);
     });
 
+    it('has the next clip ready before it empties the queue', async () => {
+        const items = [item('a'), item('b'), item('c')];
+        await startOn(items);
+        vi.mocked(invoke).mockClear();
+
+        await casparPlayoutService.refreshQueue!([items[0], item('b', { trim_out_ms: 8_000 }), items[2]]);
+        await settle();
+
+        const calls = vi.mocked(invoke).mock.calls.map(([cmd]) => cmd);
+        const cleared = calls.indexOf('caspar_fork_queue_clear');
+        expect(calls.indexOf('verify_playback_ready')).toBeGreaterThan(-1);
+        expect(calls.indexOf('verify_playback_ready')).toBeLessThan(cleared);
+        expect(calls[cleared + 1]).toBe('caspar_fork_item');
+        expect(engine.waiting).toEqual(['b', 'c']);
+    });
+
+    it.each([['ended', 'fallback'], ['fallback', 'ended']])('takes the next row when the clip ends while its queue is rebuilt (%s first)', async (first) => {
+        const items = [item('a'), item('b'), item('c')];
+        await startOn(items);
+        engine.log = [];
+
+        // The clip ends after the CLEAR and before the QUEUE: nothing waits.
+        engine.beforeNext = () => {
+            engine.beforeNext = () => {
+                engine.foreground = 'fallback';
+                if (first === 'ended') event('ended', 'a', 'ended');
+                event('onair', 'fallback', 'ended');
+                if (first !== 'ended') event('ended', 'a', 'ended');
+            };
+        };
+        await casparPlayoutService.refreshQueue!([items[0], item('b', { trim_out_ms: 8_000 }), items[2]]);
+        await settle();
+        await settle();
+
+        expect(engine.log.slice(0, 2)).toEqual(['CLEAR EXPECT a', 'QUEUE b AUTO EXPECT a']);
+        expect(fork.state().currentKey).toBe('b');
+        expect(engine.foreground).toBe('b');
+        expect(engine.log.filter((line) => line === 'PLAY 1-10')).toHaveLength(1);
+    });
+
     it('a cut during an edit is refused (409) and the queue is rebuilt behind the new item', async () => {
         const items = [item('a'), item('b'), item('c'), item('d'), item('e')];
         await startOn(items);

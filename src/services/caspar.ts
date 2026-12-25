@@ -1042,7 +1042,25 @@ async function runForkSync(): Promise<void> {
     const channel = PROGRAM_CHANNEL;
     const layer = CASPAR_LAYERS.video;
 
+    type PreparedRow = { clip: ForkClip } & Awaited<ReturnType<typeof forkComplianceActions>>;
+    const prepared = new Map<number, PreparedRow>();
+    const prepareRow = async (index: number): Promise<PreparedRow | null> => {
+        const row = rows[index]!;
+        try {
+            const clip = await prepareForkClip(hydratePlayoutItem(row), 'queue');
+            return { clip, ...(await forkComplianceActions(row)) };
+        } catch (error) {
+            flagForkRowError(row, `Queue of ${describeForkItem(row)} failed: ${String((error as any)?.message || error)}`);
+            return null;
+        }
+    };
+
     const result = await syncForkQueue(onAirTag, desired, known, {
+        prepare: async (index) => {
+            const ready = await prepareRow(index);
+            if (ready) prepared.set(index, ready);
+            return !!ready;
+        },
         queueInfo: async () => {
             const info = await invoke<ForkQueueInfo | null>('caspar_fork_probe', { channel, layer });
             return info ? { foregroundTag: info.foreground?.tag ?? '', waiting: info.waiting.map((w) => w.tag) } : null;
@@ -1059,14 +1077,10 @@ async function runForkSync(): Promise<void> {
         },
         queue: async (index, tag, expect) => {
             const row = rows[index]!;
-            let clip: ForkClip;
-            try {
-                clip = await prepareForkClip(hydratePlayoutItem(row), 'queue');
-            } catch (error) {
-                flagForkRowError(row, `Queue of ${describeForkItem(row)} failed: ${String((error as any)?.message || error)}`);
-                return 422;
-            }
-            const { actions, addsTemplate } = await forkComplianceActions(row);
+            const ready = prepared.get(index) ?? await prepareRow(index);
+            prepared.delete(index);
+            if (!ready) return 422;
+            const { clip, actions, addsTemplate } = ready;
             if (isStale()) return 409;
             const reply = await dispatchForkItem('queue', channel, layer, clip, tag, { auto: true, expect });
             if (reply.code >= 400) {
@@ -1270,13 +1284,17 @@ function onForkOnAir(event: EngineEvent) {
  */
 function onForkEnded(event: EngineEvent) {
     const tag = event.tag;
-    if (!tag || tag !== forkForegroundTag) return;
+    if (!tag) return;
+    const rowId = tagBase(tag);
+    // The fallback can reach air first, also while a refill is in flight.
+    const overNow = () => tag === forkForegroundTag
+        || (isFallbackTag(forkForegroundTag) && !forkPendingTakeTag && rowId === currentKey);
+    if (!overNow()) return;
     // A refill in flight may still queue the next row; the engine then plays
     // it at once (an AUTO item on an ended layer) and reports it on air.
     // Taking it explicitly as well would restart it.
     void forkSyncIdle.then(() => {
-        const rowId = tagBase(tag);
-        if (tag !== forkForegroundTag || rowId !== currentKey || forkWaitingTags.length > 0) return;
+        if (!overNow() || rowId !== currentKey || forkWaitingTags.length > 0) return;
         advanceNext(true, rowId).catch((error) => console.error('[CasparCG] advance after ended failed', error));
     });
 }

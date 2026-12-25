@@ -142,6 +142,12 @@ export function planForkQueue(
 export interface ForkSyncDeps {
     /** `QUEUE 1-10 INFO`: the logical foreground tag and the waiting tags. */
     queueInfo(): Promise<{ foregroundTag: string; waiting: string[] } | null>;
+    /**
+     * Gets a row ready to queue. Called before a clear that would leave nothing
+     * behind the item on air, so the queue is empty for as short as possible.
+     * False: the row cannot play, and the queue was not touched.
+     */
+    prepare?(index: number): Promise<boolean>;
     /** `QUEUE CLEAR [AFTER <last kept>] EXPECT <onAirTag>`. Returns the reply code. */
     clear(kept: readonly string[], expect: string): Promise<number>;
     /** `QUEUE <row> AUTO TAG <tag> EXPECT <onAirTag>` plus its `ONAIR` lines. */
@@ -194,6 +200,11 @@ export async function syncForkQueue(
         const plan = planForkQueue(onAirTag, desired, info.waiting, known);
         let conflict = false;
         if (plan.clear) {
+            if (plan.keep === 0 && desired.length > 0 && deps.prepare) {
+                const ready = await deps.prepare(0);
+                if (deps.isStale()) return { status: 'stale', tags: [], attempts };
+                if (!ready) return { status: 'failed', tags: info.waiting, failedIndex: 0, attempts };
+            }
             const code = await deps.clear(plan.tags.slice(0, plan.keep), onAirTag);
             if (code === FORK_CONFLICT || code === FORK_NOT_FOUND) conflict = true;
             else if (code >= 400) return { status: 'failed', tags: plan.tags.slice(0, plan.keep), attempts };
