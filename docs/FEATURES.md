@@ -196,6 +196,6 @@ The graphics lines (section 7) are also covered by `npx vitest run --config vite
 
 Not promises, but not to be deleted in passing either: decide on each one when its area is worked on. OBS as an engine;
 `Stream` and `SDI OUT` buttons; pause and cue; moving several rows with the keyboard; trimmer opened from a rundown row;
-restoring a whole folder from the bin; custom logo and rating SVG files (read for air, no control sets them); badge text,
+restoring a whole folder from the bin; station logo from a file (SVG, PNG or WebP) and rating SVG files (read for air, no control sets them yet); badge text,
 speed and emergency style of the crawl (sent to its page when they are set, no control sets them yet); as-run viewer;
 the history of recoveries; ready-made rating presets in the right-click menu (today they are only in the inspector).
