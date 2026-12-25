@@ -65,8 +65,9 @@ it, and `logo.html`, in the template folder of the running engine.
 `row` in the payload is the tag of the row on air. The same data with the same
 `row`, sent again while the texts still move, leaves them running.
 
-In the engine a page stays unpainted (`html.waiting`) until its first `update()`
-or `play()`.
+In the engine a page stays unpainted (`html.waiting`) until its first data. Told to
+play without data it can read, it shows after 1 s the logo of the last deploy and
+nothing else: a badge that nobody sent must not go on air.
 
 ## Before moving code
 
