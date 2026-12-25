@@ -1699,8 +1699,8 @@ const openTemplateDir = async () => {
               <span>CG Studio</span>
             </label>
             <p class="field-hint">
-              Uses nothing until you open it, and then runs until Aether closes. When it is off, graphics that are already
-              deployed still go on air.
+              Uses nothing until you open it, and then runs until Aether closes or you turn it off here. Save your work in
+              the Studio first. When it is off, graphics that are already deployed still go on air.
             </p>
           </section>
         </div>

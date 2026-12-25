@@ -7,9 +7,9 @@ use tokio::net::TcpListener;
 /// The ports the Studio page knows, in the order it tries them.
 const STUDIO_PORTS: [u16; 2] = [6258, 6259];
 
-/// The port the server listens on, once it does. The lock is held while it starts, so that two
+/// The port the server listens on, and its task, once it does. The lock is held while it starts, so that two
 /// clicks on "Open CG Studio" start one server.
-static STUDIO_SERVER_PORT: tokio::sync::Mutex<Option<u16>> = tokio::sync::Mutex::const_new(None);
+static STUDIO_SERVER: tokio::sync::Mutex<Option<(u16, tauri::async_runtime::JoinHandle<()>)>> = tokio::sync::Mutex::const_new(None);
 
 /// Upper bound for a request body. Presets embed SVG logos as data URIs, so
 /// allow a few MB, but never let a slow-drip client grow the buffer unbounded.
@@ -75,20 +75,28 @@ pub fn escape_json_for_script_embed(json: &str) -> String {
 }
 
 /// Start the Studio server, unless it already runs. It starts when the Studio is opened, not with
-/// Aether, and stays until Aether closes, because the Studio is a page of the browser and Aether
+/// Aether, and stays until Aether closes or the module is turned off, because the Studio is a page of the browser and Aether
 /// cannot tell when it closes. With the module off it does not start at all.
 pub async fn ensure_studio_server<R: Runtime>(app: &AppHandle<R>) -> Result<u16, String> {
+    let mut running = STUDIO_SERVER.lock().await;
+    // Under the lock, so that it cannot start again behind `stop_studio_server`.
     if !crate::runtime_settings::get_modules(app).studio {
         return Err("CG Studio is off. Turn it on in Settings, Performance.".to_string());
     }
-    let mut running = STUDIO_SERVER_PORT.lock().await;
-    if let Some(port) = *running {
-        return Ok(port);
+    if let Some((port, _)) = &*running {
+        return Ok(*port);
     }
     let (listener, port) = bind_first_free(&STUDIO_PORTS).await?;
-    serve(app.clone(), listener, port);
-    *running = Some(port);
+    *running = Some((port, serve(app.clone(), listener, port)));
     Ok(port)
+}
+
+/// Give the port back. Call it after the module was turned off.
+pub async fn stop_studio_server() {
+    if let Some((port, server)) = STUDIO_SERVER.lock().await.take() {
+        server.abort();
+        log::info!("[StudioServer] Stopped listening on port {}", port);
+    }
 }
 
 async fn bind_first_free(ports: &[u16]) -> Result<(TcpListener, u16), String> {
@@ -107,7 +115,7 @@ async fn bind_first_free(ports: &[u16]) -> Result<(TcpListener, u16), String> {
     ))
 }
 
-fn serve<R: Runtime>(app: AppHandle<R>, listener: TcpListener, port: u16) {
+fn serve<R: Runtime>(app: AppHandle<R>, listener: TcpListener, port: u16) -> tauri::async_runtime::JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
         crate::proc_util::disinherit_socket(&listener);
 
@@ -138,7 +146,7 @@ fn serve<R: Runtime>(app: AppHandle<R>, listener: TcpListener, port: u16) {
                 }
             }
         }
-    });
+    })
 }
 
 struct HttpRequest {

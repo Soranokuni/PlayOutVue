@@ -402,7 +402,8 @@ const startAppProfile = async () => {
   }
   const { chosen, profile, suggested, problem } = appProfile.value;
   settingsProblem.value = problem;
-  if (chosen) return;
+  // With a file that could not be read, nobody knows what was chosen on this PC.
+  if (chosen || problem) return;
   if (suggested !== profile) {
     showToast('This PC has little to spare. The Light profile suits it better.', 'info', {
       detail: 'Everything keeps working, without blur and motion in this window.',
