@@ -245,6 +245,13 @@ export function createAdvisorySvgCache(
         return svgs;
     }
 
+    const isPending = (name: string) => !!known.get(name)?.pending;
+    /** The logo that the settings name is being read right now. */
+    function isLogoLate(settings: AdvisorySettings): boolean {
+        const { logoSvgPath, logoImage } = namesIn(settings);
+        return isPending(logoSvgPath) || isPending(logoImage);
+    }
+
     /** The files that the settings name, each asked for if that is due. */
     function wanted(settings: AdvisorySettings): Artwork[] {
         const { logoSvgPath, logoImage, ratings } = namesIn(settings);
@@ -277,6 +284,7 @@ export function createAdvisorySvgCache(
 
     return {
         now,
+        isLogoLate,
         /** The artwork that the settings name when it answers: they can change while it waits. */
         async get(settings: AdvisorySettings): Promise<AdvisorySvgs> {
             await settle(wanted(settings));
@@ -288,14 +296,12 @@ export function createAdvisorySvgCache(
          */
         async getSoon(settings: AdvisorySettings): Promise<{ svgs: AdvisorySvgs; isLate: boolean; isLogoLate: boolean; hasGap: boolean }> {
             await settle(wanted(settings), ARTWORK_SOON_MS);
-            const { logoSvgPath, logoImage, ratings } = namesIn(settings);
-            const isPending = (name: string) => !!known.get(name)?.pending;
+            const { ratings } = namesIn(settings);
             const svgs = now(settings);
-            const isLogoLate = isPending(logoSvgPath) || isPending(logoImage);
             return {
                 svgs,
-                isLogoLate,
-                isLate: isLogoLate || ratings.some(([, path]) => isPending(path)),
+                isLogoLate: isLogoLate(settings),
+                isLate: isLogoLate(settings) || ratings.some(([, path]) => isPending(path)),
                 hasGap: (!!svgs.keepLogo && !svgs.customLogoSvg) || ratings.some(([, path]) => known.get(path)?.markup === undefined),
             };
         },

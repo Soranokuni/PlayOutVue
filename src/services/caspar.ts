@@ -3273,49 +3273,56 @@ async function drawChosenLogo(): Promise<void> {
     const svgs = await advisorySvgCache.get(settings);
     // A later choice draws itself.
     if (order !== logoOrders || !isCasparConnected.value) return;
-    const drawAll = () => {
-        const isRowOnAir = isForkMode() && isCasparPlaying.value;
-        return drawGraphics(itemForGraphics(), isRowOnAir ? forkForegroundTag ?? undefined : undefined);
-    };
     if (!arePagesLoaded()) {
         // Nothing on air, and the logo is turned off for then: it comes with the next take.
-        if (graphicsWanted || settings.cg?.stationIdEnabled !== false) await drawAll();
+        if (graphicsWanted || settings.cg?.stationIdEnabled !== false) await drawAllAgain();
     } else {
-        // A conversion on its way has the logo of before.
-        graphicsOrders += 1;
-        const draw = pageDraws(graphicsMode, buildAdvisoryCgData(itemForGraphics(), settings, svgs), advisoryTemplateName(settings))[0]!;
-        try {
-            await invoke('caspar_cg_update', { channel: PROGRAM_CHANNEL, layer: draw.layer, data: { ...(draw.data as object), logo_only: true } });
-            // The lines of a row that cut in just now had the logo of before.
-            advisoryDrawnAt = Date.now();
-        } catch (error) {
-            console.warn(`[CasparCG] Layer ${draw.layer} did not take the new logo, loading its page again:`, error);
-            forgetPage(pageOf(draw));
-            await drawAll();
-        }
+        await updateLogo(settings, svgs);
     }
     if (!isCasparPlaying.value) convertToSplit();
     forkGraphicsChanged();
 }
 
+function drawAllAgain(): Promise<void> {
+    const isRowOnAir = isForkMode() && isCasparPlaying.value;
+    return drawGraphics(itemForGraphics(), isRowOnAir ? forkForegroundTag ?? undefined : undefined);
+}
+
+/** For pages that are loaded. */
+async function updateLogo(settings: any, svgs: AdvisorySvgs): Promise<void> {
+    // A conversion on its way has the logo of before.
+    graphicsOrders += 1;
+    const draw = pageDraws(graphicsMode, buildAdvisoryCgData(itemForGraphics(), settings, svgs), advisoryTemplateName(settings))[0]!;
+    try {
+        await invoke('caspar_cg_update', { channel: PROGRAM_CHANNEL, layer: draw.layer, data: { ...(draw.data as object), logo_only: true } });
+        // The lines of a row that cut in just now had the logo of before.
+        advisoryDrawnAt = Date.now();
+    } catch (error) {
+        console.warn(`[CasparCG] Layer ${draw.layer} did not take the new logo, loading its page again:`, error);
+        forgetPage(pageOf(draw));
+        await drawAllAgain();
+    }
+}
+
 /** The STOP, by its `playToken`, that ended without the logo of the station. */
 let stopToFinish: number | null = null;
-/** The read of a file has ended, and something went out without it. */
+/**
+ * The read of a file has ended, and something went out without it. The row on air gets the logo
+ * only: its rating and its texts stay as they are, and a badge that came late waits for the next row.
+ */
 async function drawLateArtwork(hasFailed: boolean): Promise<void> {
     if (!isCasparConnected.value) return;
+    const settings = getSettingsSnapshot() as any;
     if (stopToFinish === playToken) {
-        await finishStopGraphics();
+        if (!advisorySvgCache.isLogoLate(settings)) await finishStopGraphics();
         return;
     }
     if (hasFailed) return;
     scheduleForkSync();
-    const tag = isForkMode() && isCasparPlaying.value ? forkForegroundTag : null;
-    const record = tag ? forkClips.get(tag) : undefined;
-    if (tag && record?.style !== undefined && lastAppliedComplianceItem) {
-        await redrawIfBehind(tag, record, lastAppliedComplianceItem);
-    } else {
-        await drawChosenLogo();
-    }
+    // A row that is on its way gets it when it is on air (`redrawIfBehind`).
+    if (forkPendingTakeTag !== null || !graphicsWanted || !arePagesLoaded()) return;
+    await updateLogo(settings, advisorySvgCache.now(settings));
+    if (!isCasparPlaying.value) convertToSplit();
 }
 
 /** The page of the logo has drawn before the page on 32, with the same logo, goes away. */
