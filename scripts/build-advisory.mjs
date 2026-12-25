@@ -4,7 +4,7 @@
  *
  * CasparCG needs one self-contained HTML file plus vendor/ and fonts/, so the
  * source is a directory and this script concatenates it. Three pages come out of
- * the same parts (TARGETS below):
+ * the same parts (TARGETS below), and one of its own from templates-src/overlay/:
  *
  *   advisory.html         what CasparCG loads on layer 32: the graphics and
  *                         nothing else. A twin in src/assets must stay
@@ -13,6 +13,8 @@
  *                         the show tag. advisory.html then leaves them out.
  *   advisory_studio.html  the CG Studio, which draws the same graphics in its
  *                         preview.
+ *   overlay.html          what CasparCG loads on layers 36 to 38: the graphics
+ *                         that an operator takes from the bar.
  *
  *   node scripts/build-advisory.mjs           # write every copy
  *   node scripts/build-advisory.mjs --check   # fail if one is out of date
@@ -239,13 +241,26 @@ export function buildAdvisory(name) {
     return out.replace(anchor, () => bakedPresetLine());
 }
 
+/** The page of the graphics bar. It shares only the fonts with the others. */
+export const OVERLAY = { source: path.join(ROOT, 'templates-src', 'overlay'), output: path.join(PUBLIC, 'overlay.html') };
+
+export function buildOverlay() {
+    // The checkout may have either line ending; the page has one.
+    const part = (file) => fs.readFileSync(path.join(OVERLAY.source, file), 'utf8').replace(/\r?\n/g, '\r\n');
+    // The pictures of the bar import the same file as a module.
+    const looks = part('looks.js').replace(/^( *)export /gm, '$1');
+    const out = splice(part('index.html'), '    /* @fonts.css */\r\n', read('css/fonts.css'));
+    return splice(out, '    /* @js */\r\n', `${looks}\r\n${part('page.js')}`);
+}
+
 function main() {
     const check = process.argv.includes('--check');
     let stale = false;
 
-    for (const name of Object.keys(TARGETS)) {
-        const built = buildAdvisory(name);
-        for (const target of TARGETS[name].outputs) {
+    const pages = Object.keys(TARGETS).map((name) => [buildAdvisory(name), TARGETS[name].outputs]);
+    pages.push([buildOverlay(), [OVERLAY.output]]);
+    for (const [built, outputs] of pages) {
+        for (const target of outputs) {
             const current = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : null;
             if (current === built) continue;
             stale = true;

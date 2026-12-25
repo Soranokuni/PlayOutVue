@@ -2661,6 +2661,8 @@ const ensureFeedbackListener = async () => {
                     debounceTimer = null;
                     if (!isCasparConnected.value) return;
 
+                    reconcileBarGraphics();
+
                     // 2. Refresh the graphics on air:
                     // If the page is already running, prefer in-place update (via CG UPDATE)
                     // so CasparCG updates shapes/fonts dynamically without destroying the CEF instance or blinking!
@@ -3384,6 +3386,12 @@ async function reconcileGraphicsLayers(freshEngine: boolean): Promise<{ isBadgeU
     return { isBadgeUnknown: badge.occupancy === 'unknown' && !isIdle };
 }
 
+/// The graphics of the bar (36 to 38) belong to Rust (`graphics/air.rs`), which puts back what a new
+/// engine does not have and follows a badge that moved. Nothing here waits for them.
+function reconcileBarGraphics(): void {
+    invoke('graphics_reconcile').catch((error) => console.warn('[CasparCG] The graphics of the bar were not checked', error));
+}
+
 /// Release the interrupted playback without touching the engine (nothing of
 /// it is on air any more): the channel stays on its restored graphics.
 async function releaseInterruptedPlayback(reason: string) {
@@ -3509,6 +3517,7 @@ const performHandshake = async () => {
     engineRestartSuspected = false;
     engineExitObserved = false;
     const { isBadgeUnknown } = await reconcileGraphicsLayers(freshEngine);
+    reconcileBarGraphics();
     await synchronizeOnAirState();
     // What is on air was not one of our rows. A badge that may be there with it, and
     // that the engine did not answer about, is not replaced by an empty page.
@@ -5030,8 +5039,11 @@ export const casparPlayoutService: PlayoutService = {
         forkGraphicsChanged();
     },
 
-    /// Clears the on-demand crawl layer (33). (plan §B / §3.2)
+    /// STOP: clears the on-demand crawl layer (33) and lowers the graphics of the bar (36 to 38).
     async clearOverlays() {
+        // Not awaited: the picture must not wait for them to leave. With the engine away
+        // they are forgotten, and a reconnect does not bring them back.
+        invoke('graphics_all_down', { stop: true }).catch((error) => console.warn('[CasparCG] The graphics of the bar did not come down', error));
         // Also while the engine is away: a reconnect puts an active crawl back.
         if (getSettingsSnapshot().cgCrawlActive) useSettingsStore().updateSettings({ cgCrawlActive: false });
         cancelCrawlClear();

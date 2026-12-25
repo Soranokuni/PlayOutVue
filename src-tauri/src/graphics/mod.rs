@@ -3,8 +3,12 @@
 //! Nothing on air depends on it. The logo and the rating badge come from
 //! `advisory_default_preset.json` and the settings; the bank keeps a copy of that file's
 //! history. It opens on first use, always off the UI thread, and with a missing, locked or
-//! damaged `bank.db` the channel looks the same.
+//! damaged `bank.db` the channel looks the same. `air` puts its graphics on layers 36 to 38, when an
+//! operator takes them.
 
+pub mod air;
+#[cfg(test)]
+mod air_tests;
 mod assets;
 mod bank;
 mod looks;
@@ -17,6 +21,8 @@ mod upload_tests;
 pub use bank::{BankStatus, Graphic, GraphicContent, GraphicVersion, ListFilter, MetaPatch, OnAirEntry, SaveGraphic};
 
 pub use assets::Asset;
+#[cfg(test)]
+pub(crate) use bank::KINDS;
 pub use upload::{Imported, Refusal, StationLogo};
 
 use bank::Bank;

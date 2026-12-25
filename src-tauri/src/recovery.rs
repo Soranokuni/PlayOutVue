@@ -31,6 +31,7 @@ use tauri::{AppHandle, Manager, Runtime, State};
 use tokio::sync::Notify;
 
 use crate::caspar::CasparPlaybackState;
+use crate::graphics::air::Shown;
 
 const CHECKPOINT_VERSION: u32 = 1;
 const HISTORY_LEN: usize = 50;
@@ -162,6 +163,9 @@ pub struct PlayoutCheckpoint {
     /// Absent in checkpoints written before the fork integration.
     #[serde(default)]
     pub engine: EngineCheckpoint,
+    /// The graphics of the bar that are up, since 4.0. 3.x neither writes nor reads them.
+    #[serde(default)]
+    pub overlays: Vec<Shown>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -290,6 +294,9 @@ fn write_json<T: Serialize>(path: &std::path::Path, value: &T) {
 struct Inner {
     session_id: String,
     context: CheckpointContext,
+    /// Kept by Rust (`graphics::air`), so not in the context of the frontend.
+    overlays: Vec<Shown>,
+    overlays_dirty: bool,
     last_position_ms: u64,
     dirty: bool,
     history_dirty: bool,
@@ -350,6 +357,8 @@ impl RecoveryState {
             inner: Arc::new(Mutex::new(Inner {
                 session_id,
                 context: CheckpointContext::default(),
+                overlays: previous_checkpoint.as_ref().map(|c| c.overlays.clone()).unwrap_or_default(),
+                overlays_dirty: false,
                 last_position_ms: 0,
                 dirty: false,
                 history_dirty: false,
@@ -444,7 +453,33 @@ impl RecoveryState {
             rundown_revision: inner.context.rundown_revision,
             clean_shutdown,
             engine,
+            overlays: inner.overlays.clone(),
         }
+    }
+
+    /// What is due to be written now, if anything. Until the previous session's checkpoint is
+    /// handled, only an on-air item may replace it; of the rest only the overlays change in it.
+    fn next_checkpoint(inner: &mut Inner, playback: &CasparPlaybackState, is_due: bool, clean_shutdown: bool) -> Option<PlayoutCheckpoint> {
+        let has_overlays = std::mem::take(&mut inner.overlays_dirty);
+        if inner.previous_handled || inner.context.on_air.is_some() {
+            return (is_due || has_overlays).then(|| Self::build_checkpoint(inner, playback, clean_shutdown));
+        }
+        let previous = inner.previous_checkpoint.as_mut().filter(|_| has_overlays)?;
+        previous.overlays = inner.overlays.clone();
+        Some(previous.clone())
+    }
+
+    /// The graphics of the bar that are up now, or were when the previous session ended.
+    pub fn overlays(&self) -> Vec<Shown> {
+        self.inner.lock().overlays.clone()
+    }
+
+    pub fn set_overlays(&self, overlays: Vec<Shown>) {
+        let mut inner = self.inner.lock();
+        inner.overlays = overlays;
+        inner.overlays_dirty = true;
+        drop(inner);
+        self.wake.notify_one();
     }
 
     /// The engine cursor the previous session left, if it ran in fork mode.
@@ -461,10 +496,9 @@ impl RecoveryState {
     pub fn mark_exit(&self, playback: &CasparPlaybackState) {
         let clean = !EXITING_FOR_RECOVERY.load(Ordering::SeqCst);
         let mut inner = self.inner.lock();
-        // Do not overwrite a previous session's checkpoint nobody handled
+        // Does not overwrite a previous session's checkpoint nobody handled
         // with an empty one.
-        if inner.previous_handled || inner.context.on_air.is_some() {
-            let checkpoint = Self::build_checkpoint(&mut inner, playback, clean);
+        if let Some(checkpoint) = Self::next_checkpoint(&mut inner, playback, true, clean) {
             write_json(&checkpoint_path(), &checkpoint);
         }
         let session_id = inner.session_id.clone();
@@ -505,15 +539,11 @@ impl RecoveryState {
                         let s = playback.0.lock();
                         s.current_uuid.as_deref() == Some(on_air.uuid.as_str()) && s.is_playing && !s.is_paused
                     });
-                    // Until the previous session's checkpoint is handled, only
-                    // an on-air item may replace it.
-                    let protect_previous = !inner.previous_handled && inner.context.on_air.is_none();
-                    let checkpoint = if !protect_previous && (inner.dirty || playing) {
+                    let is_due = inner.dirty || playing;
+                    let checkpoint = Self::next_checkpoint(&mut inner, &playback, is_due, false);
+                    if inner.previous_handled || inner.context.on_air.is_some() {
                         inner.dirty = false;
-                        Some(Self::build_checkpoint(&mut inner, &playback, false))
-                    } else {
-                        None
-                    };
+                    }
                     let history = if inner.history_dirty {
                         inner.history_dirty = false;
                         Some(Vec::from(inner.history.clone()))
@@ -872,6 +902,7 @@ mod tests {
                 instance: Some(1_792_065_829_887),
                 last_seq: Some(14),
             },
+            overlays: vec![],
         };
         let json = serde_json::to_string(&checkpoint).unwrap();
         assert!(json.contains("\"engine\":{\"mode\":\"fork\",\"instance\":1792065829887,\"lastSeq\":14}"));
@@ -890,6 +921,93 @@ mod tests {
         let checkpoint: PlayoutCheckpoint = serde_json::from_str(json).unwrap();
         assert_eq!(checkpoint.engine, EngineCheckpoint::default());
         assert_eq!(checkpoint.engine.mode, crate::caspar_fork::EngineMode::Unknown);
+        assert!(checkpoint.overlays.is_empty());
+    }
+
+    fn overlay(layer: u16) -> Shown {
+        let mut shown = Shown { data: serde_json::json!({ "title": "Νέα" }), ..Default::default() };
+        shown.graphic.layer = layer;
+        shown
+    }
+
+    fn checkpoint_with(overlays: Vec<Shown>) -> PlayoutCheckpoint {
+        PlayoutCheckpoint {
+            version: CHECKPOINT_VERSION,
+            seq: 2,
+            session_id: "before".into(),
+            written_at_ms: 1,
+            on_air: Some(OnAirCheckpoint { context: OnAirContext { uuid: "b".into(), ..Default::default() }, position_ms: 5, paused: false }),
+            graphics: GraphicsContext::default(),
+            rundown_revision: 3,
+            clean_shutdown: true,
+            engine: EngineCheckpoint::default(),
+            overlays,
+        }
+    }
+
+    #[test]
+    fn aether_3_opens_the_checkpoint_of_this_version() {
+        /// The fields that 3.x reads. It has no `deny_unknown_fields` either.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        #[allow(dead_code)]
+        struct Before {
+            version: u32,
+            seq: u64,
+            session_id: String,
+            written_at_ms: u64,
+            on_air: Option<OnAirCheckpoint>,
+            graphics: GraphicsContext,
+            rundown_revision: u64,
+            clean_shutdown: bool,
+            #[serde(default)]
+            engine: EngineCheckpoint,
+        }
+        let ours = checkpoint_with(vec![overlay(36)]);
+        let json = serde_json::to_string(&ours).unwrap();
+        let theirs: Before = serde_json::from_str(&json).unwrap();
+        assert_eq!((theirs.version, theirs.on_air), (1, ours.on_air.clone()));
+        assert_eq!(serde_json::from_str::<PlayoutCheckpoint>(&json).unwrap(), ours);
+        // Fields that a later version adds or leaves out do not cost the rest.
+        let json = json.replace("\"overlays\":[{", "\"overlays\":[{\"new\":1},{");
+        assert_eq!(serde_json::from_str::<PlayoutCheckpoint>(&json).unwrap().overlays.len(), 2);
+    }
+
+    #[test]
+    fn overlays_are_written_also_before_the_previous_checkpoint_is_handled() {
+        let playback = CasparPlaybackState::default();
+        let previous = checkpoint_with(vec![overlay(36)]);
+        let mut inner = Inner {
+            session_id: "now".into(),
+            context: CheckpointContext::default(),
+            overlays: previous.overlays.clone(),
+            overlays_dirty: false,
+            last_position_ms: 0,
+            dirty: true,
+            history_dirty: false,
+            seq: 2,
+            history: VecDeque::new(),
+            previous_checkpoint: Some(previous.clone()),
+            previous_session: None,
+            previous_handled: false,
+            sessions: vec![],
+            crash_loop: false,
+            recovered_launch: false,
+        };
+        let next = |inner: &mut Inner, is_due| RecoveryState::next_checkpoint(inner, &playback, is_due, false);
+        assert_eq!(next(&mut inner, true), None, "the previous one stays");
+        // The operator takes it down while the offer to resume is on the screen.
+        (inner.overlays, inner.overlays_dirty) = (vec![], true);
+        let written = next(&mut inner, false).unwrap();
+        assert_eq!(written, PlayoutCheckpoint { overlays: vec![], ..previous });
+        assert_eq!(next(&mut inner, false), None);
+        // Handled: a checkpoint of this session, with what is up.
+        inner.previous_handled = true;
+        (inner.overlays, inner.overlays_dirty) = (vec![overlay(38)], true);
+        let written = next(&mut inner, false).unwrap();
+        assert_eq!((written.session_id.as_str(), written.on_air, written.overlays), ("now", None, vec![overlay(38)]));
+        assert_eq!(next(&mut inner, false), None);
+        assert_eq!(next(&mut inner, true).unwrap().overlays, [overlay(38)]);
     }
 
     #[test]

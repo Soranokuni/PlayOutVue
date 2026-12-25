@@ -16,6 +16,9 @@
 //! | 33    | On-demand crawl      | CG template     | User-toggled, live UPDATE  |
 //! | 34    | TP (product placement) badge | Image   | Per item                   |
 //! | 35    | Station ID (reserved for future animated ID sting; currently same image as 30) | reserved | — |
+//! | 36    | Graphics bar: lower third, next up | CG template `playout/overlay` | Taken and lowered by the operator; STOP lowers it |
+//! | 37    | Graphics bar: breaking news | the same | the same |
+//! | 38    | Graphics bar: corner (show, clock, tag) | the same | the same |
 
 #![allow(dead_code)]
 
@@ -100,6 +103,12 @@ pub enum CasparLayer {
     Tp,
     /// Layer 35 — Station ID (reserved for future animated ID sting).
     StationId,
+    /// Layer 36 — Graphics bar: titles low in the picture.
+    Titles,
+    /// Layer 37 — Graphics bar: breaking news.
+    Breaking,
+    /// Layer 38 — Graphics bar: what stands in the corner.
+    Corner,
 }
 
 impl CasparLayer {
@@ -114,6 +123,9 @@ impl CasparLayer {
             CasparLayer::Crawl => 33,
             CasparLayer::Tp => 34,
             CasparLayer::StationId => 35,
+            CasparLayer::Titles => 36,
+            CasparLayer::Breaking => 37,
+            CasparLayer::Corner => 38,
         }
     }
 
@@ -133,6 +145,20 @@ impl CasparLayer {
             33 => CasparLayer::Crawl,
             34 => CasparLayer::Tp,
             35 => CasparLayer::StationId,
+            36 => CasparLayer::Titles,
+            37 => CasparLayer::Breaking,
+            38 => CasparLayer::Corner,
+            _ => return None,
+        })
+    }
+
+    /// The layer of a kind of the graphics bank. `None` for what the bar does not take: the logo,
+    /// the station ID and the crawl. The window reads the same list from `src/lib/graphicLayers.json`.
+    pub fn of_graphic(kind: &str) -> Option<CasparLayer> {
+        Some(match kind {
+            "lower_third" | "next_up" => CasparLayer::Titles,
+            "breaking" => CasparLayer::Breaking,
+            "overlay" | "clock" | "countdown" | "tag" | "scene" => CasparLayer::Corner,
             _ => return None,
         })
     }
@@ -151,7 +177,10 @@ impl CasparLayer {
 
     /// Whether this layer is a CG template producer (`CG <ch>-<layer> ADD/PLAY/UPDATE/STOP`).
     pub const fn is_cg_template(self) -> bool {
-        matches!(self, CasparLayer::Explanation | CasparLayer::Crawl)
+        matches!(
+            self,
+            CasparLayer::Explanation | CasparLayer::Crawl | CasparLayer::Titles | CasparLayer::Breaking | CasparLayer::Corner
+        )
     }
 
     /// `MIXER FILL`/`OPACITY` is allowed on image layers but NEVER on CG template
@@ -162,7 +191,7 @@ impl CasparLayer {
 }
 
 /// All registered layers in ascending order — used by validation/clear sweeps.
-pub const ALL_LAYERS: [CasparLayer; 8] = [
+pub const ALL_LAYERS: [CasparLayer; 11] = [
     CasparLayer::Video,
     CasparLayer::Live,
     CasparLayer::StationLogo,
@@ -171,6 +200,9 @@ pub const ALL_LAYERS: [CasparLayer; 8] = [
     CasparLayer::Crawl,
     CasparLayer::Tp,
     CasparLayer::StationId,
+    CasparLayer::Titles,
+    CasparLayer::Breaking,
+    CasparLayer::Corner,
 ];
 
 /// Per-item compliance layers cleared between items.
@@ -194,6 +226,9 @@ mod tests {
         assert_eq!(CasparLayer::Crawl.layer(), 33);
         assert_eq!(CasparLayer::Tp.layer(), 34);
         assert_eq!(CasparLayer::StationId.layer(), 35);
+        assert_eq!(CasparLayer::Titles.layer(), 36);
+        assert_eq!(CasparLayer::Breaking.layer(), 37);
+        assert_eq!(CasparLayer::Corner.layer(), 38);
     }
 
     #[test]
@@ -212,11 +247,24 @@ mod tests {
                     CasparLayer::Crawl => "crawl",
                     CasparLayer::Tp => "tp",
                     CasparLayer::StationId => "stationId",
+                    CasparLayer::Titles => "titles",
+                    CasparLayer::Breaking => "breaking",
+                    CasparLayer::Corner => "corner",
                 };
                 (name.to_string(), layer.layer())
             })
             .collect();
         assert_eq!(shared, mine);
+    }
+
+    #[test]
+    fn the_window_puts_every_kind_of_graphic_on_the_same_layer() {
+        let shared: std::collections::BTreeMap<String, u16> =
+            serde_json::from_str(include_str!("../../src/lib/graphicLayers.json")).unwrap();
+        for kind in crate::graphics::KINDS {
+            assert_eq!(CasparLayer::of_graphic(kind).map(CasparLayer::layer), shared.get(kind).copied(), "{kind}");
+        }
+        assert_eq!(shared.len(), 8);
     }
 
     #[test]

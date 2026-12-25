@@ -40,6 +40,8 @@ const engine = {
     refuse: null as null | RegExp,
     bootInfo: null as any,
     checkpoint: null as any,
+    /** What Rust was asked about the graphics of the bar. */
+    bar: [] as unknown[],
 };
 let aether: typeof import('../caspar');
 
@@ -215,6 +217,11 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
             if (args.cmd === 'CLEAR 1-10') engine.foreground = '';
             return '202 OK';
         }
+        case 'graphics_reconcile':
+        case 'graphics_all_down':
+            engine.bar.push([cmd, args]);
+            // Without an answer: nothing else may wait for it.
+            return new Promise(() => {});
         case 'graphics_logo_image':
             engine.log.push(`PICTURE ${args.image}`);
             if (engine.noPicture) throw { code: 'deploy_failed', detail: 'no' };
@@ -300,7 +307,7 @@ beforeEach(async () => {
     vi.spyOn(console, 'info').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     Object.assign(engine, { refuse: null, noPicture: false,
-        mode: 'fork', files: 'new', layers: new Map(), foreground: '', waiting: [], lines: new Map(), log: [], screens: [], fail: [], slow: false, missed: [], down: false, hang: null, late: null, hook: null, bootInfo: null, checkpoint: null,
+        mode: 'fork', files: 'new', layers: new Map(), foreground: '', waiting: [], lines: new Map(), log: [], screens: [], fail: [], slow: false, missed: [], down: false, hang: null, late: null, hook: null, bootInfo: null, checkpoint: null, bar: [],
     });
 });
 afterEach(() => {
@@ -1352,5 +1359,46 @@ describe('the crawl', () => {
         await aether.toggleCrawlTicker();
         await pass(3000);
         expect(engine.layers.has(33)).toBe(true);
+    });
+});
+
+describe('the graphics of the bar, which Rust keeps', () => {
+    const DOWN = ['graphics_all_down', { stop: true }];
+    const CHECK = ['graphics_reconcile', {}];
+
+    it('are checked once at every connect and after a deploy', async () => {
+        await start();
+        expect(engine.bar.splice(0)).toEqual([CHECK]);
+        listeners.get('caspar://template-deployed')!({ payload: {} });
+        await pass(1000);
+        expect(engine.bar).toEqual([CHECK]);
+    });
+
+    it.each(['fork', 'stock'] as const)('stay as they are when rows change, and come down with STOP: %s mode', async (mode) => {
+        engine.mode = mode;
+        await start();
+        engine.bar = [];
+        clean();
+        await take('a');
+        if (mode === 'fork') cut().tell();
+        await pass();
+        await take('d');
+        await aether.casparPlayoutService.clearCompliance?.();
+        const reloaded = aether.casparPlayoutService.reloadComplianceTemplate?.();
+        await pass(1000);
+        await reloaded;
+        expect(engine.bar).toEqual([]);
+        await stop();
+        expect(engine.bar).toEqual([DOWN]);
+        // No command and no line of a row names their layers.
+        const all = JSON.stringify([sent(), [...engine.lines.values()]]);
+        expect(all).toContain('32');
+        expect(all).not.toMatch(/\b1?-?3[678]\b/);
+    });
+
+    it('are forgotten with a STOP while the engine is away', async () => {
+        await start({ connect: false });
+        await stop();
+        expect(engine.bar).toEqual([DOWN]);
     });
 });

@@ -74,6 +74,22 @@ In the engine a page stays unpainted (`html.waiting`) until its first data. Told
 play without data it can read, it shows after 1 s the logo of the last deploy and
 nothing else: a badge that nobody sent must not go on air.
 
+## The page of the graphics bar
+
+`playout/overlay.html` (layers 36 to 38) is built by the same script from
+`templates-src/overlay/`, and shares only the fonts with the pages here.
+
+- `looks.js` is the four looks and every rule for the texts: sizes, how far a long
+  text shrinks, colours, places. The bar imports the same file for its pictures
+  (`src/lib/graphicsAir.ts`), so there is no second copy to keep in step.
+- `page.js` is the contract with the engine and the movement. The page is empty
+  until it has data that it can read, so it needs no `html.waiting`.
+- `look` in the data carries the few keys of the look on air that say where the
+  rating badge and the logo are. No graphic may cover them, with any value that
+  the Studio allows: `tests/graphics/overlay.graphics.test.ts` proves it. A new
+  control that moves or enlarges the badge has to go in `overlayStrips`, in
+  `LOOK_KEYS` of `src-tauri/src/graphics/air.rs`, and in that test.
+
 ## Before moving code
 
 **The order is the file.** The lists in `TARGETS` are cascade order and

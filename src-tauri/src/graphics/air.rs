@@ -1,0 +1,531 @@
+//! The graphics of the bar on air: layers 36 to 38, one graphic on each.
+//!
+//! What is up is kept here and in the recovery checkpoint, with the data that were sent, so it
+//! comes back after a restart also without the bank. One order at a time: a take, a down and the
+//! check after a connect wait for each other. No other layer is ever named here.
+
+use super::bank::{now_ms, GraphicContent, OnAirEntry};
+use crate::amcp::{cg_add_cmd, cg_stop_cmd, cg_update_cmd, clear_layer_cmd, AmcpClient, AmcpResponse};
+use crate::caspar_layers::{CasparLayer, PROGRAM_CHANNEL};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::future::Future;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager, Runtime};
+
+/// The payload is the whole list of what is on air.
+const AIR_EVENT: &str = "graphics://air";
+const TEMPLATE: &str = "playout/overlay";
+const LAYERS: [u16; 3] = [CasparLayer::Titles.layer(), CasparLayer::Breaking.layer(), CasparLayer::Corner.layer()];
+/// A graphic leaves in 0.4 s; after this its page goes too.
+const LEAVE_TIME: Duration = Duration::from_millis(600);
+/// The page makes a long text fit. This only keeps the command short.
+const MAX_TEXT_CHARS: usize = 300;
+const MAX_REQUESTER_CHARS: usize = 60;
+/// What `overlay.html` needs of the look on air, to stay clear of the rating badge and the logo.
+const LOOK_KEYS: [&str; 6] = ["anchorPosition", "topOffsetPx", "badgeSizePx", "textOffsetYPx", "logoTopPx", "logoSize"];
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AirGraphic {
+    pub layer: u16,
+    pub id: String,
+    pub version: i64,
+    pub kind: String,
+    pub name: String,
+    pub title: String,
+    /// UTC, in milliseconds.
+    pub since: i64,
+    pub requested_by: String,
+}
+
+/// A graphic with the data its page got. This is what the checkpoint keeps.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Shown {
+    #[serde(flatten)]
+    pub graphic: AirGraphic,
+    pub data: Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Taken {
+    pub graphic: AirGraphic,
+    /// What it took the place of. Not the same version of itself.
+    pub replaced: Option<AirGraphic>,
+}
+
+/// What the graphics need from outside. The tests have an engine of their own.
+pub(super) trait Station: Clone + Send + Sync + 'static {
+    fn send(&self, cmd: String) -> impl Future<Output = Result<AmcpResponse, String>> + Send;
+    fn content(&self, id: String, version: Option<i64>) -> impl Future<Output = Result<GraphicContent, String>> + Send;
+    fn look(&self) -> impl Future<Output = Option<Value>> + Send;
+    /// Does not wait, and a failure stops nothing.
+    fn log(&self, entry: OnAirEntry);
+    /// `kept` goes to the checkpoint, `on_air` to the screens.
+    fn changed(&self, kept: Vec<Shown>, on_air: Vec<AirGraphic>);
+}
+
+#[derive(Default, Clone, PartialEq)]
+struct Slot {
+    up: Option<Shown>,
+    /// The engine has it. `false`: from before a restart, until the engine has been asked.
+    confirmed: bool,
+    /// The reply to a command was lost: the layer may have something else than `up`.
+    doubt: bool,
+    /// How many times a page was loaded. The clear after a down compares it.
+    loads: u64,
+}
+
+impl Slot {
+    fn on_air(&self) -> Option<&Shown> {
+        self.up.as_ref().filter(|_| self.confirmed)
+    }
+}
+
+enum Failure {
+    /// The engine did not answer, and the layer was not touched.
+    Unreachable(String),
+    /// The engine, or its template folder, said no. The layer is as it was.
+    Refused(String),
+    /// Nobody knows whether the command ran.
+    Lost(String),
+}
+
+impl Failure {
+    fn why(self) -> String {
+        match self {
+            Self::Refused(why) => why,
+            Self::Unreachable(why) | Self::Lost(why) => format!("CasparCG did not answer: {why}"),
+        }
+    }
+}
+
+/// What a layer has, from the answer to `INFO`.
+#[derive(Debug, PartialEq)]
+enum Found {
+    Empty,
+    Ours,
+    Other,
+    Unknown,
+}
+
+#[derive(Default)]
+struct Inner {
+    turn: tokio::sync::Mutex<()>,
+    slots: parking_lot::Mutex<[Slot; 3]>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Air(Arc<Inner>);
+
+impl Air {
+    /// `left` is what the last session had on air.
+    pub fn new(left: Vec<Shown>) -> Self {
+        let air = Self::default();
+        for shown in left {
+            if let Some(i) = LAYERS.iter().position(|layer| *layer == shown.graphic.layer) {
+                air.0.slots.lock()[i].up = Some(shown);
+            }
+        }
+        air
+    }
+
+    pub fn on_air(&self) -> Vec<AirGraphic> {
+        self.0.slots.lock().iter().filter_map(|slot| slot.on_air()).map(|shown| shown.graphic.clone()).collect()
+    }
+
+    fn slot(&self, layer: u16) -> Slot {
+        LAYERS.iter().position(|l| *l == layer).map(|i| self.0.slots.lock()[i].clone()).unwrap_or_default()
+    }
+
+    /// Only with the turn.
+    fn set<S: Station>(&self, station: &S, layer: u16, slot: Slot) {
+        let Some(i) = LAYERS.iter().position(|l| *l == layer) else { return };
+        let (before, kept) = {
+            let mut slots = self.0.slots.lock();
+            let before = std::mem::replace(&mut slots[i], slot.clone());
+            (before, slots.iter().filter_map(|slot| slot.up.clone()).collect())
+        };
+        if before.up != slot.up || before.confirmed != slot.confirmed {
+            station.changed(kept, self.on_air());
+        }
+    }
+
+    pub async fn take<S: Station>(&self, station: &S, id: String, version: Option<i64>, requested_by: &str) -> Result<Taken, String> {
+        // First of all: what is pressed after this, a STOP too, comes after it.
+        let _turn = self.0.turn.lock().await;
+        let content = station.content(id, version).await?;
+        let name = &content.graphic.name;
+        if content.graphic.deleted_at.is_some() {
+            return Err(format!("{name} has been deleted."));
+        }
+        let Some(layer) = CasparLayer::of_graphic(&content.graphic.kind).map(CasparLayer::layer) else {
+            return Err(format!("{name} is not a graphic of the bar."));
+        };
+        let data = data_for(&content, station.look().await.as_ref())?;
+        let slot = self.slot(layer);
+        let before = slot.on_air().map(|shown| shown.graphic.clone());
+        let is_page_there = !slot.doubt && before.as_ref().is_some_and(|g| g.kind == content.graphic.kind);
+
+        let mut loads = slot.loads;
+        let mut sent = Err(Failure::Refused(String::new()));
+        if is_page_there {
+            sent = order(station, cg_update_cmd(PROGRAM_CHANNEL, layer, 1, &data.to_string())).await;
+        }
+        // No page of ours, or one that went away.
+        if let Err(Failure::Refused(_)) = sent {
+            sent = add(station, layer, &data).await;
+            loads += 1;
+        }
+        if let Err(failure) = sent {
+            if matches!(failure, Failure::Lost(_)) {
+                self.set(station, layer, Slot { doubt: true, ..slot });
+            }
+            return Err(failure.why());
+        }
+
+        let is_same = before.as_ref().is_some_and(|g| g.id == content.graphic.id && g.version == content.content.version);
+        let graphic = match &before {
+            Some(same) if is_same => same.clone(),
+            _ => AirGraphic {
+                layer,
+                id: content.graphic.id.clone(),
+                version: content.content.version,
+                kind: content.graphic.kind.clone(),
+                name: name.clone(),
+                title: data["title"].as_str().unwrap_or_default().to_string(),
+                since: now_ms(),
+                requested_by: plain(requested_by, MAX_REQUESTER_CHARS),
+            },
+        };
+        self.set(station, layer, Slot { up: Some(Shown { graphic: graphic.clone(), data }), confirmed: true, doubt: false, loads });
+        if !is_same {
+            log(station, &graphic, if before.is_some() { "replace" } else { "take" }, &graphic.requested_by);
+        }
+        Ok(Taken { graphic, replaced: before.filter(|_| !is_same) })
+    }
+
+    pub async fn down<S: Station>(&self, station: &S, layer: u16) -> Result<Option<AirGraphic>, String> {
+        if !LAYERS.contains(&layer) {
+            return Err(format!("Layer {layer} has no graphic of the bar."));
+        }
+        let _turn = self.0.turn.lock().await;
+        self.lower(station, layer, false).await
+    }
+
+    /// Every layer is tried, also after one that fails. With `is_stop` nothing comes back later,
+    /// even if the engine is away now: the operator pressed STOP.
+    pub async fn all_down<S: Station>(&self, station: &S, is_stop: bool) -> Result<Vec<AirGraphic>, String> {
+        let _turn = self.0.turn.lock().await;
+        let mut down = Vec::new();
+        let mut failed = None;
+        for layer in LAYERS {
+            match self.lower(station, layer, is_stop).await {
+                Ok(graphic) => down.extend(graphic),
+                Err(why) => failed = Some(why),
+            }
+        }
+        failed.map_or(Ok(down), Err)
+    }
+
+    /// Only with the turn.
+    async fn lower<S: Station>(&self, station: &S, layer: u16, is_stop: bool) -> Result<Option<AirGraphic>, String> {
+        let slot = self.slot(layer);
+        if slot.up.is_none() && !slot.doubt {
+            return Ok(None);
+        }
+        // A refusal means that there is nothing on the layer.
+        let lost = match order(station, cg_stop_cmd(PROGRAM_CHANNEL, layer, 1)).await {
+            Ok(()) | Err(Failure::Refused(_)) => None,
+            Err(failure) => Some(failure.why()),
+        };
+        if let Some(why) = lost.as_ref().filter(|_| !is_stop) {
+            self.set(station, layer, Slot { doubt: true, ..slot });
+            return Err(why.clone());
+        }
+        let graphic = slot.on_air().map(|shown| shown.graphic.clone());
+        self.set(station, layer, Slot { up: None, confirmed: false, doubt: lost.is_some(), loads: slot.loads });
+        if let Some(graphic) = &graphic {
+            log(station, graphic, "down", "operator");
+        }
+        self.clear_later(station, layer, slot.loads);
+        Ok(graphic)
+    }
+
+    /// Takes the page away when the graphic has left, unless another one came meanwhile.
+    fn clear_later<S: Station>(&self, station: &S, layer: u16, loads: u64) {
+        let (air, station) = (self.clone(), station.clone());
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(LEAVE_TIME).await;
+            let _turn = air.0.turn.lock().await;
+            if air.slot(layer).loads == loads {
+                air.clear(&station, layer).await;
+            }
+        });
+    }
+
+    /// Only with the turn, and for a layer with nothing up.
+    async fn clear<S: Station>(&self, station: &S, layer: u16) {
+        match order(station, clear_layer_cmd(PROGRAM_CHANNEL, layer)).await {
+            Ok(()) | Err(Failure::Refused(_)) => self.set(station, layer, Slot { doubt: false, ..self.slot(layer) }),
+            Err(failure) => log::warn!("[Graphics] layer {layer} was not cleared: {}", failure.why()),
+        }
+    }
+
+    /// After a connect and after a deploy: makes the engine and this record agree. An engine that
+    /// started again gets what was up; one that kept running has it, and gets nothing.
+    pub async fn reconcile<S: Station>(&self, station: &S) {
+        let _turn = self.0.turn.lock().await;
+        let look = station.look().await;
+        for layer in LAYERS {
+            let found = match station.send(format!("INFO {PROGRAM_CHANNEL}-{layer}")).await {
+                Ok(reply) if reply.is_ok() => find_on_layer(&reply.body, layer),
+                Ok(reply) if reply.code == 404 => Found::Empty,
+                _ => Found::Unknown,
+            };
+            let slot = self.slot(layer);
+            let Some(up) = slot.up.clone() else {
+                match found {
+                    // Of a take whose reply was lost, or from before a STOP. No screen shows it.
+                    Found::Ours => self.clear(station, layer).await,
+                    Found::Empty | Found::Other => self.set(station, layer, Slot { doubt: false, ..slot }),
+                    Found::Unknown => {}
+                }
+                continue;
+            };
+            let mut data = up.data.clone();
+            data["look"] = look_for(look.as_ref());
+            let now = Shown { data, ..up.clone() };
+            match found {
+                Found::Unknown => {}
+                Found::Ours if !slot.doubt => {
+                    // The badge may have moved to where the graphic is.
+                    let moved = now.data != up.data
+                        && order(station, cg_update_cmd(PROGRAM_CHANNEL, layer, 1, &now.data.to_string())).await.is_ok();
+                    self.set(station, layer, Slot { up: Some(if moved { now } else { up }), confirmed: true, ..slot });
+                }
+                Found::Ours | Found::Empty => {
+                    let next = match add(station, layer, &now.data).await {
+                        Ok(()) => Slot { up: Some(now), confirmed: true, doubt: false, loads: slot.loads + 1 },
+                        Err(Failure::Unreachable(_)) => Slot { confirmed: false, ..slot },
+                        Err(Failure::Lost(_)) => Slot { confirmed: false, doubt: true, ..slot },
+                        Err(Failure::Refused(why)) => {
+                            log::warn!("[Graphics] '{}' did not come back on layer {layer}: {why}", up.graphic.name);
+                            Slot { up: None, confirmed: false, ..slot }
+                        }
+                    };
+                    self.set(station, layer, next);
+                }
+                Found::Other => {
+                    log::warn!("[Graphics] layer {layer} has something that Aether did not put there; '{}' is not on air", up.graphic.name);
+                    self.set(station, layer, Slot { up: None, confirmed: false, doubt: false, loads: slot.loads });
+                }
+            }
+        }
+    }
+}
+
+fn log<S: Station>(station: &S, graphic: &AirGraphic, action: &str, requested_by: &str) {
+    station.log(OnAirEntry {
+        at: now_ms(),
+        graphic_id: graphic.id.clone(),
+        version: Some(graphic.version),
+        layer: graphic.layer.into(),
+        action: action.to_string(),
+        requested_by: requested_by.to_string(),
+        approved_by: None,
+    });
+}
+
+async fn order<S: Station>(station: &S, cmd: String) -> Result<(), Failure> {
+    match station.send(cmd).await {
+        Ok(reply) if reply.is_ok() => Ok(()),
+        Ok(reply) if reply.code == 404 => Err(Failure::Refused(format!(
+            "CasparCG did not find the graphics page {TEMPLATE}. Press «Deploy templates» in the Settings and try again."
+        ))),
+        Ok(reply) => Err(Failure::Refused(format!("CasparCG refused the graphic (code {}).", reply.code))),
+        Err(why) => Err(Failure::Lost(why)),
+    }
+}
+
+/// Loads the page with its data. Older files in the template folder stop it before anything is sent.
+async fn add<S: Station>(station: &S, layer: u16, data: &Value) -> Result<(), Failure> {
+    let paths = station.send("INFO PATHS".into()).await.map_err(Failure::Unreachable)?;
+    if let Some(problem) = crate::caspar_config::engine_page_problem(&paths.body, &crate::caspar_config::OVERLAY).await {
+        return Err(Failure::Refused(format!(
+            "The template folder of CasparCG does not have the page of these graphics ({problem}). Press «Deploy templates» in the Settings and try again."
+        )));
+    }
+    order(station, cg_add_cmd(PROGRAM_CHANNEL, layer, 1, TEMPLATE, true, &data.to_string())).await
+}
+
+/// What `INFO` says about one layer. CasparCG 2.5 answers with the whole channel, whatever layer
+/// was asked; `layerAnswer` in `graphicsLayers.ts` makes the same cut.
+fn find_on_layer(info: &str, layer: u16) -> Found {
+    fn inside<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+        let start = text.find(&format!("<{tag}>"))? + tag.len() + 2;
+        let len = text[start..].find(&format!("</{tag}>"))?;
+        Some(&text[start..start + len])
+    }
+    let text = info.to_ascii_lowercase();
+    let own = if text.contains("<channel>") {
+        match inside(&text, &format!("layer_{layer}")).and_then(|own| inside(own, "foreground")) {
+            Some(own) => own,
+            // A cleared layer has no part of its own.
+            None => return Found::Empty,
+        }
+    } else {
+        inside(&text, "foreground").unwrap_or(&text)
+    };
+    if own.contains("<producer/>") {
+        return Found::Empty;
+    }
+    let Some(producer) = inside(own, "producer").map(str::trim) else { return Found::Unknown };
+    if producer.is_empty() || producer.contains("empty") {
+        return Found::Empty;
+    }
+    let path = own.replace("%5c", "/").replace("%2f", "/").replace('\\', "/");
+    if producer.contains("html") && path.contains(&format!("{TEMPLATE}.html")) {
+        Found::Ours
+    } else {
+        Found::Other
+    }
+}
+
+/// One line, without the control characters that no command may have.
+fn plain(text: &str, max: usize) -> String {
+    let text = text.replace(char::is_control, " ");
+    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(max).collect()
+}
+
+/// The data of `overlay.html`.
+fn data_for(content: &GraphicContent, look: Option<&Value>) -> Result<Value, String> {
+    let text = |from: &Value, key: &str| plain(from[key].as_str().unwrap_or_default(), MAX_TEXT_CHARS);
+    let (title, subtitle) = (text(&content.data, "title"), text(&content.data, "subtitle"));
+    if title.is_empty() && subtitle.is_empty() {
+        return Err(format!("{} has no text to show.", content.graphic.name));
+    }
+    Ok(json!({
+        "kind": content.graphic.kind,
+        "title": title,
+        "subtitle": subtitle,
+        "color": text(&content.style, "color"),
+        "version": content.content.version,
+        "look": look_for(look),
+    }))
+}
+
+fn look_for(look: Option<&Value>) -> Value {
+    let look = look.unwrap_or(&Value::Null);
+    let older = |key| match key {
+        "anchorPosition" => &look["anchor"],
+        "badgeSizePx" => &look["ratingSize"],
+        _ => &Value::Null,
+    };
+    LOOK_KEYS
+        .iter()
+        .map(|key| (key.to_string(), if look[*key].is_null() { older(*key) } else { &look[*key] }))
+        .filter(|(_, value)| value.is_number() || value.as_str().is_some_and(|text| text.len() <= 20 && !text.contains(char::is_control)))
+        .map(|(key, value)| (key, value.clone()))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
+impl<R: Runtime> Station for AppHandle<R> {
+    async fn send(&self, cmd: String) -> Result<AmcpResponse, String> {
+        let client = self.state::<AmcpClient>().inner().clone();
+        client.send(&cmd).await
+    }
+
+    async fn content(&self, id: String, version: Option<i64>) -> Result<GraphicContent, String> {
+        super::run(self, move |bank| bank.get(&id, version)).await
+    }
+
+    async fn look(&self) -> Option<Value> {
+        let app = self.clone();
+        tauri::async_runtime::spawn_blocking(move || crate::studio_server::load_saved_default_preset(&app)).await.ok().flatten()
+    }
+
+    fn log(&self, entry: OnAirEntry) {
+        let app = self.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(why) = super::run(&app, move |bank| bank.log_onair(&entry)).await {
+                log::warn!("[Graphics] what went on air is not in the log of the bank: {why}");
+            }
+        });
+    }
+
+    fn changed(&self, kept: Vec<Shown>, on_air: Vec<AirGraphic>) {
+        if let Some(recovery) = self.try_state::<crate::recovery::RecoveryState>() {
+            recovery.set_overlays(kept);
+        }
+        if let Err(e) = self.emit(AIR_EVENT, on_air) {
+            log::warn!("[Graphics] the change on air was not announced: {e}");
+        }
+    }
+}
+
+fn air<R: Runtime>(app: &AppHandle<R>) -> &'static Air {
+    static AIR: OnceLock<Air> = OnceLock::new();
+    AIR.get_or_init(|| Air::new(app.try_state::<crate::recovery::RecoveryState>().map(|r| r.overlays()).unwrap_or_default()))
+}
+
+/// Without a `version`, the current one.
+#[tauri::command]
+pub async fn graphics_take<R: Runtime>(app: AppHandle<R>, id: String, version: Option<i64>, requested_by: String) -> Result<Taken, String> {
+    air(&app).take(&app, id, version, &requested_by).await
+}
+
+/// Returns what came down, if there was anything.
+#[tauri::command]
+pub async fn graphics_down<R: Runtime>(app: AppHandle<R>, layer: u16) -> Result<Option<AirGraphic>, String> {
+    air(&app).down(&app, layer).await
+}
+
+/// `stop`: the operator pressed STOP (`Air::all_down`).
+#[tauri::command]
+pub async fn graphics_all_down<R: Runtime>(app: AppHandle<R>, stop: Option<bool>) -> Result<Vec<AirGraphic>, String> {
+    air(&app).all_down(&app, stop.unwrap_or(false)).await
+}
+
+#[tauri::command]
+pub async fn graphics_on_air<R: Runtime>(app: AppHandle<R>) -> Result<Vec<AirGraphic>, String> {
+    Ok(air(&app).on_air())
+}
+
+/// For `services/caspar.ts`, after every connect and deploy.
+#[tauri::command]
+pub async fn graphics_reconcile<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    air(&app).reconcile(&app).await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod info_tests {
+    use super::{find_on_layer, Found};
+
+    #[test]
+    fn one_layer_is_read_out_of_the_whole_channel() {
+        let layer = |n: u16, foreground: &str| format!("<layer_{n}><background><producer>html</producer></background><foreground>{foreground}</foreground></layer_{n}>");
+        let page = |path: &str| format!("<file><path>{path}</path></file><paused>false</paused><producer>html</producer>");
+        let channel = format!(
+            "201 INFO OK\r\n<?xml version=\"1.0\"?>\n<channel><stage><layer>{}{}{}<layer_38><event><seq>2</seq></event></layer_38></layer></stage></channel>",
+            layer(32, &page("file://C:/t/playout/advisory.html")),
+            layer(36, &page("file://C:/t/playout/overlay.html")),
+            layer(37, "<producer>empty</producer>"),
+        );
+        assert_eq!(find_on_layer(&channel, 32), Found::Other);
+        assert_eq!(find_on_layer(&channel, 36), Found::Ours);
+        for empty in [37, 38, 3, 6] {
+            assert_eq!(find_on_layer(&channel, empty), Found::Empty, "{empty}");
+        }
+        // An answer about one layer only.
+        assert_eq!(find_on_layer(&page("C:\\t\\Playout%5cOverlay.html"), 36), Found::Ours);
+        assert_eq!(find_on_layer("<foreground><producer><type>empty-producer</type></producer></foreground>", 36), Found::Empty);
+        assert_eq!(find_on_layer("<producer/>", 36), Found::Empty);
+        assert_eq!(find_on_layer("<producer>image</producer>", 36), Found::Other);
+        assert_eq!(find_on_layer("201 INFO OK", 36), Found::Unknown);
+    }
+}

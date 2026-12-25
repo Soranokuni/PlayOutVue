@@ -204,3 +204,25 @@ export function pixelDifference(a, b) {
   }
   return { pixels, most }
 }
+
+/** How many pixels both pictures paint: an alpha of `least` of 255 or more counts. */
+export function paintedByBoth(a, b, least = 8) {
+  const [x, y] = [pixelsOf(a), pixelsOf(b)]
+  if (x.size !== 4 || y.size !== 4 || x.out.length !== y.out.length) throw new Error('Pictures of two sizes, or without transparency')
+  let pixels = 0
+  for (let i = 3; i < x.out.length; i += 4) if (x.out[i] >= least && y.out[i] >= least) pixels++
+  return pixels
+}
+
+/** The rows and columns a picture paints, as [left, top, right, bottom]. `null` for an empty one. */
+export function paintedBox(png, width = 1920, least = 8) {
+  const { out, size } = pixelsOf(png)
+  if (size !== 4) throw new Error('A picture without transparency')
+  let box = null
+  for (let i = 3; i < out.length; i += 4) {
+    if (out[i] < least) continue
+    const [px, py] = [((i - 3) / 4) % width, Math.floor((i - 3) / 4 / width)]
+    box = box ? [Math.min(box[0], px), box[1], Math.max(box[2], px + 1), py + 1] : [px, py, px + 1, py + 1]
+  }
+  return box
+}
