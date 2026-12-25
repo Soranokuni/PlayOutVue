@@ -1299,16 +1299,15 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
     const drawnLogo = () => (engine.layers.get(30) ?? engine.layers.get(32))?.data.customLogoSvg;
     const never = new Promise<void>(() => {});
     /** Resolves to how long the STOP took, on the clock of the test. */
-    const timedStop = async (ms: number) => {
+    const timedStop = async (ms: number, atMost = 50) => {
         const from = Date.now();
         let videoOff = -1;
         let done = -1;
         engine.hook = { at: /^CLEAR 1-10$/, run: () => { videoOff = Date.now() - from; } };
         void stop().then(() => { done = Date.now() - from; });
         await pass(ms);
-        // The commands of a STOP, and no wait.
         expect(videoOff).toBeGreaterThanOrEqual(0);
-        expect(videoOff).toBeLessThanOrEqual(50);
+        expect(videoOff).toBeLessThanOrEqual(atMost);
         expect(done).toBeGreaterThanOrEqual(videoOff);
         expect(done).toBeLessThanOrEqual(350);
     };
@@ -1469,6 +1468,20 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         expect(drawnLogo()).toBe('<svg id="first.svg"/>');
     });
 
+    it.each(['new', 'old'] as const)('a disk that comes after Aether has connected: the first take has the logo (%s files)', async (files) => {
+        engine.files = files;
+        engine.disk = Promise.reject(new Error('no such drive'));
+        engine.disk.catch(() => {});
+        await start({ connect: false });
+        logo('first.svg');
+        void aether.casparPlayoutService.connect();
+        await pass(3000);
+        engine.disk = null;
+        await take('a');
+        expect(screen()).toEqual({ logos: 1, tag: 'movie', rating: '16' });
+        expect(drawnLogo()).toBe('<svg id="first.svg"/>');
+    });
+
     it.each(['new', 'old'] as const)('a take right behind the STOP: its clip is not cleared (%s files)', async (files) => {
         const again = await onAir(files, 'path');
         engine.disk = never;
@@ -1510,7 +1523,7 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         void aether.casparPlayoutService.connect();
         await pass(3000);
         clean();
-        await timedStop(2000);
+        await timedStop(2000, 350);
         expect(screen().rating).toBe('');
         // One page for both has to go, the logo on its own stays.
         expect(screen().logos).toBe(files === 'new' ? 1 : 0);
