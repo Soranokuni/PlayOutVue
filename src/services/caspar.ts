@@ -3277,13 +3277,24 @@ async function clearBadge(): Promise<void> {
 const staysLogoAtStop = () => getSettingsSnapshot().cg?.stationIdEnabled !== false
     && (graphicsMode === 'split' || usesOwnTemplate());
 
-/** STOP, first: the badge and its texts go at once. One page for everything is updated in `finishStopGraphics`. */
+/**
+ * STOP, first: the badge, its texts and the tag go at once. `finishStopGraphics` may
+ * never run: a take can overtake the STOP, or the connection can go away.
+ */
 async function takeBadgeOff(): Promise<void> {
     graphicsOrders += 1;
     lastAppliedComplianceItem = null;
-    if (graphicsMode === 'combined' && badgePage.loaded && staysLogoAtStop()) return;
-    forgetPage(badgePage);
-    await invoke('caspar_clear_layer', { channel: PROGRAM_CHANNEL, layer: badgePage.layer }).catch(() => {});
+    const staysLogo = staysLogoAtStop();
+    if (graphicsMode === 'split' || !badgePage.loaded || !staysLogo) {
+        forgetPage(badgePage);
+        await invoke('caspar_clear_layer', { channel: PROGRAM_CHANNEL, layer: badgePage.layer }).catch(() => {});
+    }
+    if (!staysLogo) return;
+    const settings = getSettingsSnapshot() as any;
+    const data = buildAdvisoryCgData(idleStationIdItem(), settings, await advisorySvgCache.get(settings));
+    const loaded = pageDraws(graphicsMode, data, advisoryTemplateName(settings)).filter((draw) => pageOf(draw).loaded);
+    // One that does not take the update is cleared, and loaded again by the next draw.
+    await Promise.all(loaded.map((draw) => drawPage(draw, () => false)));
 }
 
 /**
@@ -3319,7 +3330,7 @@ async function isEngineIdle(): Promise<boolean> {
 /// is loaded" belonged to the engine that died, and trusting them made every
 /// later compliance apply a `CG UPDATE` into nothing -- station ID and
 /// advisories stayed off air until PlayOut was restarted.
-async function reconcileGraphicsLayers(freshEngine: boolean) {
+async function reconcileGraphicsLayers(freshEngine: boolean): Promise<{ isBadgeUnknown: boolean }> {
     const badge = await probeLayer(badgePage.layer);
     const logo = await probeLayer(logoPage.layer);
     // Pages that run are updated in place from now on (no reload, no blink),
@@ -3366,6 +3377,7 @@ async function reconcileGraphicsLayers(freshEngine: boolean) {
             }).catch((error: unknown) => console.warn('[CasparCG] Failed to restore the crawl', error));
         }
     }
+    return { isBadgeUnknown: badge.occupancy === 'unknown' && !isIdle };
 }
 
 /// Release the interrupted playback without touching the engine (nothing of
@@ -3492,10 +3504,11 @@ const performHandshake = async () => {
     const freshEngine = engineRestartSuspected || (engineLoss != null && lastOscTickAtMs <= engineLoss.lostAt);
     engineRestartSuspected = false;
     engineExitObserved = false;
-    await reconcileGraphicsLayers(freshEngine);
+    const { isBadgeUnknown } = await reconcileGraphicsLayers(freshEngine);
     await synchronizeOnAirState();
-    // What is on air was not one of our rows.
-    if (isGraphicsMissing()) await drawGraphics(itemForGraphics());
+    // What is on air was not one of our rows. A badge that may be there with it, and
+    // that the engine did not answer about, is not replaced by an empty page.
+    if (isGraphicsMissing() && (isCasparPlaying.value || !isBadgeUnknown)) await drawGraphics(itemForGraphics());
 };
 
 /// Schedule the post-reconnect crash-resume evaluation. A single timer per

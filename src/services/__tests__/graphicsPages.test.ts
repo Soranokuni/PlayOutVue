@@ -34,6 +34,8 @@ const engine = {
     /** `PLAY` is answered, but the clip has no frame yet. */
     slow: false,
     hook: null as null | { at: RegExp; run: () => void },
+    /** Commands that the engine refuses for as long as this is set. */
+    refuse: null as null | RegExp,
     bootInfo: null as any,
     checkpoint: null as any,
 };
@@ -158,6 +160,7 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
         case 'caspar_fork_item': {
             const { verb, item } = args;
             engine.log.push(`${verb.toUpperCase()} ${item.tag}`);
+            if (engine.refuse?.test(engine.log.at(-1)!)) return { code: 404, body: '404' };
             if (item.expect && item.expect !== engine.foreground) return { code: 409, body: '409' };
             if (verb === 'loadbg') engine.waiting = [item.tag, ...engine.waiting.slice(1)];
             else engine.waiting.push(item.tag);
@@ -186,6 +189,7 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
             return null;
         case 'caspar_send_command': {
             const info = /^INFO 1-(\d+)$/.exec(args.cmd);
+            if (engine.refuse?.test(args.cmd)) throw new Error('Error (code 500)');
             if (info) {
                 const page = engine.layers.get(Number(info[1]));
                 const producer = page ? (page.template === 'picture' ? 'image' : 'html') : 'empty';
@@ -237,7 +241,7 @@ const row = (id: string, rating = 'none', tag = 'none', extra: Record<string, un
     complianceRating: rating, content_type: tag, ...extra,
 }) as any;
 /** STOP with the logo on its own layer. The badge goes first; the page comes back when no row can draw on it any more. */
-const STOP_SPLIT = ['CLEAR 32', 'CLEAR 33', 'CLEAR 1-10', 'CLEAR 1-20', 'CLEAR 31', 'CLEAR 34', 'UPDATE 30 none', 'CLEAR 32', 'ADD 32 none'];
+const STOP_SPLIT = ['CLEAR 32', 'UPDATE 30 none', 'CLEAR 33', 'CLEAR 1-10', 'CLEAR 1-20', 'CLEAR 31', 'CLEAR 34', 'UPDATE 30 none', 'CLEAR 32', 'ADD 32 none'];
 const show = () => [row('a', '16', 'movie'), row('b', '12', 'news'), row('c', 'none', 'kids'), row('d', '18')];
 
 const pass = (ms = 200) => vi.advanceTimersByTimeAsync(ms);
@@ -281,7 +285,7 @@ beforeEach(async () => {
     setActivePinia(createPinia());
     vi.spyOn(console, 'info').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    Object.assign(engine, {
+    Object.assign(engine, { refuse: null,
         mode: 'fork', files: 'new', layers: new Map(), foreground: '', waiting: [], lines: new Map(), log: [], screens: [], fail: [], slow: false, missed: [], down: false, hang: null, late: null, hook: null, bootInfo: null, checkpoint: null,
     });
 });
@@ -788,7 +792,7 @@ describe('one page for everything', () => {
         await stop();
         await pass(2000);
         // The logo stays, now also with older files.
-        expect(sent()).toEqual(['QUEUE CLEAR', 'CLEAR 33', 'CLEAR 1-10', 'CLEAR 1-20', 'CLEAR 31', 'CLEAR 34', 'UPDATE 32 none with logo none']);
+        expect(sent()).toEqual(['QUEUE CLEAR', 'UPDATE 32 none with logo none', 'CLEAR 33', 'CLEAR 1-10', 'CLEAR 1-20', 'CLEAR 31', 'CLEAR 34', 'UPDATE 32 none with logo none']);
         expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
         expect(on(30)).toEqual(['picture']);
     });
@@ -862,7 +866,7 @@ describe('after an upgrade', () => {
         await pass(2000);
         const log = sent();
         expect(log.filter((line) => !/^CLEAR (33|1-)/.test(line))).toEqual([
-            'QUEUE CLEAR', 'CLEAR 31', 'CLEAR 34', 'UPDATE 32 none with logo none', 'ADD 30 none', 'CLEAR 32',
+            'QUEUE CLEAR', 'UPDATE 32 none with logo none', 'CLEAR 31', 'CLEAR 34', 'UPDATE 32 none with logo none', 'ADD 30 none', 'CLEAR 32',
             'CLEAR 31', 'CLEAR 34', 'UPDATE 30 none', 'CLEAR 32', 'ADD 32 none',
         ]);
         expect(log).toEqual(expect.arrayContaining(['CLEAR 33', 'CLEAR 1-10', 'CLEAR 1-20']));
@@ -1052,7 +1056,76 @@ describe('after an upgrade', () => {
     });
 });
 
+describe('a STOP that does not reach its end', () => {
+    it.each(['new', 'old'] as const)('a take overtakes it and its clip is refused: no badge and no tag stay (%s files)', async (files) => {
+        engine.files = files;
+        await start();
+        await take('a');
+        engine.refuse = /^LOADBG/;
+        let playing: Promise<unknown> = Promise.resolve();
+        engine.hook = { at: /^CLEAR 33$/, run: () => { playing = aether.casparPlayoutService.play(show(), 1).catch(() => {}); } };
+        await stop();
+        await pass(6000);
+        await playing;
+        expect(engine.foreground).toBe('');
+        expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
+    });
+
+    it.each(['new', 'old'] as const)('the connection goes away inside it: no badge after the next connect (%s files)', async (files) => {
+        engine.files = files;
+        await start();
+        await take('a');
+        engine.hook = { at: /^CLEAR 1-20$/, run: () => { engine.down = true; aether.isCasparConnected.value = false; } };
+        await stop().catch(() => {});
+        await pass(1000);
+        engine.down = false;
+        const connected = aether.casparPlayoutService.connect();
+        await pass(500);
+        await connected;
+        await pass(5000);
+        expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
+    });
+
+    it('a command that fails: the page of the badge is loaded again all the same', async () => {
+        await start();
+        await take('a');
+        engine.refuse = /^CLEAR 1-10/;
+        await stop().catch(() => {});
+        engine.refuse = null;
+        await pass(3000);
+        expect(on(30, 32)).toEqual(['playout/logo', 'playout/advisory']);
+        expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
+    });
+});
+
 describe('a restart', () => {
+    it.each([
+        ['a live row', '', /^INFO 1-32$/],
+        ['a clip that is not ours', 'foreign', /^INFO 1-32$/],
+        ['a live row, and layer 20 does not answer either', '', /^INFO 1-(32|20)$/],
+    ])('of Aether during %s, and the engine does not answer about 32: the badge stays', async (_name, foreground, refuse) => {
+        await start();
+        await take('a');
+        engine.foreground = foreground;
+        if (!foreground) engine.layers.set(20, { template: 'live', data: {}, old: false });
+        engine.bootInfo = { previousHandled: false, previousCheckpoint: { onAir: null, graphics: engine.checkpoint.graphics } };
+        engine.refuse = refuse;
+        clean();
+        await start();
+        expect(sent()).not.toContain('CLEAR 32');
+        expect(screen().rating).toBe('16');
+    });
+
+    it('of Aether during a clip that is not ours, with no page on 32: it is loaded', async () => {
+        await start();
+        await take('a');
+        await stop();
+        engine.foreground = 'foreign';
+        engine.layers.delete(32);
+        await start();
+        expect(on(30, 32)).toEqual(['playout/logo', 'playout/advisory']);
+    });
+
     it('of Aether, with both pages running: they are taken over as they are', async () => {
         await start();
         await take('a');
