@@ -208,14 +208,34 @@ export function createAdvisorySvgCache(readSvg: (path: string) => Promise<string
         }));
     }
 
-    return {
-        async get(settings: AdvisorySettings): Promise<AdvisorySvgs> {
-            const config = settings.cgAdvisoryConfig;
-            const logoSvgPath = config?.customLogoSvgPath || '';
-            const logoImage = config?.customLogoImage || '';
-            const ratingPaths = config?.customRatingSvgPaths;
-            const ratings = Object.entries(ratingPaths && typeof ratingPaths === 'object' ? ratingPaths : {}).filter(([, path]) => path);
+    function namesIn({ cgAdvisoryConfig: config }: AdvisorySettings) {
+        const ratingPaths = config?.customRatingSvgPaths;
+        return {
+            logoSvgPath: config?.customLogoSvgPath || '',
+            logoImage: config?.customLogoImage || '',
+            ratings: Object.entries(ratingPaths && typeof ratingPaths === 'object' ? ratingPaths : {}).filter(([, path]) => path),
+        };
+    }
 
+    /** What is known of the artwork that the settings name now. It asks for nothing and waits for nothing. */
+    function now(settings: AdvisorySettings): AdvisorySvgs {
+        const { logoSvgPath, logoImage, ratings } = namesIn(settings);
+        const markup = logoSvgPath ? known.get(logoSvgPath)?.markup : undefined;
+        const svgs: AdvisorySvgs = { customLogoSvg: markup ?? null, customLogos: {} };
+        if (logoSvgPath && markup === undefined) svgs.keepLogo = true;
+        if (logoImage) svgs.customLogoImage = logoImage;
+        for (const [rating, path] of ratings) {
+            const badge = known.get(path)?.markup;
+            if (badge !== undefined) svgs.customLogos[rating.toUpperCase()] = badge;
+        }
+        return svgs;
+    }
+
+    return {
+        now,
+        /** The artwork that the settings name when it answers: they can change while it waits. */
+        async get(settings: AdvisorySettings): Promise<AdvisorySvgs> {
+            const { logoSvgPath, logoImage, ratings } = namesIn(settings);
             const key = JSON.stringify([logoSvgPath, ratings, logoImage]);
             if (key !== cachedKey) for (const art of known.values()) art.isFresh = false;
             cachedKey = key;
@@ -223,14 +243,9 @@ export function createAdvisorySvgCache(readSvg: (path: string) => Promise<string
             const svg = (path: string) => ask(path, async () => readSvg(path));
             const logo = logoSvgPath ? svg(logoSvgPath) : null;
             const picture = logoImage ? ask(logoImage, async () => { await placeImage(logoImage); return undefined; }) : null;
-            const badges = ratings.map(([rating, path]) => ({ rating: rating.toUpperCase(), art: svg(path) }));
-            await settle([logo, picture, ...badges.map(({ art }) => art)].filter((art) => art !== null));
-
-            const svgs: AdvisorySvgs = { customLogoSvg: logo?.markup ?? null, customLogos: {} };
-            if (logo && logo.markup === undefined) svgs.keepLogo = true;
-            if (logoImage) svgs.customLogoImage = logoImage;
-            for (const { rating, art } of badges) if (art.markup !== undefined) svgs.customLogos[rating] = art.markup;
-            return svgs;
+            const badges = ratings.map(([, path]) => svg(path));
+            await settle([logo, picture, ...badges].filter((art) => art !== null));
+            return now(settings);
         },
         /** Everything is read again, and waited for. What was read last stays as the way out. */
         invalidate() {

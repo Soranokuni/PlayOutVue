@@ -398,6 +398,8 @@ fn an_svg_is_counted_with_everything_it_repeats() {
     // The same through everything else that draws, said in every place that can say it.
     let part = |tag: &str, level: usize, inside: &str| format!(r#"<{tag} id="i{level}">{inside}</{tag}>"#);
     let base = |tag: &str, level: usize| part(tag, level, if level == 0 { rect } else { "%" });
+    let long = " 1 1".repeat(20_000);
+    let many_shapes = format!(r#"<marker id="m">{}</marker>"#, rect.repeat(2000));
     let table: Vec<(&str, String)> = vec![
         ("xlink", nested(6, 10, group, |l| format!(r##"<use xlink:href="#i{l}"/>"##))),
         ("percent", nested(6, 10, group, |l| by_use(&format!("%69{l}")))),
@@ -410,6 +412,15 @@ fn an_svg_is_counted_with_everything_it_repeats() {
         ("inherited by a group", nested(6, 1, |l| base("pattern", l), |l| format!(r#"<g fill="url(#i{l})">{}</g>"#, rect.repeat(10)))),
         ("inherited by a use", format!(r#"<g id="r">{}</g>{}"#, rect.repeat(10), nested(6, 1, |l| base("pattern", l), |l| format!(r##"<use href="#r" fill="url(#i{l})"/>"##)))),
         ("marker", nested(6, 1, |l| base("marker", l), |l| format!(r#"<path marker-mid="url(#i{l})" d="M0 0 1 1 2 2 3 3 4 4"/>"#))),
+        // A line has two points, and a path can have its points in CSS. No attribute says so.
+        ("marker on lines", nested(12, 5, |l| base("marker", l), |l| format!(r#"<line x2="9" y2="9" style="marker:url(#i{l})"/>"#))),
+        ("marker on used lines", format!(r##"<g id="r">{}</g><marker id="i0">{}</marker><use href="#r" style="marker:url(#i0)"/>"##, r#"<line x2="9"/>"#.repeat(50), rect.repeat(100))),
+        ("marker on CSS geometry", format!(r#"{many_shapes}<path style="marker:url(#m);d:path('M0 0{long}')"/>"#)),
+        ("marker on geometry of a rule", format!(r#"<style>.p{{d:PATH("M0 0{long}")}}</style>{many_shapes}<path class="p" marker-mid="url(#m)"/>"#)),
+        ("marker on geometry of a variable", format!(r#"{many_shapes}<g style="--d:p\61th('M0 0{long}')"><path style="marker:url(#m);d:var(--d)"/></g>"#)),
+        ("marker on geometry behind a quote", format!(r#"{many_shapes}<path marker-mid="url(#m)" style="x:'\27 ';d:path('M0 0{long}')"/>"#)),
+        ("marker of a variable", format!(r#"{many_shapes}<path style="--m:url(#m);marker:var(--m)" d="M0 0{long}"/>"#)),
+        ("marker of a variable on a use", format!(r##"<path id="r" d="M0 0{long}"/><marker id="m">{}</marker><use href="#r" style="--m:url(#m);marker:var(--m)"/>"##, rect.repeat(1000))),
         ("class", format!("<style>{}</style>{}",
             (0..6).map(|l| format!("svg .c{l}, .other{{ fill:red; /* }} */ clip-path:url(#i{l}) }}")).collect::<String>(),
             nested(6, 10, |l| base("clipPath", l), |l| format!(r#"<path class="x c{l}"/>"#)))),
@@ -439,10 +450,20 @@ fn an_svg_that_draws_itself_is_refused() {
         r##"<use id="a" href="#a"/>"##,
         r##"<pattern id="a"><rect fill="url(#a)"/></pattern>"##,
         r##"<style>.x{mask:url(#a)}</style><mask id="a"><g class="x"/></mask>"##,
+        r##"<clipPath id="a"><path clip-path="url(#a)"/></clipPath>"##,
+        r##"<g id="g" mask="url(#a)"><mask id="a"><use href="#g"/></mask></g>"##,
+        r##"<g fill="url(#a)"><pattern id="a"><rect/></pattern></g>"##,
     ] {
         let why = desk.import(svg(inside).as_bytes()).unwrap_err();
         assert!(why.code == "svg_too_complex" && why.detail.contains("draws itself"), "{inside}: {why:?}");
     }
+    // What every child takes from the element around it is drawn for each of them.
+    for asks in [r#"mask="inherit""#, r#"style="mask:INHERIT""#, r#"style="clip-path:inherit""#, r#"class="i""#] {
+        let rule = if asks.contains("class") { "<style>.i{all:inherit}</style>" } else { "" };
+        let inside = format!(r##"{rule}<mask id="m"><rect/></mask><g mask="url(#m)"><g {asks}/></g>"##);
+        assert_eq!(desk.code(svg(&inside).as_bytes()), "svg_too_complex", "{asks}");
+    }
+    assert_eq!(desk.code(svg(r##"<g fill="red"><path fill="inherit" d="M0 0"/></g>"##).as_bytes()), "accepted");
     // A chain is not a circle, but it has an end too, and does not run out of stack.
     let chain = |length: usize| svg(&(0..length).map(|i| format!(r##"<use id="u{i}" href="#u{}"/>"##, i + 1)).collect::<String>());
     assert_eq!(desk.code(chain(50).as_bytes()), "accepted");
@@ -457,6 +478,10 @@ fn what_drawing_programs_write_is_not_too_much() {
         r##"<style type="text/css">.st0{clip-path:url(#SVGID_2_);} .st1{fill:url(#SVGID_3_);}</style><defs><rect id="SVGID_1_" width="9" height="9"/></defs>
             <clipPath id="SVGID_2_"><use xlink:href="#SVGID_1_" style="overflow:visible;"/></clipPath><g class="st0"><path class="st1" d="M0 0h9v9z"/></g>
             <linearGradient id="SVGID_3_"><stop offset="0" style="stop-color:#FFF"/></linearGradient>"##.to_string(),
+        // A clip, a mask or a filter inside the group that uses it.
+        r##"<g clip-path="url(#c)"><defs><clipPath id="c"><rect width="9" height="9"/></clipPath></defs><path d="M0 0h9v9z"/></g>"##.to_string(),
+        r##"<g mask="url(#m)"><mask id="m"><rect width="9" height="9"/></mask><path d="M0 0h9v9z"/></g>"##.to_string(),
+        r##"<style>.a{filter:url(#f);clip-path:url(#c)}</style><g class="a"><filter id="f"><feOffset/></filter><clipPath id="c"><path d="M0 0"/></clipPath></g>"##.to_string(),
         // One gradient with many stops, on many shapes.
         format!(r##"<linearGradient id="g">{}</linearGradient>{}"##, "<stop/>".repeat(20), r#"<path fill="url(#g)" d="M0 0"/>"#.repeat(3000)),
         // A shadow on every letter.

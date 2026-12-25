@@ -3187,7 +3187,7 @@ async function drawGraphics(item: PlayoutItem, row?: string): Promise<void> {
 
     // Custom SVGs (swappable without code changes) are read once per set
     // of paths, not on every item.
-    const svgs = await advisorySvgCache.get(settings as any);
+    await advisorySvgCache.get(settings as any);
     // In fork mode the engine cuts by itself, also while we wait here: the row on air by then
     // decides what is drawn, or the bare logo after a STOP. Otherwise the rating of the row
     // before it would stay on the new one.
@@ -3199,7 +3199,8 @@ async function drawGraphics(item: PlayoutItem, row?: string): Promise<void> {
         if (wanted() !== target) continue;
         drawn = target;
         const isWanted = () => wanted() === target && !isOvertaken();
-        const data = buildAdvisoryCgData(target, settings as any, svgs);
+        // Another logo can be chosen, and drawn, during any wait above: the old one may not follow it.
+        const data = buildAdvisoryCgData(target, settings as any, advisorySvgCache.now(settings as any));
         const draws = pageDraws(graphicsMode, data, advisoryTemplateName(settings as any), target === item ? row : undefined);
         // Together, and each on its own: one that fails does not reload the other.
         await Promise.all(draws.map((draw) => drawPage(draw, isWanted)));

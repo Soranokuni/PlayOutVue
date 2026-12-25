@@ -14,6 +14,8 @@ use std::collections::HashMap;
 /// What a `url()` draws. A gradient is a colour: it costs nothing more each time.
 const PAINTS: &[&str] = &["pattern", "mask", "clipPath", "marker", "filter"];
 const SHAPES: &[&str] = &["path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "text", "tspan", "textPath"];
+/// The shapes that carry markers, each on two points at least.
+const LINES: &[&str] = &["path", "line", "polyline", "polygon"];
 /// Elements and references inside each other. More than any drawing program writes, and it fits
 /// the stack.
 const MAX_LEVELS: usize = 400;
@@ -110,6 +112,12 @@ pub(super) struct Drawing {
     elements: Vec<Element>,
     ids: HashMap<String, usize>,
     rules: HashMap<Key, References>,
+    /// CSS gives a path its points somewhere. That can be through a variable or from a parent, so
+    /// nobody can say which path, or how many.
+    has_css_points: bool,
+    /// An element asks for the clip, mask or filter of the one around it. No drawing program
+    /// writes that, and every element inside can: it counts as too much.
+    takes_from_parent: bool,
 }
 
 impl Drawing {
@@ -118,6 +126,8 @@ impl Drawing {
         let at = self.elements.len();
         let mut element = Element { name, parent, keys: vec![Key::Name(name.into()), Key::Any], ..Default::default() };
         for (key, value) in attributes {
+            self.has_css_points |= has_points(value);
+            self.takes_from_parent |= takes_from_parent(key, value);
             match key.as_str() {
                 "id" => {
                     // As in a browser, the first of two is the one that is found.
@@ -127,7 +137,10 @@ impl Drawing {
                 "class" => element.keys.extend(value.split_whitespace().map(|class| Key::Class(class.into()))),
                 "href" => element.href = value.trim().strip_prefix('#').map(str::to_string),
                 "d" | "points" => element.points = element.points.saturating_add(points_in(value)),
-                "style" => scan_css(value, |_, property, value| add_references(&mut element.references, purpose(property), value)),
+                "style" => scan_css(value, |_, property, value| {
+                    self.takes_from_parent |= takes_from_parent(property, value);
+                    add_references(&mut element.references, purpose(property), value);
+                }),
                 property => add_references(&mut element.references, purpose(property), value),
             }
         }
@@ -142,7 +155,9 @@ impl Drawing {
 
     /// The text of a `<style>`, with its CSS escapes undone.
     pub(super) fn add_css(&mut self, css: &str) {
+        self.has_css_points |= has_points(css);
         scan_css(css, |blocks, property, value| {
+            self.takes_from_parent |= takes_from_parent(property, value);
             let is_group = |block: &&String| {
                 ["@media", "@supports", "@layer", "@container", "@scope", "@starting-style"].iter().any(|group| block.to_ascii_lowercase().starts_with(group))
             };
@@ -164,6 +179,9 @@ impl Drawing {
     pub(super) fn count(&self) -> Result<u64> {
         if self.elements.is_empty() {
             return Ok(0);
+        }
+        if self.takes_from_parent {
+            return Ok(u64::MAX);
         }
         let mut counter = Counter {
             drawing: self,
@@ -191,7 +209,8 @@ struct Counter<'a> {
     drawing: &'a Drawing,
     totals: Vec<Memo<Total>>,
     paints: Vec<Option<Paint>>,
-    rules: HashMap<&'a Key, Memo<Paint>>,
+    /// By what `asks` wants of them.
+    rules: HashMap<(&'a Key, bool), Memo<Paint>>,
     level: usize,
 }
 
@@ -207,7 +226,12 @@ impl<'a> Counter<'a> {
         let drawing = self.drawing;
         let element = &drawing.elements[at];
         let is_shape = SHAPES.contains(&element.name);
-        let mut total = Total { elements: 1, shapes: u64::from(is_shape), points: element.points };
+        let points = match LINES.contains(&element.name) {
+            true if drawing.has_css_points => u64::MAX,
+            true => element.points.max(2),
+            false => 0,
+        };
+        let mut total = Total { elements: 1, shapes: u64::from(is_shape), points };
         for child in &element.children {
             let child = self.total(*child)?;
             total.elements = total.elements.saturating_add(child.elements);
@@ -217,10 +241,10 @@ impl<'a> Counter<'a> {
         let paint = self.paint(at)?;
         let mut add = |elements: u64, times: u64| total.elements = total.elements.saturating_add(elements.saturating_mul(times));
         add(paint.element, 1);
-        add(paint.anything, 1);
+        add(paint.anything, points.max(1));
         if is_shape {
             add(paint.shape, 1);
-            add(paint.point, element.points);
+            add(paint.point, points);
         }
         if let Some(target) = element.href.as_deref().and_then(|id| drawing.find(id)) {
             if ["use", "feImage", "pattern", "textPath"].contains(&element.name) {
@@ -230,7 +254,7 @@ impl<'a> Counter<'a> {
                     // The copy inherits from here.
                     add(paint.shape, copy.shapes);
                     add(paint.point, copy.points);
-                    add(paint.anything, copy.elements);
+                    add(paint.anything, copy.elements.saturating_add(copy.points));
                     total.shapes = total.shapes.saturating_add(copy.shapes);
                     total.points = total.points.saturating_add(copy.points);
                 }
@@ -243,37 +267,52 @@ impl<'a> Counter<'a> {
 
     /// What is drawn for this element: what it asks for itself, and what it inherits.
     fn paint(&mut self, at: usize) -> Result<Paint> {
+        Ok(self.asks(at, true)?.and(self.passed_on(at)?))
+    }
+
+    /// What the elements inside inherit too. Not the clip, mask or filter: that may stand inside
+    /// the element that uses it, and is then no part of itself.
+    fn passed_on(&mut self, at: usize) -> Result<Paint> {
         if let Some(paint) = self.paints[at] {
             return Ok(paint);
         }
-        let drawing = self.drawing;
-        let element = &drawing.elements[at];
-        let mut paint = self.sum(&element.references)?;
-        for key in &element.keys {
-            paint = paint.and(self.rule(key)?);
-        }
-        if let Some(parent) = element.parent {
-            paint = paint.and(Paint { element: 0, ..self.paint(parent)? });
+        let mut paint = self.asks(at, false)?;
+        if let Some(parent) = self.drawing.elements[at].parent {
+            paint = paint.and(self.passed_on(parent)?);
         }
         self.paints[at] = Some(paint);
         Ok(paint)
     }
 
-    fn rule(&mut self, key: &'a Key) -> Result<Paint> {
-        let Some(references) = self.drawing.rules.get(key) else { return Ok(Paint::default()) };
-        match self.rules.get(key) {
-            Some(Memo::Done(paint)) => return Ok(*paint),
-            Some(Memo::Open) => return Err(TooMuch::Cycle),
-            _ => self.rules.insert(key, Memo::Open),
-        };
-        let paint = self.sum(references)?;
-        self.rules.insert(key, Memo::Done(paint));
+    /// Its own attributes and rules: those for the element as a whole, or those that it passes on.
+    fn asks(&mut self, at: usize, as_a_whole: bool) -> Result<Paint> {
+        let drawing = self.drawing;
+        let element = &drawing.elements[at];
+        let mut paint = self.sum(&element.references, as_a_whole)?;
+        for key in &element.keys {
+            paint = paint.and(self.rule(key, as_a_whole)?);
+        }
         Ok(paint)
     }
 
-    fn sum(&mut self, references: &References) -> Result<Paint> {
+    fn rule(&mut self, key: &'a Key, as_a_whole: bool) -> Result<Paint> {
+        let Some(references) = self.drawing.rules.get(key) else { return Ok(Paint::default()) };
+        match self.rules.get(&(key, as_a_whole)) {
+            Some(Memo::Done(paint)) => return Ok(*paint),
+            Some(Memo::Open) => return Err(TooMuch::Cycle),
+            _ => self.rules.insert((key, as_a_whole), Memo::Open),
+        };
+        let paint = self.sum(references, as_a_whole)?;
+        self.rules.insert((key, as_a_whole), Memo::Done(paint));
+        Ok(paint)
+    }
+
+    fn sum(&mut self, references: &References, as_a_whole: bool) -> Result<Paint> {
         let mut paint = Paint::default();
         for (purpose, id) in references {
+            if matches!(purpose, For::Element) != as_a_whole {
+                continue;
+            }
             let Some(target) = self.drawing.find(id) else { continue };
             if !PAINTS.contains(&self.drawing.elements[target].name) {
                 continue;
@@ -288,6 +327,17 @@ impl<'a> Counter<'a> {
         }
         Ok(paint)
     }
+}
+
+fn takes_from_parent(property: &str, value: &str) -> bool {
+    let is_whole = property == "all" || ["mask", "clip-path", "filter"].iter().any(|name| property.contains(name));
+    is_whole && value.to_ascii_lowercase().contains("inherit")
+}
+
+/// CSS has the geometry of a path in these, wherever it stands: `d`, or a variable for it.
+fn has_points(css: &str) -> bool {
+    let css = css.to_ascii_lowercase();
+    css.contains("path(") || css.contains("shape(")
 }
 
 /// At least as many as the path has: every point takes a number, and closing it adds one.

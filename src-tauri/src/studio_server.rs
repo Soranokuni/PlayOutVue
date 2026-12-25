@@ -1,6 +1,6 @@
 use crate::graphics::StationLogo;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use tauri::{AppHandle, Manager, Runtime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -853,6 +853,10 @@ pub async fn save_default_preset_and_sync<R: Runtime>(
     .await
 }
 
+/// Held while the look is read, changed and written, so that neither a look nor a logo saved at the
+/// same moment is lost. Never while something is deployed.
+static LOOK_FILE: Mutex<()> = Mutex::new(());
+
 /// `record` gets what the file held before. It is not waited for: the bank must not hold up what
 /// goes on air.
 async fn save_look(
@@ -862,11 +866,13 @@ async fn save_look(
     record: impl FnOnce(Option<String>, &serde_json::Value),
     deploy: impl AsyncFnOnce(&serde_json::Value) -> PresetSaved,
 ) -> Result<PresetSaved, String> {
-    keep_station_logo(file, preset)?;
-    let preset = &*preset;
-    let previous = std::fs::read_to_string(file).ok();
-    write(preset)?;
-    record(previous, preset);
+    {
+        let _turn = LOOK_FILE.lock().unwrap_or_else(PoisonError::into_inner);
+        keep_station_logo(file, preset)?;
+        let previous = std::fs::read_to_string(file).ok();
+        write(preset)?;
+        record(previous, preset);
+    }
     Ok(deploy(preset).await)
 }
 
@@ -935,7 +941,7 @@ fn logo_image_of(look_file: &Path, look: Option<&serde_json::Value>) -> Option<S
 /// Saves the choice of the station logo, and writes it into the look on air if there is one.
 pub fn save_station_logo<R: Runtime>(app: &AppHandle<R>, logo: &StationLogo) -> Result<(), String> {
     let look_file = get_preset_storage_path(app);
-    save_logo_choice(&look_file, logo, load_saved_default_preset(app), |look| {
+    save_logo_choice(&look_file, logo, || load_saved_default_preset(app), |look| {
         let previous = std::fs::read_to_string(&look_file).ok();
         write_preset_file(app, look)?;
         crate::graphics::look_saved(app, previous, look.clone());
@@ -948,9 +954,11 @@ pub fn save_station_logo<R: Runtime>(app: &AppHandle<R>, logo: &StationLogo) -> 
 fn save_logo_choice(
     look_file: &Path,
     logo: &StationLogo,
-    look: Option<serde_json::Value>,
+    load_look: impl FnOnce() -> Option<serde_json::Value>,
     write_look: impl FnOnce(&serde_json::Value) -> Result<(), String>,
 ) -> Result<(), String> {
+    let _turn = LOOK_FILE.lock().unwrap_or_else(PoisonError::into_inner);
+    let look = load_look();
     let file = station_logo_file(look_file);
     let before = std::fs::read(&file).ok();
     let choice = serde_json::to_vec_pretty(logo).map_err(|e| e.to_string())?;
@@ -1099,7 +1107,7 @@ mod tests {
             std::fs::write(self.look_file(), look.to_string()).map_err(|e| e.to_string())
         }
         fn choose(&self, logo: &StationLogo, look: Option<serde_json::Value>) {
-            save_logo_choice(&self.look_file(), logo, look, |look| self.write(look)).unwrap();
+            save_logo_choice(&self.look_file(), logo, || look, |look| self.write(look)).unwrap();
         }
         /// As both routes of the Studio, Save in the settings and a restore from the history do.
         async fn save(&self, mut look: serde_json::Value) -> serde_json::Value {
@@ -1182,11 +1190,59 @@ mod tests {
         assert!(keep_station_logo(&station.look_file(), &mut json!({})).is_err());
     }
 
+    /// Starts `other` in the middle of a save, and gives it time to come in between if it can.
+    fn meanwhile(other: impl FnOnce() + Send + 'static) -> std::thread::JoinHandle<()> {
+        let (done, is_done) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            other();
+            let _ = done.send(());
+        });
+        let _ = is_done.recv_timeout(std::time::Duration::from_millis(300));
+        thread
+    }
+
+    #[test]
+    fn a_look_that_is_saved_while_a_logo_is_chosen_is_kept() {
+        let station = std::sync::Arc::new(Station::new());
+        station.write(&json!({ "logoSize": 50 })).unwrap();
+        let mut studio = None;
+        let load = || {
+            let look = station.look();
+            let station = station.clone();
+            studio = Some(meanwhile(move || {
+                tauri::async_runtime::block_on(station.save(json!({ "logoSize": 90 })));
+            }));
+            Some(look)
+        };
+        save_logo_choice(&station.look_file(), &picture("a"), load, |look| station.write(look)).unwrap();
+        studio.unwrap().join().unwrap();
+        assert_eq!(station.look(), json!({ "logoSize": 90, "customLogoSvgPath": "", "customLogoImage": "assets/a.png" }));
+    }
+
+    #[test]
+    fn a_logo_that_is_chosen_while_a_look_is_saved_is_kept() {
+        let station = std::sync::Arc::new(Station::new());
+        station.write(&json!({ "logoSize": 50 })).unwrap();
+        let mut operator = None;
+        let write = |look: &serde_json::Value| {
+            let chooses = station.clone();
+            operator = Some(meanwhile(move || {
+                let write = |look: &serde_json::Value| chooses.write(look);
+                save_logo_choice(&chooses.look_file(), &picture("a"), || Some(chooses.look()), write).unwrap();
+            }));
+            station.write(look)
+        };
+        let deploy = async |_: &serde_json::Value| PresetSaved { deploy_error: None };
+        tauri::async_runtime::block_on(save_look(&station.look_file(), &mut json!({ "logoSize": 90 }), write, |_, _| {}, deploy)).unwrap();
+        operator.unwrap().join().unwrap();
+        assert_eq!(station.look(), json!({ "logoSize": 90, "customLogoSvgPath": "", "customLogoImage": "assets/a.png" }));
+    }
+
     #[test]
     fn a_choice_that_was_not_saved_whole_is_no_choice() {
         let station = Station::new();
         let fails = |logo: &StationLogo| {
-            save_logo_choice(&station.look_file(), logo, Some(json!({})), |_| Err("disk full".into())).unwrap_err()
+            save_logo_choice(&station.look_file(), logo, || Some(json!({})), |_| Err("disk full".into())).unwrap_err()
         };
         assert_eq!(fails(&picture("a")), "disk full");
         assert_eq!(chosen_logo(&station.look_file()), Ok(None));
