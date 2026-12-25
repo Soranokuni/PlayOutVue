@@ -189,6 +189,7 @@ describe('the TRIM column at the end of the file', () => {
   it('takes an OUT on the last whole frame as the end', () => {
     // 1,000 frames of 25 fps in a file of 40.021 s.
     expect(column({ duration_ms: 40_021, trim_in_ms: 0, trim_out_ms: 40_000, fps: 25 })).toBe('FULL');
+    expect(column({ duration_ms: 40_039, trim_in_ms: 0, trim_out_ms: 40_000, fps: 25 })).toBe('FULL');
     expect(column({ duration_ms: 40_000, trim_in_ms: 0, trim_out_ms: 39_960, fps: 25 })).toBe('0:00→0:39');
   });
 
