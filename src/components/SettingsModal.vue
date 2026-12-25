@@ -35,6 +35,7 @@ import RadioCardGroup from './ui/RadioCardGroup.vue';
 import SecretField from './SecretField.vue';
 import SegmentedControl from './ui/SegmentedControl.vue';
 import { setGraphicsBarView } from '../composables/graphicsBarControl';
+import { moveFocus } from '../lib/moveFocus';
 import { t } from '../i18n';
 import type { BrandData } from '../services/brandKit';
 import { THEMES, DEFAULT_THEME_ID, type ThemeDefinition, type ThemeId } from '../config/themes';
@@ -902,6 +903,9 @@ const saveSettings = async () => {
         // Closing now would drop them.
         showToast(t('brand.settingsSavedNotKit'), 'warning');
         activeSection.value = 'graphics';
+        // Save is off now, and on the body the keys would belong to the rundown.
+        await nextTick();
+        moveFocus(modalBodyRef.value?.parentElement?.querySelector<HTMLElement>('.settings-tab-btn.active') ?? null);
         return;
     }
     emit('close');

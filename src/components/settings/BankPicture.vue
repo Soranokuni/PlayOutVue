@@ -63,7 +63,7 @@ onMounted(() => {
     (entries) => {
       if (entries.some((entry) => entry.isIntersecting)) see();
     },
-    { root: place.value!.closest('.modal-body'), rootMargin: '200px' },
+    { root: place.value!.closest('.settings-pane'), rootMargin: '200px' },
   );
   observer.observe(place.value!);
 });

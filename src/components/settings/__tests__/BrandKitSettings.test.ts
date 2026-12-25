@@ -493,6 +493,11 @@ describe('the Brand Kit inside the Settings', () => {
       expect(focused()).toBe(button(add));
     });
 
+    it('stays in Settings when their Save leaves them open', async () => {
+      expect(await saveSettings(await openSettings())).toBe(0);
+      expect(focused()).toBe(button('Graphics (CG)'));
+    });
+
     it('goes to Import after the edits are undone', async () => {
       await openSettings();
       await click(at('brand-discard'));
@@ -640,6 +645,12 @@ describe('the pictures of the Brand Kit', () => {
     watched[0]!.near();
     await flushPromises();
     expect([reads(), watched.length, first!.find('img').exists()]).toEqual([1, 1, true]);
+  });
+
+  it('are read a little before they are seen: the margin counts from what scrolls', async () => {
+    mount(SettingsModal, { props: { isOpen: true, initialSection: 'graphics' }, attachTo: document.body });
+    await vi.waitFor(() => expect(watched).toHaveLength(2));
+    expect(watched[0]!.root.classList.contains('settings-pane')).toBe(true);
   });
 
   it('are read four at a time, also after one that fails', async () => {
