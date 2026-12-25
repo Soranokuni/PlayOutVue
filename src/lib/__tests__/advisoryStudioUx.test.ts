@@ -46,6 +46,9 @@ function installGsapStub() {
 }
 
 interface StudioHarness {
+    setStudioDisplayMode: (mode: string) => void;
+    applyPresetPackage: (preset: Record<string, unknown>) => void;
+    captureCurrentPresetPackage: (name?: string) => Record<string, unknown>;
     CONTROL_SCHEMA: Array<{ key: string; label: string; control: string | null; type: string; tier: string }>;
     hydrateStudioIcons: (root?: ParentNode) => void;
     enhanceControlRail: () => void;
@@ -69,7 +72,7 @@ function loadStudio(): StudioHarness {
     let harness: StudioHarness | undefined;
     for (const code of blocks) {
         const exported = code.includes('const CONTROL_SCHEMA')
-            ? code + '\n;return { CONTROL_SCHEMA, hydrateStudioIcons, enhanceControlRail, STUDIO_ICONS };'
+            ? code + '\n;return { CONTROL_SCHEMA, hydrateStudioIcons, enhanceControlRail, STUDIO_ICONS, applyPresetPackage, captureCurrentPresetPackage, setStudioDisplayMode };'
             : code;
         // eslint-disable-next-line no-new-func -- evaluating the template under test
         const result = new Function(exported).call(globalThis);
@@ -87,6 +90,31 @@ describe('CG advisory: studio UX', () => {
 
     beforeAll(() => {
         h = loadStudio();
+    });
+
+    it('opens, saves and opens again an old preset as it was', () => {
+        // On air these two change nothing any more. Here they still do.
+        const text = 'ΚΑΤΑΛΛΗΛΟ ΑΝΩ ΤΩΝ 16 ΕΤΩΝ';
+        const shown = (id: string) => document.getElementById(id)!.style.display !== 'none';
+        for (const [displayMode, badge, logo] of [['logo', false, true], ['rating', true, false], ['combo', true, true]] as const) {
+            h.applyPresetPackage({ themeName: 'frosted', rating: '16', displayMode, customText: text });
+            const saved = h.captureCurrentPresetPackage();
+            expect(saved).toMatchObject({ displayMode, customText: text });
+            expect(document.getElementById(`mode-btn-${displayMode}`)!.classList.contains('active')).toBe(true);
+            h.setStudioDisplayMode(displayMode);
+            expect([shown('advisory-stage'), shown('station-logo-stage')], displayMode).toEqual([badge, logo]);
+
+            const file = JSON.parse(JSON.stringify(saved));
+            h.applyPresetPackage({ themeName: 'clay', rating: '12', displayMode: 'combo' });
+            h.applyPresetPackage(file);
+            expect(h.captureCurrentPresetPackage()).toEqual(saved);
+        }
+    });
+
+    it('says beside both that they are for the preview', () => {
+        const near = (el: Element) => el.parentElement!.textContent;
+        expect(near(document.getElementById('txt-custom-advisory')!)).toContain('Preview only');
+        expect(document.querySelector('.studio-mode-bar')!.nextElementSibling!.textContent).toContain('Preview only');
     });
 
     it('gives every numeric control a typeable field and every colour a hex field', () => {

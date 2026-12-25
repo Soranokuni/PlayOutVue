@@ -33,7 +33,7 @@
       badge: {
         viewBox: [0, 0, 52, 52],
         prefix: 'badge-',
-        requires: ['#badge-stencil-mask', '#stencil-text']
+        requires: ['#badge-stencil-mask', 'text#stencil-text']
       },
       glyph: { viewBox: [0, 0, 32, 32], prefix: 'glyph-' },
       tagIcon: { viewBox: [0, 0, 22, 22], prefix: 'tag-' }
@@ -371,28 +371,38 @@
       if (!numeral) return false;
       const known = ['K', '8', '12', '16', '18'].map(normalizeRating);
       svg.querySelectorAll('text').forEach(function (text) {
-        const written = normalizeRating(text.textContent.replace('+', ''));
+        const written = normalizeRating(text.textContent.replace(/[\s+]/g, ''));
         if (text === numeral || known.indexOf(written) !== -1) numeralHolder(text).setAttribute('data-rating-numeral', '');
       });
-      const renamed = {};
-      svg.querySelectorAll('[id]').forEach(function (el) {
-        const id = el.getAttribute('id');
-        renamed[id] = 'preset-' + id;
-        el.setAttribute('id', renamed[id]);
-      });
-      rewriteAssetReferences(svg, renamed);
+      renameDrawingIds(svg, 'preset-');
       return true;
     }
 
-    /** The element that carries the position and size of the numeral: a <tspan>, or the <text> itself. */
-    function numeralHolder(text) {
-      let holder = null;
-      Array.prototype.slice.call(text.querySelectorAll('tspan')).forEach(function (span) {
-        if (span.querySelector('tspan')) return;
-        if (!holder && span.textContent.trim()) holder = span;
-        else span.textContent = '';
+    /** Drawings bring the ids of the built-in badge, and `url(#id)` finds the first in the page. */
+    function renameDrawingIds(svg, prefix) {
+      const renamed = {};
+      [svg].concat(Array.prototype.slice.call(svg.querySelectorAll('[id]'))).forEach(function (el) {
+        const id = el.getAttribute('id');
+        if (!id) return;
+        renamed[id] = prefix + id;
+        el.setAttribute('id', renamed[id]);
       });
-      return holder || text;
+      rewriteAssetReferences(svg, renamed);
+    }
+
+    /**
+     * Empties the <text> of a numeral and returns what to write the rating in:
+     * the <tspan> that had the numeral, for its position and size, or the
+     * <text> itself when the numeral was written straight into it.
+     */
+    function numeralHolder(text) {
+      const hasNumeral = function (node) { return /[0-9KΚ]/i.test(node.textContent); };
+      const holder = Array.prototype.slice.call(text.childNodes).filter(hasNumeral)[0];
+      text.textContent = '';
+      if (!holder || holder.localName !== 'tspan') return text;
+      holder.textContent = '';
+      text.appendChild(holder);
+      return holder;
     }
 
     /**

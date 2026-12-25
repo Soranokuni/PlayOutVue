@@ -147,6 +147,12 @@
 
       const previous = host.querySelector('[data-custom-rating-svg]');
       if (previous) previous.remove();
+      // A drawing copied out of the Studio still has the marks of the preset's.
+      [safeSvg].concat(Array.prototype.slice.call(safeSvg.querySelectorAll('*'))).forEach(function (el) {
+        el.removeAttribute('data-preset-asset');
+        el.removeAttribute('data-rating-numeral');
+      });
+      renameDrawingIds(safeSvg, 'station-');
       safeSvg.setAttribute('data-custom-rating-svg', '');
       safeSvg.classList.add('badge-svg');
       const builtIn = host.querySelector('#badge-svg');

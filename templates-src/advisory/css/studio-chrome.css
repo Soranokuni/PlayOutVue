@@ -83,6 +83,8 @@
       flex-shrink: 0;
     }
 
+    .studio-mode-note { padding: 6px 14px 0; }
+
     .studio-mode-btn {
       flex: 1;
       padding: 6px 4px;
