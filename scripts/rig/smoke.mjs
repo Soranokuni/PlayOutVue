@@ -46,7 +46,7 @@ async function grab(name) {
 try {
   const assets = await until('two ready clips in the library', 120, () =>
     page.run(() => {
-      const ready = window.__rig('mediaLibrary').assets.filter((a) => a.status === 'ready')
+      const ready = window.__rig('mediaLibrary').assets.filter((a) => a.status === 'ready' && a.display_name.startsWith('rig-clip-'))
       return ready.length >= 2 ? ready.map((a) => ({ uuid: a.uuid, name: a.display_name })) : null
     }))
   check('library lists the clips from the transcoder', true, `${assets.length}`)
