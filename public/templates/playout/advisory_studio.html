@@ -4209,6 +4209,8 @@
           if (attrName.startsWith('on')
               || (isRef && !value.startsWith('#') && !value.startsWith('data:image/'))
               || value.startsWith('javascript:')
+              || value.startsWith('vbscript:')
+              || (value.startsWith('data:') && !value.startsWith('data:image/'))
               || value.includes('data:text/html')) {
             el.removeAttribute(attr.name);
           }
@@ -5323,7 +5325,7 @@
       const squircleGroup = document.getElementById('sitia-squircle-group');
       if (!squircleGroup) return;
 
-      const baseRadius = document.getElementById('sld-logo-radius')?.value || 52;
+      const baseRadius = parseFloat(document.getElementById('sld-logo-radius')?.value || 52);
 
       if (shape === 'circle') {
         squircleGroup.innerHTML = `
@@ -5369,8 +5371,8 @@
       const textX = parseFloat(document.getElementById('sld-logo-text-x')?.value || 0);
       const textY = parseFloat(document.getElementById('sld-logo-text-y')?.value || 0);
       const textSize = parseFloat(document.getElementById('sld-logo-text-size')?.value || 40);
-      const textCol = document.getElementById('col-logo-text')?.value || '#f7edf9';
-      const textShadowCol = document.getElementById('col-logo-textshadow')?.value || '#200324';
+      const textCol = escapeHtml(document.getElementById('col-logo-text')?.value || '#f7edf9');
+      const textShadowCol = escapeHtml(document.getElementById('col-logo-textshadow')?.value || '#200324');
 
       // Update Live Subtitle Tag next to Logo Bug using robust renderStationSubtitle.
       // Skipped while applyStylingVariables is running: the show tag has just
@@ -7136,6 +7138,7 @@
     /** Writes a possibly dotted preset key, creating the intermediate objects. */
     function writePresetPath(obj, path, value) {
       const parts = path.split('.');
+      if (parts.some(function (p) { return p === '__proto__' || p === 'constructor' || p === 'prototype'; })) return;
       let cur = obj;
       for (let i = 0; i < parts.length - 1; i++) {
         if (typeof cur[parts[i]] !== 'object' || cur[parts[i]] === null) cur[parts[i]] = {};
@@ -7696,7 +7699,7 @@
     function cgIconMarkup(name, size) {
       const body = STUDIO_ICONS[name];
       if (!body) return '';
-      const px = size || 16;
+      const px = parseFloat(size) || 16;
       return '<svg width="' + px + '" height="' + px + '" viewBox="0 0 24 24" fill="none" '
         + 'stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" '
         + 'aria-hidden="true" focusable="false">' + body + '</svg>';

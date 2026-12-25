@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
+import { markupOnly } from './advisoryMarkup';
 
 /** The body of a top-level template function, from its declaration to the next one. */
 function sliceFunction(content: string, declaration: string): string {
@@ -31,7 +32,7 @@ describe('Broadcast Templates Parity Verification', () => {
     });
 
     it.each(pages)('contains no duplicate IDs in the initial static DOM markup of %s', (file) => {
-        const domMarkup = pageContent(file).replace(/<(script|style)[\s\S]*?<\/\1>/gi, '');
+        const domMarkup = markupOnly(pageContent(file));
 
         const idMatches = Array.from(domMarkup.matchAll(/\bid=["']([^"']+)["']/g)).map(m => m[1]);
         expect(idMatches.length).toBeGreaterThan(50);

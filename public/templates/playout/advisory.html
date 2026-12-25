@@ -1577,6 +1577,8 @@
           if (attrName.startsWith('on')
               || (isRef && !value.startsWith('#') && !value.startsWith('data:image/'))
               || value.startsWith('javascript:')
+              || value.startsWith('vbscript:')
+              || (value.startsWith('data:') && !value.startsWith('data:image/'))
               || value.includes('data:text/html')) {
             el.removeAttribute(attr.name);
           }
@@ -2691,7 +2693,7 @@
       const squircleGroup = document.getElementById('sitia-squircle-group');
       if (!squircleGroup) return;
 
-      const baseRadius = document.getElementById('sld-logo-radius')?.value || 52;
+      const baseRadius = parseFloat(document.getElementById('sld-logo-radius')?.value || 52);
 
       if (shape === 'circle') {
         squircleGroup.innerHTML = `
@@ -2737,8 +2739,8 @@
       const textX = parseFloat(document.getElementById('sld-logo-text-x')?.value || 0);
       const textY = parseFloat(document.getElementById('sld-logo-text-y')?.value || 0);
       const textSize = parseFloat(document.getElementById('sld-logo-text-size')?.value || 40);
-      const textCol = document.getElementById('col-logo-text')?.value || '#f7edf9';
-      const textShadowCol = document.getElementById('col-logo-textshadow')?.value || '#200324';
+      const textCol = escapeHtml(document.getElementById('col-logo-text')?.value || '#f7edf9');
+      const textShadowCol = escapeHtml(document.getElementById('col-logo-textshadow')?.value || '#200324');
 
       // Update Live Subtitle Tag next to Logo Bug using robust renderStationSubtitle.
       // Skipped while applyStylingVariables is running: the show tag has just
