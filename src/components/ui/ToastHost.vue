@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import AppIcon from './AppIcon.vue';
 import { dismissToast, runToastAction, toasts, type Toast, type ToastTone } from '../../lib/toasts';
+import { vTooltip } from '../../lib/tooltip';
 import type { IconName } from './icons';
 
 /**
@@ -31,7 +32,7 @@ const onAction = (toast: Toast, event: MouseEvent) => {
         <div v-for="toast in toasts" :key="toast.id" class="toast" :class="`tone-${toast.tone}`">
           <AppIcon class="toast-icon" :name="ICONS[toast.tone]" />
           <div class="toast-text">
-            <p class="toast-message">{{ toast.message }}</p>
+            <p v-tooltip="toast.hint ? { text: toast.hint } : null" class="toast-message">{{ toast.message }}</p>
             <p v-if="toast.detail" class="toast-detail">{{ toast.detail }}</p>
           </div>
           <button

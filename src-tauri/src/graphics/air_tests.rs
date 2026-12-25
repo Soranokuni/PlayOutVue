@@ -241,7 +241,7 @@ async fn a_take_goes_up_and_is_told_kept_and_logged() {
     let title = "\"Νέα\" \\ <b>&</b>\u{85}\n τώρα";
     let id = fake.save("lower_third", title);
     let taken = air.take(&fake, id.clone(), None, " Νίκος\r\n").await.unwrap();
-    assert!(taken.replaced.is_none());
+    assert!(taken.replaced.is_empty() && taken.warning.is_none());
     let graphic = taken.graphic;
     assert_eq!((graphic.layer, graphic.version, graphic.kind.as_str(), graphic.requested_by.as_str()), (36, 1, "lower_third", "Νίκος"));
     assert_eq!(graphic.name, format!("The {title}"));
@@ -268,7 +268,9 @@ async fn one_graphic_on_each_layer_and_the_other_layers_are_never_touched() {
     for (kind, layer) in [("lower_third", 36), ("breaking", 37), ("clock", 38), ("next_up", 36), ("tag", 38)] {
         assert_eq!(take(&air, &fake, &fake.save(kind, kind)).await.unwrap().graphic.layer, layer);
     }
-    assert_eq!(titles(&air), [(36, "next_up".into()), (37, "breaking".into()), (38, "tag".into())]);
+    // The breaking news took the place of the title, and the next title took it back.
+    assert_eq!(titles(&air), [(36, "next_up".into()), (38, "tag".into())]);
+    tokio::time::sleep(LEFT).await;
     // The engine and the record say the same; `Fake::run` refuses any other layer and verb.
     assert_eq!(fake.picture(), titles(&air));
     fake.orders();
@@ -281,7 +283,7 @@ async fn one_graphic_on_each_layer_and_the_other_layers_are_never_touched() {
     }
     assert!(fake.orders().is_empty());
     let down = air.all_down(&fake, false).await.unwrap();
-    assert_eq!(down.len(), 3);
+    assert_eq!(down.len(), 2);
     assert!(air.on_air().is_empty());
     tokio::time::sleep(LEFT).await;
     assert_eq!(fake.state().layers, before, "the logo, the badge and the crawl are as they were");
@@ -295,17 +297,17 @@ async fn the_same_kind_changes_in_place_and_another_kind_loads_its_page() {
     let first = take(&air, &fake, &a).await.unwrap().graphic;
     // Once more, by a hand that pressed twice.
     let again = take(&air, &fake, &a).await.unwrap();
-    assert_eq!((again.graphic, again.replaced), (first.clone(), None));
+    assert_eq!((again.graphic, again.replaced), (first.clone(), vec![]));
     // A new version of itself, and then the old one again.
     fake.save_as(Some(&a), "lower_third", "a2");
     let newer = take(&air, &fake, &a).await.unwrap();
-    assert_eq!((newer.graphic.title.as_str(), newer.replaced), ("a2", Some(first)));
+    assert_eq!((newer.graphic.title.as_str(), newer.replaced), ("a2", vec![first]));
     let older = air.take(&fake, a, Some(1), "operator").await.unwrap();
-    assert_eq!((older.graphic.title.as_str(), older.graphic.version, older.replaced.unwrap().version), ("a", 1, 2));
+    assert_eq!((older.graphic.title.as_str(), older.graphic.version, older.replaced[0].version), ("a", 1, 2));
     take(&air, &fake, &fake.save("lower_third", "b")).await.unwrap();
     assert_eq!(fake.orders(), ["ADD 36", "UPDATE 36", "UPDATE 36", "UPDATE 36", "UPDATE 36"]);
     let next = take(&air, &fake, &fake.save("next_up", "c")).await.unwrap();
-    assert_eq!(next.replaced.unwrap().title, "b");
+    assert_eq!(next.replaced[0].title, "b");
     assert_eq!(fake.orders(), ["ADD 36"]);
     assert_eq!(fake.picture(), one(36, "c"));
     let actions: Vec<_> = fake.state().log.iter().map(|(action, ..)| action.clone()).collect();
@@ -329,8 +331,8 @@ async fn two_takes_at_the_same_moment_leave_one_and_the_record_says_which() {
         assert_eq!(fake.state().orders, ["ADD 36"], "the second waits for the first");
         fake.0.release.notify_one();
     });
-    assert!(one.unwrap().replaced.is_none());
-    assert_eq!(two.unwrap().replaced.unwrap().title, "a");
+    assert!(one.unwrap().replaced.is_empty());
+    assert_eq!(two.unwrap().replaced[0].title, "a");
     assert_eq!(titles(&air), self::one(36, "b"));
     assert_eq!(fake.picture(), titles(&air));
 }
@@ -345,7 +347,7 @@ async fn a_down_clears_the_layer_later_but_never_what_came_meanwhile() {
     assert!(air.on_air().is_empty());
     tokio::time::sleep(Duration::from_millis(300)).await;
     // The page that is leaving is not updated: it was told to go.
-    assert!(take(&air, &fake, &b).await.unwrap().replaced.is_none());
+    assert!(take(&air, &fake, &b).await.unwrap().replaced.is_empty());
     tokio::time::sleep(LEFT).await;
     assert_eq!(fake.orders(), ["ADD 36"]);
     assert_eq!(fake.picture(), one(36, "b"));
@@ -602,4 +604,153 @@ async fn without_an_answer_about_the_layers_nothing_is_sent_or_claimed() {
     assert!(fake.orders().is_empty());
     air.reconcile(&fake).await;
     assert_eq!(titles(&air), one(36, "a"));
+}
+
+type KindAndLayer = (&'static str, u16);
+const PAIRS: [(KindAndLayer, KindAndLayer); 2] = [(("lower_third", 36), ("breaking", 37)), (("breaking", 37), ("next_up", 36))];
+
+#[tokio::test]
+async fn a_title_and_breaking_news_take_the_place_of_each_other() {
+    for ((kind, layer), (next_kind, next_layer)) in PAIRS {
+        let (fake, air) = (Fake::new(), Air::default());
+        let (a, b) = (fake.save(kind, "a"), fake.save(next_kind, "b"));
+        take(&air, &fake, &fake.save("clock", "c")).await.unwrap();
+        let first = take(&air, &fake, &a).await.unwrap().graphic;
+        fake.orders();
+        fake.state().log.clear();
+        let taken = air.take(&fake, b.clone(), None, "Νίκος").await.unwrap();
+        // First the new one is confirmed, then the other goes; the corner has nothing to do with it.
+        assert_eq!(fake.orders(), [format!("ADD {next_layer}"), format!("STOP {layer}")]);
+        assert_eq!((taken.graphic.layer, taken.replaced, taken.warning), (next_layer, vec![first], None));
+        assert_eq!(titles(&air), [(next_layer, "b".into()), (38, "c".into())]);
+        let by = "Νίκος".to_string();
+        assert_eq!(fake.state().log, [("take".into(), b, by.clone()), ("down".into(), a, by)]);
+        assert_eq!(fake.state().kept.len(), 2);
+        tokio::time::sleep(LEFT).await;
+        assert_eq!(fake.picture(), titles(&air));
+    }
+}
+
+#[tokio::test]
+async fn nothing_comes_between_a_take_and_the_down_that_it_makes() {
+    let (fake, air) = (Fake::new(), Air::default());
+    let (a, b, c) = (fake.save("lower_third", "a"), fake.save("breaking", "b"), fake.save("next_up", "c"));
+    take(&air, &fake, &a).await.unwrap();
+    fake.orders();
+    fake.state().hold = Some("STOP 36");
+    let (second, third, ()) = tokio::join!(take(&air, &fake, &b), take(&air, &fake, &c), async {
+        tokio::time::timeout(Duration::from_secs(5), fake.0.held.notified()).await.expect("the take lowers the other");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(fake.state().orders, ["ADD 37", "STOP 36"], "the third waits for both");
+        fake.0.release.notify_one();
+    });
+    assert_eq!(second.unwrap().replaced[0].title, "a");
+    assert_eq!(third.unwrap().replaced[0].title, "b");
+    assert_eq!(fake.orders(), ["ADD 37", "STOP 36", "ADD 36", "STOP 37"]);
+    tokio::time::sleep(LEFT).await;
+    assert_eq!((titles(&air), fake.picture()), (one(36, "c"), one(36, "c")), "no late clear took it away");
+}
+
+#[tokio::test]
+async fn a_take_that_fails_lowers_nothing() {
+    for ((kind, layer), (next_kind, _)) in PAIRS {
+        let (fake, air) = (Fake::new(), Air::default());
+        let b = fake.save(next_kind, "b");
+        take(&air, &fake, &fake.save(kind, "a")).await.unwrap();
+        fake.state().log.clear();
+        fake.state().refuse = Some(("ADD", 501));
+        assert!(take(&air, &fake, &b).await.is_err());
+        fake.state().refuse = None;
+        fake.state().lose = Some(("ADD", false));
+        assert!(take(&air, &fake, &b).await.is_err());
+        assert!(!fake.orders().iter().any(|order| order.starts_with("STOP")));
+        assert_eq!((titles(&air), fake.picture()), (one(layer, "a"), one(layer, "a")));
+        assert!(fake.state().log.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_take_whose_down_fails_is_on_air_with_a_warning_and_both_are_in_the_record() {
+    let (fake, air) = (Fake::new(), Air::default());
+    let b = fake.save("breaking", "b");
+    take(&air, &fake, &fake.save("lower_third", "a")).await.unwrap();
+    fake.state().lose = Some(("STOP", false));
+    let taken = take(&air, &fake, &b).await.unwrap();
+    assert!(taken.replaced.is_empty());
+    let warning = taken.warning.unwrap();
+    assert!(warning.contains("The a did not come down") && warning.contains("did not answer"), "{warning}");
+    let both = [(36, "a".to_string()), (37, "b".to_string())];
+    assert_eq!((titles(&air), fake.picture()), (both.to_vec(), both.to_vec()));
+    assert_eq!(fake.state().log.iter().map(|(action, ..)| action.as_str()).collect::<Vec<_>>(), ["take", "take"]);
+    // Taken once more, it lowers the other. Then the older one is not the one that was taken last.
+    let again = take(&air, &fake, &b).await.unwrap();
+    assert_eq!((again.replaced[0].title.as_str(), again.warning), ("a", None));
+    assert!(again.graphic.since > again.replaced[0].since);
+    assert_eq!(titles(&air), one(37, "b"));
+}
+
+#[tokio::test]
+async fn a_restart_puts_back_only_the_one_that_was_taken_last() {
+    for ((kind, layer), (next_kind, next_layer)) in PAIRS {
+        for is_engine_new in [true, false] {
+            for is_aether_new in [true, false] {
+                let (fake, air) = (Fake::new(), Air::default());
+                take(&air, &fake, &fake.save(kind, "a")).await.unwrap();
+                // Both stay in the record.
+                fake.state().lose = Some(("STOP", false));
+                take(&air, &fake, &fake.save(next_kind, "b")).await.unwrap();
+                assert_eq!(fake.state().kept.len(), 2);
+                if is_engine_new {
+                    fake.restart();
+                }
+                let air = if is_aether_new { relaunched(&fake) } else { air };
+                fake.orders();
+                air.reconcile(&fake).await;
+                let order = if is_engine_new { format!("ADD {next_layer}") } else { format!("STOP {layer}") };
+                assert_eq!(fake.orders(), [order]);
+                assert_eq!((titles(&air), fake.state().kept.len()), (one(next_layer, "b"), 1));
+                tokio::time::sleep(LEFT).await;
+                fake.orders();
+                air.reconcile(&fake).await;
+                assert!(fake.orders().is_empty());
+                assert_eq!(fake.picture(), one(next_layer, "b"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn since_tells_which_was_taken_last_also_when_the_clock_went_back_or_it_was_up_before() {
+    let (fake, air) = (Fake::new(), Air::default());
+    let (a, b) = (fake.save("lower_third", "a"), fake.save("breaking", "b"));
+    take(&air, &fake, &a).await.unwrap();
+    // The clock was an hour ahead when it was taken.
+    let mut kept = fake.state().kept.clone();
+    kept[0].graphic.since += 3_600_000;
+    let mut last = kept[0].graphic.since;
+    let air = Air::new(kept);
+    air.reconcile(&fake).await;
+    // Each take leaves the other one up.
+    for id in [&b, &a, &b] {
+        fake.state().lose = Some(("STOP", false));
+        let taken = take(&air, &fake, id).await.unwrap();
+        assert!(taken.warning.is_some() && taken.graphic.since > last);
+        last = taken.graphic.since;
+    }
+    fake.restart();
+    air.reconcile(&fake).await;
+    assert_eq!((titles(&air), fake.picture()), (one(37, "b"), one(37, "b")));
+}
+
+#[tokio::test]
+async fn stop_and_all_down_reach_both_layers_of_the_place() {
+    for is_stop in [false, true] {
+        let (fake, air) = (Fake::new(), Air::default());
+        take(&air, &fake, &fake.save("lower_third", "a")).await.unwrap();
+        fake.state().lose = Some(("STOP", false));
+        take(&air, &fake, &fake.save("breaking", "b")).await.unwrap();
+        assert_eq!(air.all_down(&fake, is_stop).await.unwrap().len(), 2);
+        tokio::time::sleep(LEFT).await;
+        assert!(fake.picture().is_empty() && air.on_air().is_empty() && fake.state().kept.is_empty());
+    }
 }

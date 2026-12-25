@@ -1,4 +1,5 @@
-//! The graphics of the bar on air: layers 36 to 38, one graphic on each.
+//! The graphics of the bar on air: layers 36 to 38, one graphic on each. A title (36) and breaking
+//! news (37) cover the same part of the picture, so a take on one lowers what is up on the other.
 //!
 //! What is up is kept here and in the recovery checkpoint, with the data that were sent, so it
 //! comes back after a restart also without the bank. One order at a time: a take, a down and the
@@ -18,6 +19,8 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 const AIR_EVENT: &str = "graphics://air";
 const TEMPLATE: &str = "playout/overlay";
 const LAYERS: [u16; 3] = [CasparLayer::Titles.layer(), CasparLayer::Breaking.layer(), CasparLayer::Corner.layer()];
+/// The layers whose graphics cover the same part of the picture.
+const SAME_PLACE: [u16; 2] = [CasparLayer::Titles.layer(), CasparLayer::Breaking.layer()];
 /// A graphic leaves in 0.4 s; after this its page goes too.
 const LEAVE_TIME: Duration = Duration::from_millis(600);
 /// The page makes a long text fit. This only keeps the command short.
@@ -52,8 +55,11 @@ pub struct Shown {
 #[derive(Debug, Clone, Serialize)]
 pub struct Taken {
     pub graphic: AirGraphic,
-    /// What it took the place of. Not the same version of itself.
-    pub replaced: Option<AirGraphic>,
+    /// What it took the place of, on its own layer and on the other one of the same place. Not the
+    /// same version of itself.
+    pub replaced: Vec<AirGraphic>,
+    /// It is on air, but what it should have lowered may still be up too: why.
+    pub warning: Option<String>,
 }
 
 /// What the graphics need from outside. The tests have an engine of their own.
@@ -187,8 +193,11 @@ impl Air {
         }
 
         let is_same = before.as_ref().is_some_and(|g| g.id == content.graphic.id && g.version == content.content.version);
+        let other = other_of_place(layer);
+        let beside = other.and_then(|other| self.slot(other).up).map(|shown| shown.graphic);
         let graphic = match &before {
-            Some(same) if is_same => same.clone(),
+            // Beside another one it was taken last again, and `since` has to say so.
+            Some(same) if is_same && beside.is_none() => same.clone(),
             _ => AirGraphic {
                 layer,
                 id: content.graphic.id.clone(),
@@ -196,7 +205,8 @@ impl Air {
                 kind: content.graphic.kind.clone(),
                 name: name.clone(),
                 title: data["title"].as_str().unwrap_or_default().to_string(),
-                since: now_ms(),
+                // Later than what is up there, also when the clock of the PC went back.
+                since: now_ms().max(beside.as_ref().map_or(0, |up| up.since + 1)),
                 requested_by: plain(requested_by, MAX_REQUESTER_CHARS),
             },
         };
@@ -204,7 +214,19 @@ impl Air {
         if !is_same {
             log(station, &graphic, if before.is_some() { "replace" } else { "take" }, &graphic.requested_by);
         }
-        Ok(Taken { graphic, replaced: before.filter(|_| !is_same) })
+        let mut replaced: Vec<_> = before.filter(|_| !is_same).into_iter().collect();
+        let mut warning = None;
+        if let Some(other) = other {
+            match self.lower(station, other, false, &graphic.requested_by).await {
+                Ok(lowered) => replaced.extend(lowered),
+                Err(why) => {
+                    let what = beside.map_or_else(|| format!("What was on layer {other}"), |up| up.name);
+                    log::warn!("[Graphics] '{what}' did not come down for '{}': {why}", graphic.name);
+                    warning = Some(format!("{what} did not come down and may cover it. {why}"));
+                }
+            }
+        }
+        Ok(Taken { graphic, replaced, warning })
     }
 
     pub async fn down<S: Station>(&self, station: &S, layer: u16) -> Result<Option<AirGraphic>, String> {
@@ -212,7 +234,7 @@ impl Air {
             return Err(format!("Layer {layer} has no graphic of the bar."));
         }
         let _turn = self.0.turn.lock().await;
-        self.lower(station, layer, false).await
+        self.lower(station, layer, false, "operator").await
     }
 
     /// Every layer is tried, also after one that fails. With `is_stop` nothing comes back later,
@@ -222,7 +244,7 @@ impl Air {
         let mut down = Vec::new();
         let mut failed = None;
         for layer in LAYERS {
-            match self.lower(station, layer, is_stop).await {
+            match self.lower(station, layer, is_stop, "operator").await {
                 Ok(graphic) => down.extend(graphic),
                 Err(why) => failed = Some(why),
             }
@@ -231,7 +253,7 @@ impl Air {
     }
 
     /// Only with the turn.
-    async fn lower<S: Station>(&self, station: &S, layer: u16, is_stop: bool) -> Result<Option<AirGraphic>, String> {
+    async fn lower<S: Station>(&self, station: &S, layer: u16, is_stop: bool, requested_by: &str) -> Result<Option<AirGraphic>, String> {
         let slot = self.slot(layer);
         if slot.up.is_none() && !slot.doubt {
             return Ok(None);
@@ -248,7 +270,7 @@ impl Air {
         let graphic = slot.on_air().map(|shown| shown.graphic.clone());
         self.set(station, layer, Slot { up: None, confirmed: false, doubt: lost.is_some(), loads: slot.loads });
         if let Some(graphic) = &graphic {
-            log(station, graphic, "down", "operator");
+            log(station, graphic, "down", requested_by);
         }
         self.clear_later(station, layer, slot.loads);
         Ok(graphic)
@@ -275,10 +297,15 @@ impl Air {
     }
 
     /// After a connect and after a deploy: makes the engine and this record agree. An engine that
-    /// started again gets what was up; one that kept running has it, and gets nothing.
+    /// started again gets what was up; one that kept running has it, and gets nothing. Of two in the
+    /// same place only the one taken last stays.
     pub async fn reconcile<S: Station>(&self, station: &S) {
         let _turn = self.0.turn.lock().await;
         let look = station.look().await;
+        let beaten = {
+            let [title, breaking] = SAME_PLACE.map(|layer| self.slot(layer).up.map(|shown| shown.graphic));
+            title.zip(breaking).map(|(title, breaking)| if title.since > breaking.since { breaking.layer } else { title.layer })
+        };
         for layer in LAYERS {
             let found = match station.send(format!("INFO {PROGRAM_CHANNEL}-{layer}")).await {
                 Ok(reply) if reply.is_ok() => find_on_layer(&reply.body, layer),
@@ -295,6 +322,20 @@ impl Air {
                 }
                 continue;
             };
+            if beaten == Some(layer) {
+                match found {
+                    Found::Ours => {
+                        if let Err(why) = self.lower(station, layer, false, "operator").await {
+                            log::warn!("[Graphics] '{}' did not come down: {why}", up.graphic.name);
+                        }
+                    }
+                    Found::Empty | Found::Other => {
+                        self.set(station, layer, Slot { up: None, confirmed: false, doubt: false, loads: slot.loads });
+                    }
+                    Found::Unknown => {}
+                }
+                continue;
+            }
             let mut data = up.data.clone();
             data["look"] = look_for(look.as_ref());
             let now = Shown { data, ..up.clone() };
@@ -325,6 +366,11 @@ impl Air {
             }
         }
     }
+}
+
+/// The other layer of the same place, if there is one.
+fn other_of_place(layer: u16) -> Option<u16> {
+    SAME_PLACE.contains(&layer).then(|| if layer == SAME_PLACE[0] { SAME_PLACE[1] } else { SAME_PLACE[0] })
 }
 
 fn log<S: Station>(station: &S, graphic: &AirGraphic, action: &str, requested_by: &str) {

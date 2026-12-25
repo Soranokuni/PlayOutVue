@@ -8,10 +8,11 @@ import {
   type Graphic,
   type GraphicKind,
 } from '../../services/graphicsBank';
+import { sayAboutGraphic } from '../../composables/graphicsAirActions';
 import { activeModalName } from '../../composables/useOperatorShortcuts';
 import { contrastWithWhite } from '../../lib/contrast';
 import { rawErrorText } from '../../lib/describeError';
-import { showToast } from '../../lib/toasts';
+import { nameOnScreen } from '../../lib/graphicsAir';
 import { t } from '../../i18n';
 import BaseButton from '../ui/BaseButton.vue';
 import BaseModal from '../ui/BaseModal.vue';
@@ -81,9 +82,9 @@ const save = async () => {
   }
   try {
     if (favorite.value !== '0') await updateGraphic(saved.id, { favorite: Number(favorite.value) as FavoriteNumber });
-    showToast(t('form.saved', { name: saved.name }));
+    sayAboutGraphic(t('form.saved', { name: nameOnScreen(saved, []) }), 'success', { hint: saved.name });
   } catch (error) {
-    showToast(t('form.savedNoFavorite', { name: saved.name }), 'warning', rawErrorText(error));
+    sayAboutGraphic(t('form.savedNoFavorite', { name: nameOnScreen(saved, []) }), 'warning', { detail: rawErrorText(error), hint: saved.name });
   }
   emit('saved', saved);
 };

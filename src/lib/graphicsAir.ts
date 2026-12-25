@@ -21,6 +21,18 @@ export function graphicLayerOf(kind: string): GraphicLayer | null {
   return Object.hasOwn(graphicLayers, kind) ? (graphicLayers[kind as keyof typeof graphicLayers] as GraphicLayer) : null;
 }
 
+/** A title (36) and breaking news (37) cover the same part of the picture: a take on one lowers the other. */
+export const isSamePlace = (a: GraphicLayer, b: GraphicLayer) => a === b || (a !== 38 && b !== 38);
+
+type Named = Pick<AirGraphic, 'id' | 'name'>;
+const shortName = (name: string) => name.split(' · ')[0]!.trim() || name;
+
+/** What a name says before « · », or all of it when one of `others` would read the same. */
+export function nameOnScreen(graphic: Named, others: readonly Named[]): string {
+  const short = shortName(graphic.name);
+  return others.some((other) => other.id !== graphic.id && shortName(other.name) === short) ? graphic.name : short;
+}
+
 const text = (value: unknown) => (typeof value === 'string' ? value : '');
 
 /**

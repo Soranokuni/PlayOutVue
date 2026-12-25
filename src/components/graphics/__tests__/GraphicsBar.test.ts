@@ -10,7 +10,8 @@ import { activeModalName, resetShortcutsMountedStateForTesting, useOperatorShort
 import { useSettingsStore } from '../../../stores/settings';
 import { useRundownStore } from '../../../stores/rundown';
 import { updateGraphic } from '../../../services/graphicsBank';
-import { clearToasts, runToastAction, toasts } from '../../../lib/toasts';
+import { clearToasts, runToastAction, showToast, toasts } from '../../../lib/toasts';
+import { tooltipTextOf } from '../../../lib/tooltip';
 import ToastHost from '../../ui/ToastHost.vue';
 import GraphicsBar from '../GraphicsBar.vue';
 
@@ -101,7 +102,8 @@ describe('the graphics bar', () => {
       'Έκτακτη είδηση',
     ]);
     // The corner stands under the rating, not in the corner.
-    expect(screen.findAll('.gb-place-text').map((place) => place.text())).toEqual(['Κάτω από το σήμα', 'Τίτλος κάτω', 'Τίτλος κάτω', 'Ταινία κάτω']);
+    expect(screen.findAll('.gb-place-text').map((place) => place.text())).toEqual(['Κάτω από σήμα', 'Τίτλος κάτω', 'Τίτλος κάτω', 'Τίτλος κάτω']);
+    expect(tooltipTextOf(card(1).element)).toBe('Πρωινή παρέα · σήμα\nΠάνω δεξιά, κάτω από τη θέση του σήματος ηλικίας');
     expect(card(2).find('.picture-screen').text()).toContain('Άννα Παραδείγματος');
   });
 
@@ -199,10 +201,14 @@ describe('the graphics bar', () => {
       await open();
       await take(2);
       await click(3);
-      expect(card(3).get('.gb-replaces').text()).toBe('Βγάζει το «Άννα Παραδείγματος · παρουσίαση»');
-      // Another layer: nothing to replace.
+      expect(card(3).get('.gb-replaces').text()).toBe('Βγάζει το «Άννα Παραδείγματος»');
+      expect(tooltipTextOf(card(3).element)).toContain('Βγάζει το «Άννα Παραδείγματος · παρουσίαση»');
+      // Breaking news has a layer of its own, but stands in the same place.
       await click(4);
-      expect(card(4).find('.gb-replaces').exists()).toBe(false);
+      expect(card(4).get('.gb-replaces').text()).toBe('Βγάζει το «Άννα Παραδείγματος»');
+      // The corner is another place: nothing to replace.
+      await click(1);
+      expect(card(1).find('.gb-replaces').exists()).toBe(false);
       await click(3);
       await screen.get('.gb-chip').trigger('click', { detail: 1 });
       await wait();
@@ -235,6 +241,39 @@ describe('the graphics bar', () => {
       expect(orders()).toEqual([]);
     });
 
+    it('Ctrl+3 with the bar closed stays armed when the first list of what is on air comes late, and says what goes', async () => {
+      await open();
+      await take(2);
+      setGraphicsBarView('closed');
+      await settle();
+      mock.delayAir(1000);
+      await key('Digit3');
+      await settle();
+      expect(state(3)).toBe('armed');
+      expect(card(3).find('.gb-replaces').exists()).toBe(false);
+      await wait(1000);
+      expect(state(3)).toBe('armed');
+      expect(card(3).get('.gb-replaces').text()).toBe('Βγάζει το «Άννα Παραδείγματος»');
+      // The second list is a change.
+      await screen.get('.gb-chip').trigger('click', { detail: 1 });
+      await settle();
+      expect(state(3)).toBe('');
+    });
+
+    it('Ctrl+1 says that the graphics cannot be read, with the bar open or closed', async () => {
+      mock.bankReadable(false);
+      for (const view of ['pictures', 'closed'] as const) {
+        await open(view);
+        await key('Digit1');
+        await settle();
+        expect(toasts.value).toHaveLength(1);
+        expect(toasts.value[0]).toMatchObject({ tone: 'error', message: 'Η τράπεζα γραφικών δεν διαβάζεται. Ό,τι είναι στον αέρα μένει.' });
+        expect(toasts.value[0]!.detail).toContain('read-only');
+        clearToasts();
+        screen.unmount();
+      }
+    });
+
     it('Ctrl+G opens and closes with the view it had, also on a Greek keyboard', async () => {
       await open('closed');
       const settings = useSettingsStore();
@@ -253,14 +292,13 @@ describe('the graphics bar', () => {
       await open();
       await take(1);
       await take(2);
-      await take(4);
-      expect(screen.findAll('.gb-chip')).toHaveLength(3);
+      expect(screen.findAll('.gb-chip')).toHaveLength(2);
       setGraphicsBarView('closed');
       await settle();
       mock.calls.length = 0;
       await key('Digit0');
       expect(mock.calls).toEqual(['graphics_all_down']);
-      expect(toasts.value.at(-1)?.detail).toBe('Ήταν 3 γραφικά. Λογότυπο και σήμα έμειναν.');
+      expect(toasts.value.at(-1)?.detail).toBe('Ήταν 2 γραφικά. Λογότυπο και σήμα έμειναν.');
     });
 
     it('do nothing while typing, in a dialog, or in the trimmer', async () => {
@@ -315,7 +353,7 @@ describe('the graphics bar', () => {
       await take(1);
       expect(state(1)).toBe('');
       expect(screen.findAll('.gb-chip')).toHaveLength(0);
-      expect(toasts.value.at(-1)).toMatchObject({ tone: 'error', message: 'Δεν βγήκε στον αέρα: Πρωινή παρέα · σήμα', detail: 'CasparCG did not find the graphics page.' });
+      expect(toasts.value.at(-1)).toMatchObject({ tone: 'error', message: 'Δεν βγήκε στον αέρα: Πρωινή παρέα', hint: 'Πρωινή παρέα · σήμα', detail: 'CasparCG did not find the graphics page.' });
     });
 
     it('a down that failed says why, and what is still up still says so', async () => {
@@ -359,6 +397,108 @@ describe('the graphics bar', () => {
     });
   });
 
+  it('a take that did not lower the other graphic warns, and both are on air', async () => {
+    await open();
+    await take(2);
+    mock.stick('The other did not come down.');
+    await take(4);
+    expect([state(2), state(4)]).toEqual(['on air', 'on air']);
+    expect(toasts.value[0]).toMatchObject({ tone: 'warning', message: 'Στον αέρα: Έκτακτη είδηση', detail: 'The other did not come down.' });
+  });
+
+  describe('the messages', () => {
+    it('about a graphic take the place of each other, with the undo, and leave the others', async () => {
+      await open();
+      await take(2);
+      const other = showToast('Other', 'info', { timeoutMs: 1e6 });
+      await take(3);
+      expect(toasts.value.map((toast) => toast.message)).toEqual(['Στον αέρα: Στη συνέχεια', 'Other']);
+      expect(toasts.value[0]).toMatchObject({ detail: 'Αντικατέστησε το «Άννα Παραδείγματος».' });
+      expect(toasts.value[0]!.hint).toBe('Στον αέρα: Στη συνέχεια · Το παλιό καράβι\nΑντικατέστησε το «Άννα Παραδείγματος · παρουσίαση».');
+      mock.fail();
+      await take(1);
+      await key('Digit0');
+      expect(toasts.value.map((toast) => toast.message)).toEqual(['Κατέβηκαν όλα τα γραφικά', 'Other']);
+      // The timer of a message that has gone does not take the new one away.
+      await wait(8900);
+      expect(toasts.value).toHaveLength(2);
+      await wait(100);
+      expect(toasts.value.map((toast) => toast.id)).toEqual([other]);
+    });
+
+    it('and the chips have the short name, or the full one when two would read the same', async () => {
+      await open();
+      const id = card(2).attributes('data-graphic-id')!;
+      await take(1);
+      await take(2);
+      expect(screen.findAll('.gb-chip-name').map((chip) => chip.text())).toEqual(['Πρωινή παρέα', 'Άννα Παραδείγματος']);
+      expect(tooltipTextOf(screen.findAll('.gb-chip')[1]!.element)).toContain('Άννα Παραδείγματος · παρουσίαση');
+      await click(2);
+      await updateGraphic(id, { name: 'Πρωινή παρέα · τίτλος' });
+      await wait();
+      await take(2);
+      expect(screen.findAll('.gb-chip-name').map((chip) => chip.text())).toEqual(['Πρωινή παρέα · σήμα', 'Πρωινή παρέα · τίτλος']);
+      expect(toasts.value[0]!.message).toBe('Στον αέρα: Πρωινή παρέα · τίτλος');
+    });
+  });
+
+  it('a chip that goes gives the focus to the next one, then to the close button, and a held Enter stops there', async () => {
+    await open();
+    await take(1);
+    await take(2);
+    const chips = () => screen.findAll('.gb-chip').map((chip) => chip.element as HTMLElement);
+    const [first, second] = chips();
+    first!.focus();
+    await screen.get('.gb-chip').trigger('click', { detail: 0 });
+    await settle();
+    expect(chips()).toEqual([second]);
+    expect(document.activeElement).toBe(second);
+    const held = await key('Enter', { key: 'Enter', ctrlKey: false, repeat: true }, second);
+    expect(held.defaultPrevented).toBe(true);
+    await wait();
+    await screen.get('.gb-chip').trigger('click', { detail: 0 });
+    await settle();
+    expect(document.activeElement).toBe(screen.get('.gb-close').element);
+    expect(useSettingsStore().graphicsBarView).toBe('pictures');
+
+    // One that goes without the focus leaves it where it is.
+    await take(1);
+    (card(3).element as HTMLElement).focus();
+    await key('Digit0');
+    expect(document.activeElement).toBe(card(3).element);
+  });
+
+  it('brings the armed card and the picked tab into view, without motion when the system asks for less', async () => {
+    let isLessMotion = false;
+    vi.stubGlobal('matchMedia', () => ({ matches: isLessMotion, addEventListener() {}, removeEventListener() {} }));
+    const scrolls: Array<[string, ScrollToOptions]> = [];
+    vi.spyOn(Element.prototype, 'scrollBy').mockImplementation(function (this: Element, options: any) {
+      scrolls.push([this.classList[0]!, options]);
+    });
+    // The row shows 0 to 500. Each card and tab is 200 wide.
+    vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+      if (this.matches('.gb-cards, .gb-folders')) return new DOMRect(0, 0, 500, 30);
+      return new DOMRect([...(this.parentElement?.children ?? [])].indexOf(this) * 200, 0, 200, 30);
+    });
+    try {
+      await open('names');
+      scrolls.length = 0;
+      await key('Digit4');
+      expect(state(4)).toBe('armed');
+      expect(scrolls).toEqual([['gb-cards', { left: 300, behavior: 'smooth' }]]);
+      isLessMotion = true;
+      await key('Digit3');
+      expect(scrolls.at(-1)).toEqual(['gb-cards', { left: 100, behavior: 'auto' }]);
+      scrolls.length = 0;
+      await key('Digit2');
+      expect(scrolls).toEqual([]);
+      await screen.findAll('.segment')[3]!.trigger('click');
+      expect(scrolls).toEqual([['gb-folders', { left: 300, behavior: 'auto' }]]);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
   describe('the undo', () => {
     it('of a replacement brings the earlier one back, and does not work with the keyboard', async () => {
       await open();
@@ -375,12 +515,51 @@ describe('the graphics bar', () => {
       host.unmount();
     });
 
+    it('of breaking news brings back the title that it lowered, and of the title the breaking news', async () => {
+      await open();
+      for (const [first, second] of [[2, 4], [4, 3]] as const) {
+        await take(first);
+        await take(second);
+        expect([state(first), state(second)]).toEqual(['', 'on air']);
+        runToastAction(toasts.value[0]!.id);
+        await settle();
+        expect([state(first), state(second)]).toEqual(['on air', '']);
+        await key('Digit0');
+      }
+    });
+
+    it('does not touch what came to the other layer of the place since', async () => {
+      await open();
+      await take(2);
+      await take(3);
+      const late = toasts.value[0]!.action!;
+      mock.stick();
+      await take(4);
+      // Both are up, because the older one did not come down.
+      expect([state(3), state(4)]).toEqual(['on air', 'on air']);
+      late.run();
+      await settle();
+      expect([state(2), state(3), state(4)]).toEqual(['', 'on air', 'on air']);
+      expect(toasts.value[0]!.message).toBe('Η αναίρεση δεν έγινε');
+
+      await key('Digit0');
+      await take(2);
+      await click(2);
+      const lowered = toasts.value[0]!.action!;
+      await wait();
+      await take(4);
+      lowered.run();
+      await settle();
+      expect([state(2), state(4)]).toEqual(['', 'on air']);
+    });
+
     it('does not touch what came to the same place since', async () => {
       await open();
       await take(2);
-      const first = toasts.value.at(-1)!.id;
+      // The message has gone by now; this is an undo that was pressed at the last moment.
+      const first = toasts.value.at(-1)!.action!;
       await take(3);
-      runToastAction(first);
+      first.run();
       await settle();
       expect(state(3)).toBe('on air');
       expect(toasts.value.at(-1)?.message).toBe('Η αναίρεση δεν έγινε');
@@ -411,7 +590,7 @@ describe('the graphics bar', () => {
     expect(card(1).text()).toContain('ON AIR');
     expect(card(2).text()).toContain('AGAIN TO AIR');
     expect(card(2).get('.gb-name-text').text()).toBe('Άννα Παραδείγματος · παρουσίαση');
-    expect(screen.findAll('.segment').map((folder) => folder.text())).toEqual(['Favourites', 'Ειδήσεις', 'Εκπομπές', 'Πρόγραμμα', 'Τίτλοι', 'No folder']);
+    expect(screen.findAll('.segment').map((folder) => folder.text())).toEqual(['Favourites', 'Εκπομπές', 'Τίτλοι', 'Πρόγραμμα', 'Ειδήσεις', 'No folder']);
   });
 
   it('after it closes there is no timer, and it hears and reads nothing', async () => {

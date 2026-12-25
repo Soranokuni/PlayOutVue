@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, expect, it } from 'vitest';
 import casparLayers from '../casparLayers.json';
-import { drawPreview, graphicLayerOf, overlayPreview } from '../graphicsAir';
+import { drawPreview, graphicLayerOf, isSamePlace, overlayPreview } from '../graphicsAir';
 
 describe('the graphics of the bar', () => {
     it('go to a layer by their kind, and what the bar does not take goes to none', () => {
@@ -10,6 +10,11 @@ describe('the graphics of the bar', () => {
         expect(kinds.map(graphicLayerOf)).toEqual([null, null, null, titles, titles, breaking, corner, corner, corner, corner, corner]);
         expect([titles, breaking, corner]).toEqual([36, 37, 38]);
         expect(graphicLayerOf('toString')).toBeNull();
+    });
+
+    it('share a place when they are titles or breaking news, and the corner is a place of its own', () => {
+        expect([isSamePlace(36, 37), isSamePlace(37, 36), isSamePlace(38, 38)]).toEqual([true, true, true]);
+        expect([isSamePlace(36, 38), isSamePlace(38, 37)]).toEqual([false, false]);
     });
 
     it('draw a picture with the code of the page: text stays text, and nothing is drawn without any', () => {

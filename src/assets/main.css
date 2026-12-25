@@ -319,7 +319,7 @@
      chips and their text above 4.5:1. */
   --status-ready: #15803d;
   --status-processing: #0369a1;
-  --status-warning: #b45309;
+  --status-warning: #a84c08;
   --status-error: #be123c;
   --status-offline: #64748b;
   --status-onair: #be123c;
@@ -667,7 +667,7 @@
 
   --status-ready: #15803d;
   --status-processing: #1d4ed8;
-  --status-warning: #b45309;
+  --status-warning: #a84c08;
   --status-error: #b91c1c;
   --status-offline: #78716c;
   --status-onair: #b91c1c;

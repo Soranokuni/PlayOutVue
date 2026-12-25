@@ -1096,7 +1096,7 @@ const openTemplateDir = async () => {
           <!-- These two are not part of Save and Cancel: they change at once. -->
           <section class="settings-section">
             <h3 class="section-title">Γλώσσα / Language</h3>
-            <p class="section-hint">{{ t('settings.languageHint') }} {{ t('settings.languageProgress') }}</p>
+            <p class="section-hint language-hint">{{ t('settings.languageHint') }} {{ t('settings.languageProgress') }}</p>
             <SegmentedControl
               v-model="settings.locale"
               label="Γλώσσα / Language"
@@ -1953,6 +1953,11 @@ const openTemplateDir = async () => {
     font-size: var(--fs-xs);
     line-height: var(--lh-body);
     color: var(--text-secondary);
+}
+
+/* It is longer in Greek: the switches below stay where they are when the language changes. */
+.language-hint {
+    min-height: 2lh;
 }
 
 /* --- Fields ------------------------------------------------------------- */

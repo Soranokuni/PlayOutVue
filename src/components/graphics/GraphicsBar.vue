@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useSettingsStore } from '../../stores/settings';
 import { useRundownStore } from '../../stores/rundown';
 import { isPlayoutConnected, isPlayoutPlaying } from '../../services/playout';
 import type { Graphic } from '../../services/graphicsBank';
-import { graphicLayerOf } from '../../lib/graphicsAir';
+import { graphicLayerOf, nameOnScreen } from '../../lib/graphicsAir';
 import { vTooltip } from '../../lib/tooltip';
 import { useGraphicsBar } from '../../composables/useGraphicsBar';
 import { setGraphicsBarView } from '../../composables/graphicsBarControl';
@@ -39,7 +39,11 @@ const { graphics, isLoaded, bankProblem, load, onAir, onAirIds, armed, replaced,
 
 const isNames = computed(() => settings.graphicsBarView === 'names');
 
-const folders = computed(() => [...new Set(graphics.value.map((graphic) => graphic.folder))].sort((a, b) => Number(!a) - Number(!b) || a.localeCompare(b, 'el')));
+/** In the order they were first used. */
+const folders = computed(() => {
+  const oldestFirst = [...graphics.value].sort((a, b) => a.createdAt - b.createdAt);
+  return [...new Set(oldestFirst.map((graphic) => graphic.folder))].sort((a, b) => Number(!a) - Number(!b));
+});
 const tabs = computed(() => [
   { value: FAVORITES, label: t('bar.favorites') },
   ...folders.value.map((folder) => ({ value: folder, label: folder || t('bar.noFolder') })),
@@ -77,13 +81,21 @@ const nothing = computed<MessageKey | null>(() => {
   return graphics.value.length ? 'bar.noFavorites' : 'bar.empty';
 });
 
-const placeOf = (graphic: Graphic) => {
-  const layer = graphicLayerOf(graphic.kind);
-  if (layer === 36) return t('card.place.title');
-  if (layer === 37) return t('card.place.breaking');
+const placeOf = (graphic: Graphic): { label: string; exact: string } => {
+  if (graphicLayerOf(graphic.kind) !== 38) return { label: t('card.place.title'), exact: t('card.place.title') };
   // With the badge at the bottom the corner is free up to the top.
-  return t(String(settings.cgAdvisoryConfig.anchorPosition).startsWith('bottom') ? 'card.place.cornerFree' : 'card.place.corner');
+  return String(settings.cgAdvisoryConfig.anchorPosition).startsWith('bottom')
+    ? { label: t('card.place.cornerFree'), exact: t('card.place.cornerFreeExact') }
+    : { label: t('card.place.corner'), exact: t('card.place.cornerExact') };
 };
+
+/** Under the card of the armed graphic, when something goes away for it. */
+const replacesIn = (graphic: Graphic) =>
+  armed.value?.id === graphic.id && replaced.value.length
+    ? t('card.replaces', { name: replaced.value.map((up) => nameOnScreen(up, [...onAir.value, graphic])).join(', ') })
+    : '';
+const hintOf = (graphic: Graphic) =>
+  [graphic.name, placeOf(graphic).exact, ...(replacesIn(graphic) ? replaced.value.map((up) => t('card.replaces', { name: up.name })) : [])].join('\n');
 
 const rating = computed(() => {
   const playlist = rundown.onAirPlaylist;
@@ -108,6 +120,48 @@ const onWheel = (event: WheelEvent) => {
   row.scrollLeft += event.deltaY;
 };
 
+const bar = ref<HTMLElement | null>(null);
+
+/** Moves the row sideways, and nothing else, until the item shows. */
+const bringIntoView = (row: string, item: string) => {
+  const box = bar.value?.querySelector(row);
+  const found = box?.querySelector(item);
+  if (!box || !found) return;
+  const [outer, inner] = [box.getBoundingClientRect(), found.getBoundingClientRect()];
+  const [left, right] = [inner.left - outer.left, inner.right - outer.right];
+  const by = left < 0 ? left : Math.min(left, Math.max(0, right));
+  if (by) box.scrollBy({ left: by, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+};
+
+watch([() => armed.value?.id, replaced], () => armed.value && bringIntoView('.gb-cards', '.is-armed'), { flush: 'post' });
+
+// Also when the row gets narrower for a chip, or the names of the tabs change with the language.
+const showTab = () => bringIntoView('.gb-folders', '.is-active');
+watch([tab, query], showTab, { flush: 'post' });
+let tabsObserver: ResizeObserver | null = null;
+onMounted(() => {
+  if (typeof ResizeObserver === 'undefined') return;
+  tabsObserver = new ResizeObserver(showTab);
+  const row = bar.value!.querySelector('.gb-folders')!;
+  tabsObserver.observe(row);
+  tabsObserver.observe(row.firstElementChild!);
+});
+onBeforeUnmount(() => tabsObserver?.disconnect());
+
+// A chip that goes away with the focus gives it to the next one, or to the button that closes the bar.
+watch(onAir, async (now, before) => {
+  const chips = () => [...(bar.value?.querySelectorAll<HTMLElement>('.gb-chip') ?? [])];
+  const index = chips().indexOf(document.activeElement as HTMLElement);
+  if (index < 0 || now.some((up) => up.layer === before[index]?.layer)) return;
+  await nextTick();
+  (chips()[index] ?? bar.value?.querySelector<HTMLElement>('.gb-close'))?.focus({ preventScroll: true });
+});
+
+/** Enter that is held down does not go on to what gets the focus next. */
+const onHeldEnter = (event: KeyboardEvent) => {
+  if (event.repeat) event.preventDefault();
+};
+
 const onSaved = (graphic: Graphic) => {
   showForm.value = false;
   pickTab(graphic.folder);
@@ -116,24 +170,21 @@ const onSaved = (graphic: Graphic) => {
 </script>
 
 <template>
-  <section class="gb" :class="{ 'is-names': isNames }" data-command-scope="graphics" :aria-label="t('bar.title')">
+  <section ref="bar" class="gb" :class="{ 'is-names': isNames }" data-command-scope="graphics" :aria-label="t('bar.title')">
     <div v-if="isNames && armed" class="gb-preview" data-testid="graphic-preview">
       <GraphicPicture :content="contents.get(armed.id)">
         <span class="gb-preview-tag">{{ t('bar.ifYouAirIt') }}</span>
       </GraphicPicture>
     </div>
 
-    <div class="gb-top">
+    <div class="gb-top" @keydown.enter="onHeldEnter">
       <div class="gb-folders" @wheel="onWheel">
         <SegmentedControl :model-value="query.trim() ? null : tab" :options="tabs" :label="t('bar.folders')" @update:model-value="pickTab" />
       </div>
-      <input
-        v-model="query"
-        class="input gb-search"
-        type="search"
-        :placeholder="t('bar.search')"
-        :aria-label="t('bar.search')"
-      />
+      <div class="gb-find" :class="{ 'is-used': query }">
+        <input v-model="query" class="input gb-search" type="search" :placeholder="t('bar.search')" :aria-label="t('bar.search')" />
+        <AppIcon name="search" :size="14" />
+      </div>
       <div class="gb-now" data-testid="graphics-now">
         <span v-if="!isPlayoutConnected" class="gb-no-engine"><AppIcon name="alert" :size="14" />{{ t('bar.noEngine') }}</span>
         <span v-else class="gb-now-label">{{ t('bar.onAirNow') }}</span>
@@ -151,13 +202,14 @@ const onSaved = (graphic: Graphic) => {
           @click="lower(graphic)"
         >
           <span class="gb-dot" aria-hidden="true"></span>
-          <span class="gb-chip-name">{{ graphic.name }}</span>
+          <span class="gb-chip-name">{{ nameOnScreen(graphic, onAir) }}</span>
           <AppIcon name="close" :size="12" />
         </button>
         <span v-if="onAir.length" v-tooltip="{ text: t('bar.allDownHint'), shortcut: 'Ctrl+0' }"><Kbd>Ctrl+0</Kbd></span>
       </div>
       <BaseButton
         v-tooltip="{ text: t('bar.close'), shortcut: 'Ctrl+G' }"
+        class="gb-close"
         variant="icon"
         size="sm"
         icon="chevron-down"
@@ -166,9 +218,9 @@ const onSaved = (graphic: Graphic) => {
       />
     </div>
 
-    <div v-if="bankProblem" class="gb-problem" role="alert">
+    <div v-if="bankProblem" class="gb-cards gb-problem" role="alert">
       <AppIcon name="alert" />
-      <span>{{ t('bar.bankProblem') }} <small>{{ bankProblem }}</small></span>
+      <span v-tooltip="{ text: bankProblem }">{{ t('bar.bankProblem') }} <small>{{ bankProblem }}</small></span>
       <BaseButton size="sm" icon="refresh" @click="load">{{ t('common.retry') }}</BaseButton>
     </div>
 
@@ -176,7 +228,7 @@ const onSaved = (graphic: Graphic) => {
       <button
         v-for="graphic in cards"
         :key="graphic.id"
-        v-tooltip="{ text: replaced && armed?.id === graphic.id ? `${graphic.name}\n${t('card.replaces', { name: replaced.name })}` : graphic.name }"
+        v-tooltip="{ text: hintOf(graphic) }"
         type="button"
         class="btn gb-card"
         :class="{ 'is-onair': onAirIds.has(graphic.id), 'is-armed': armed?.id === graphic.id }"
@@ -196,8 +248,8 @@ const onSaved = (graphic: Graphic) => {
           <span class="gb-name-text">{{ graphic.name }}</span>
         </span>
         <span class="gb-place">
-          <b v-if="replaced && armed?.id === graphic.id" class="gb-replaces">{{ t('card.replaces', { name: replaced.name }) }}</b>
-          <span v-else-if="!isNames" class="gb-place-text">{{ placeOf(graphic) }}</span>
+          <b v-if="replacesIn(graphic)" class="gb-replaces">{{ replacesIn(graphic) }}</b>
+          <span v-else-if="!isNames" class="gb-place-text">{{ placeOf(graphic).label }}</span>
           <Kbd v-if="graphic.favorite">Ctrl+{{ graphic.favorite }}</Kbd>
         </span>
       </button>
@@ -220,6 +272,8 @@ const onSaved = (graphic: Graphic) => {
 <style scoped>
 .gb {
   --picture-w: 164;
+  /* The borders and paddings of a card, its picture, its name and its place. */
+  --card-h: calc(4px + 2 * var(--space-1) + var(--picture-w) * 0.5625px + var(--fs-xs) * var(--lh-body) + 20px + 2 * var(--space-0));
   position: relative;
   flex: none;
   padding: var(--space-2) var(--space-3);
@@ -234,9 +288,10 @@ const onSaved = (graphic: Graphic) => {
   margin-bottom: var(--space-2);
 }
 
-/* What gives way first: the wheel reaches the rest. What is on air never does. */
+/* When there is no room, first the search shrinks to its icon, then the chips get shorter, and only
+   then the tabs are cut: the wheel reaches the rest. The large factors make them give way in turn. */
 .gb-folders {
-  flex: 0 100 auto;
+  flex: 0 1 auto;
   min-width: 96px;
   overflow-x: auto;
   scrollbar-width: none;
@@ -245,19 +300,46 @@ const onSaved = (graphic: Graphic) => {
   max-width: none;
 }
 
+.gb-find {
+  position: relative;
+  flex: 0 10000000 190px;
+  min-width: var(--control-h-sm);
+  margin-right: auto;
+  container-type: inline-size;
+}
+.gb-find:focus-within,
+.gb-find.is-used {
+  flex-shrink: 0;
+}
+.gb-find .app-icon {
+  position: absolute;
+  top: 50%;
+  left: calc((var(--control-h-sm) - 14px) / 2);
+  transform: translateY(-50%);
+  color: var(--text-secondary);
+  pointer-events: none;
+}
 .gb-search {
-  flex: 0 1 190px;
-  min-width: 80px;
+  display: block;
   height: var(--control-h-sm);
+  padding: 0 var(--space-1) 0 var(--control-h-sm);
+}
+/* No room for the words: only the icon. */
+@container (max-width: 130px) {
+  .gb-search {
+    width: var(--control-h-sm);
+    padding-right: 0;
+    cursor: pointer;
+  }
 }
 
+/* Its parts stand in the row themselves, so that each gives way in its turn. */
 .gb-now {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: var(--space-1);
-  margin-left: auto;
+  display: contents;
   font-size: var(--fs-xs);
+}
+.gb-now > * {
+  flex: none;
 }
 .gb-now-label {
   color: var(--text-secondary);
@@ -285,6 +367,10 @@ const onSaved = (graphic: Graphic) => {
   color: var(--text-secondary);
 }
 
+.gb-now > .gb-chip {
+  flex: 0 1000 auto;
+  min-width: 90px;
+}
 .gb-chip {
   gap: var(--space-1);
   height: 22px;
@@ -299,7 +385,12 @@ const onSaved = (graphic: Graphic) => {
   background: var(--status-onair);
   color: var(--text-on-danger);
 }
+.gb-chip .app-icon {
+  flex: none;
+}
 .gb-chip-name {
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 130px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -316,8 +407,12 @@ const onSaved = (graphic: Graphic) => {
 .gb-cards {
   display: flex;
   gap: var(--space-2);
-  overflow-x: auto;
+  /* Always a scrollbar, so that the bar has one height. */
+  overflow: scroll hidden;
   padding-bottom: var(--space-1);
+}
+.gb-cards::-webkit-scrollbar-track {
+  background: transparent;
 }
 
 .gb-card {
@@ -327,7 +422,7 @@ const onSaved = (graphic: Graphic) => {
   justify-content: flex-start;
   gap: var(--space-0);
   width: calc((var(--picture-w) + 12) * 1px);
-  height: auto;
+  height: var(--card-h);
   padding: var(--space-1);
   border: 2px solid transparent;
   border-radius: var(--radius-lg);
@@ -347,6 +442,7 @@ const onSaved = (graphic: Graphic) => {
 .gb-card.is-armed,
 .gb-card.is-armed:hover:not(:disabled) {
   border-color: var(--status-armed);
+  background: var(--surface-row);
 }
 .gb-card.is-onair,
 .gb-card.is-onair:hover:not(:disabled) {
@@ -408,8 +504,12 @@ const onSaved = (graphic: Graphic) => {
   font-weight: var(--fw-regular);
   line-height: var(--lh-tight);
 }
+.gb-place .kbd {
+  flex: none;
+}
 .gb-place-text,
 .gb-replaces {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -443,16 +543,21 @@ const onSaved = (graphic: Graphic) => {
 }
 
 .gb-problem {
-  display: flex;
   align-items: center;
-  gap: var(--space-2);
-  padding: var(--space-2);
   color: var(--status-warning);
   font-size: var(--fs-sm);
+}
+/* As high as the cards that are not there. */
+.gb-problem::before {
+  content: '';
+  height: var(--card-h);
 }
 .gb-problem span {
   flex: 1;
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .gb-problem small {
   color: var(--text-secondary);
@@ -460,14 +565,19 @@ const onSaved = (graphic: Graphic) => {
 }
 
 /* Names only: one row of buttons. The picture shows above the bar, for the armed one. */
+.is-names {
+  --card-h: 34px;
+}
 .is-names .gb-card {
   flex-direction: row;
   align-items: center;
   gap: var(--space-2);
   width: auto;
   max-width: 340px;
-  height: var(--control-h-md);
   padding: 0 var(--space-2);
+}
+.is-names .gb-card.is-armed {
+  max-width: 100%;
 }
 .is-names .gb-name {
   padding: 0;
@@ -475,6 +585,12 @@ const onSaved = (graphic: Graphic) => {
 .is-names .gb-place {
   flex: none;
   max-width: 180px;
+}
+/* What goes away is read in full when there is room, and gives way before the name of the card. */
+.is-names .gb-place:has(.gb-replaces) {
+  flex: 0 1000 auto;
+  min-width: 180px;
+  max-width: none;
 }
 .is-names .gb-state {
   position: static;

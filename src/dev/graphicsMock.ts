@@ -1,7 +1,7 @@
 import { watch } from 'vue';
 import { isCasparConnected, isCasparPlaying } from '../services/caspar';
 import type { AirGraphic } from '../lib/graphicsAir';
-import { graphicLayerOf } from '../lib/graphicsAir';
+import { graphicLayerOf, isSamePlace } from '../lib/graphicsAir';
 import type { Graphic, GraphicContent, GraphicInput, GraphicKind, GraphicPatch } from '../services/graphicsBank';
 import { useRundownStore, type ComplianceRating } from '../stores/rundown';
 
@@ -40,6 +40,8 @@ let ids = 0;
 let isBankBroken = false;
 let isEngineAway = false;
 let nextFailure = '';
+let stuck = '';
+let airDelay = 0;
 /** Every command that the page sent, for a look at what a click does. */
 export const calls: string[] = [];
 
@@ -102,13 +104,18 @@ const commands: Record<string, (args: any) => unknown> = {
     emit('graphics://bank-changed', id);
     return bank.find((graphic) => graphic.id === id);
   },
-  graphics_on_air: () => [...onAir],
+  graphics_on_air: async () => {
+    if (airDelay) await new Promise((resolve) => setTimeout(resolve, airDelay));
+    return [...onAir];
+  },
   graphics_take: ({ id, version, requestedBy }) => {
     order();
     const found = bank.find((graphic) => graphic.id === id);
     const layer = found && graphicLayerOf(found.kind);
     if (!layer) throw 'There is no such graphic.';
-    const replaced = onAir.find((graphic) => graphic.layer === layer) ?? null;
+    const warning = stuck || null;
+    stuck = '';
+    const replaced = onAir.filter((graphic) => (warning ? graphic.layer === layer : isSamePlace(graphic.layer, layer)));
     const graphic: AirGraphic = {
       layer,
       id,
@@ -116,12 +123,12 @@ const commands: Record<string, (args: any) => unknown> = {
       kind: found.kind,
       name: found.name,
       title: String(found.data.title),
-      since: Date.now(),
+      since: Math.max(Date.now(), ...onAir.map((other) => other.since + 1)),
       requestedBy,
     };
-    onAir = [...onAir.filter((other) => other !== replaced), graphic];
+    onAir = [...onAir.filter((other) => !replaced.includes(other)), graphic];
     heard();
-    return { graphic, replaced };
+    return { graphic, replaced, warning };
   },
   graphics_down: ({ layer }) => {
     order();
@@ -150,6 +157,9 @@ const order = () => {
 export function start() {
   bank = [];
   onAir = [];
+  nextFailure = stuck = '';
+  airDelay = 0;
+  isBankBroken = false;
   ROWS.forEach((row, i) => add(row, i < 4 ? ((i + 1) as 1 | 2 | 3 | 4) : null));
   const page = window as any;
   page.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: (_event: string, id: number) => listeners.delete(id) };
@@ -181,6 +191,16 @@ export function engine(isThere: boolean) {
 /** The next take or down fails with this text. */
 export function fail(why = 'CasparCG refused the graphic (code 500).') {
   nextFailure = why;
+}
+
+/** The next take is on air, but does not lower what is on the other layer of its place. */
+export function stick(why = 'The other graphic did not come down and may cover it. CasparCG did not answer: timeout') {
+  stuck = why;
+}
+
+/** The answer to what is on air comes this much later, as from a busy PC. */
+export function delayAir(ms = 1500) {
+  airDelay = ms;
 }
 
 /** The bank cannot be read, or can again. */

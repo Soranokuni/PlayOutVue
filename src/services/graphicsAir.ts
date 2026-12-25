@@ -9,8 +9,10 @@ import type { AirGraphic, GraphicLayer } from '../lib/graphicsAir';
 
 export interface TakenGraphic {
   graphic: AirGraphic;
-  /** What it took the place of on its layer, also an other version of itself. */
-  replaced: AirGraphic | null;
+  /** What it took the place of, on its layer or on the other one of the same place; also an other version of itself. */
+  replaced: AirGraphic[];
+  /** It is on air, but what it should have lowered may still be up too: why. */
+  warning: string | null;
 }
 
 /** Without a `version`, the current one. */

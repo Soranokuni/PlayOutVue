@@ -9,12 +9,11 @@ import {
   type Graphic,
   type GraphicContent,
 } from '../services/graphicsBank';
-import { graphicLayerOf, type AirGraphic } from '../lib/graphicsAir';
+import { graphicLayerOf, isSamePlace, type AirGraphic } from '../lib/graphicsAir';
 import { rawErrorText } from '../lib/describeError';
-import { showToast } from '../lib/toasts';
 import { t } from '../i18n';
 import { attachGraphicsBar, detachGraphicsBar } from './graphicsBarControl';
-import { lowerFromAir, takeToAir } from './graphicsAirActions';
+import { lowerFromAir, sayAboutGraphic, takeToAir } from './graphicsAirActions';
 
 /** How long an armed graphic waits for the second press. */
 export const ARM_MS = 6000;
@@ -36,10 +35,14 @@ export function useGraphicsBar(onFavorite: () => void) {
   const onAirIds = computed(() => new Set(onAir.value.map((graphic) => graphic.id)));
 
   const armed = shallowRef<Graphic | null>(null);
+  const inPlaceOf = (graphic: Graphic, from: AirGraphic[]) => {
+    const layer = graphicLayerOf(graphic.kind);
+    return layer ? from.filter((up) => isSamePlace(up.layer, layer)) : [];
+  };
   /** What the armed one takes the place of. */
   const replaced = computed(() => {
     const next = armed.value;
-    return next && onAir.value.find((up) => up.layer === graphicLayerOf(next.kind) && up.id !== next.id);
+    return next ? inPlaceOf(next, onAir.value).filter((up) => up.id !== next.id) : [];
   });
 
   let armTimer: ReturnType<typeof setTimeout> | undefined;
@@ -84,7 +87,7 @@ export function useGraphicsBar(onFavorite: () => void) {
     // The one next to it moves under the pointer when a chip goes.
     if (busy.has(graphic.id) || performance.now() - lowerAt < DOUBLE_CLICK_MS) return;
     lowerAt = performance.now();
-    void order(graphic.id, () => lowerFromAir(graphic));
+    void order(graphic.id, () => lowerFromAir(graphic, onAir.value));
   };
 
   const press = (graphic: Graphic, byKeyboard = false) => {
@@ -101,7 +104,7 @@ export function useGraphicsBar(onFavorite: () => void) {
     } else {
       const { version, name } = { version: armed.value!.currentVersion, name: graphic.name };
       disarm();
-      void order(graphic.id, () => takeToAir(graphic.id, version, name));
+      void order(graphic.id, () => takeToAir(graphic.id, version, name, onAir.value));
     }
   };
 
@@ -111,9 +114,13 @@ export function useGraphicsBar(onFavorite: () => void) {
       early = number;
       return;
     }
+    if (bankProblem.value) {
+      sayAboutGraphic(t('bar.bankProblem'), 'error', { detail: bankProblem.value });
+      return;
+    }
     const graphic = graphics.value.find((one) => one.favorite === number);
     if (!graphic) {
-      showToast(t('air.noFavorite', { number }), 'info');
+      sayAboutGraphic(t('air.noFavorite', { number }), 'info');
       return;
     }
     onFavorite();
@@ -138,17 +145,17 @@ export function useGraphicsBar(onFavorite: () => void) {
     isLoaded.value = true;
     const pressed = early;
     early = null;
-    if (pressed && !bankProblem.value) favorite(pressed);
+    if (pressed) favorite(pressed);
   };
 
+  let hasHeard = false;
   const hearAir = (list: AirGraphic[]) => {
-    const on = (from: AirGraphic[], layer: number | null) => {
-      const up = from.find((graphic) => graphic.layer === layer);
-      return up && `${up.id} ${up.version}`;
-    };
+    const next = armed.value;
+    const on = (from: AirGraphic[]) => next && inPlaceOf(next, from).map((up) => `${up.id} ${up.version}`).sort().join();
     // The place of the armed one changed under the operator's hand: what the card said is not true any more.
-    const layer = armed.value && graphicLayerOf(armed.value.kind);
-    if (layer && on(list, layer) !== on(lastHeard.value, layer)) disarm();
+    // The first list is not a change. It can come after a graphic is armed, and then the card says more.
+    if (hasHeard && on(list) !== on(lastHeard.value)) disarm();
+    hasHeard = true;
     lastHeard.value = list;
   };
 
@@ -167,14 +174,8 @@ export function useGraphicsBar(onFavorite: () => void) {
 
   onMounted(async () => {
     early = attachGraphicsBar(control);
-    let hasHeard = false;
     await Promise.all([
-      hear(
-        onGraphicsAir((list) => {
-          hasHeard = true;
-          hearAir(list);
-        }),
-      ),
+      hear(onGraphicsAir(hearAir)),
       hear(
         onBankChanged((id) => {
           if (id === null || id === armed.value?.id) disarm();

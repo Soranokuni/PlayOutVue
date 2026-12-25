@@ -16,8 +16,8 @@
 //! | 33    | On-demand crawl      | CG template     | User-toggled, live UPDATE  |
 //! | 34    | TP (product placement) badge | Image   | Per item                   |
 //! | 35    | Station ID (reserved for future animated ID sting; currently same image as 30) | reserved | — |
-//! | 36    | Graphics bar: lower third, next up | CG template `playout/overlay` | Taken and lowered by the operator; STOP lowers it |
-//! | 37    | Graphics bar: breaking news | the same | the same |
+//! | 36    | Graphics bar: lower third, next up | CG template `playout/overlay` | Taken and lowered by the operator; a take on 37 lowers it; STOP lowers it |
+//! | 37    | Graphics bar: breaking news, in the same place of the picture | the same | the same; a take on 36 lowers it |
 //! | 38    | Graphics bar: corner (show, clock, tag) | the same | the same |
 
 #![allow(dead_code)]
