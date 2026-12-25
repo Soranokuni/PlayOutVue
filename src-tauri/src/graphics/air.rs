@@ -119,6 +119,8 @@ struct Slot {
     confirmed: bool,
     /// The reply to a command was lost: the layer may have something else than `up`.
     doubt: bool,
+    /// The operator asked for it to come down, and no reply came. The next check does it.
+    leaving: bool,
     /// How many times a page was loaded. The clear after a down compares it.
     loads: u64,
     /// The connection on which it was confirmed.
@@ -165,6 +167,8 @@ struct Inner {
     checks: AtomicU64,
     /// When the checkpoint was last given what is up.
     kept_at: AtomicI64,
+    /// When a check ended without an answer about every layer. 0: the last one had them all.
+    gave_up_at: AtomicI64,
 }
 
 #[derive(Clone, Default)]
@@ -196,7 +200,7 @@ impl Air {
         let before = {
             let mut slots = self.0.slots.lock();
             let before = std::mem::replace(&mut slots[i], slot.clone());
-            if before.up != slot.up {
+            if before.up != slot.up || before.leaving != slot.leaving {
                 self.keep(station, &slots);
             }
             before
@@ -209,15 +213,23 @@ impl Air {
 
     fn keep<S: Station>(&self, station: &S, slots: &[Slot; 3]) {
         self.0.kept_at.store(station.now(), Ordering::SeqCst);
-        station.keep(slots.iter().filter_map(|slot| slot.up.clone()).collect());
+        station.keep(slots.iter().filter(|slot| !slot.leaving).filter_map(|slot| slot.up.clone()).collect());
     }
 
-    /// The engine answered: what is confirmed is still on air. Does not wait for the turn. Only for
-    /// what was confirmed on this very connection: another engine may answer now, and until the check
-    /// nobody knows what that one has. `true`: that check is needed. A connect can happen inside a
-    /// command, and nobody else hears of it.
-    #[must_use]
-    pub fn seen<S: Station>(&self, station: &S) -> bool {
+    /// The engine answered. A connect can happen inside a command, and nobody else hears of it: then
+    /// the check starts here. Also when the last one ended without an answer, but not each time.
+    pub async fn seen<S: Station>(&self, station: &S) {
+        let gave_up_at = self.0.gave_up_at.load(Ordering::SeqCst);
+        let is_time = gave_up_at != 0 && station.now().abs_diff(gave_up_at) >= KEEP_SEEN_EVERY.unsigned_abs();
+        if self.still_up(station) || is_time {
+            self.reconcile(station).await;
+        }
+    }
+
+    /// What is confirmed is still on air. Does not wait for the turn. Only for what was confirmed on
+    /// this very connection: another engine may answer now, and until the check nobody knows what
+    /// that one has. `true`: that check is needed.
+    fn still_up<S: Station>(&self, station: &S) -> bool {
         let (now, connection) = (station.now(), station.connection());
         let mut slots = self.0.slots.lock();
         let (mut is_any, mut is_other) = (false, false);
@@ -292,6 +304,7 @@ impl Air {
             up: Some(Shown { graphic: graphic.clone(), data, seen_at: station.now() }),
             confirmed: true,
             doubt: false,
+            leaving: false,
             loads,
             connection: station.connection(),
         });
@@ -349,11 +362,11 @@ impl Air {
             Err(failure) => (false, Some(failure.why())),
         };
         if let Some(why) = lost.as_ref().filter(|_| !is_stop) {
-            self.set(station, layer, Slot { doubt: true, ..slot });
+            self.set(station, layer, Slot { doubt: true, leaving: slot.up.is_some(), ..slot });
             return Err(why.clone());
         }
         let graphic = slot.up.as_ref().filter(|_| slot.confirmed || was_there).map(|shown| shown.graphic.clone());
-        self.set(station, layer, Slot { up: None, confirmed: false, doubt: lost.is_some(), ..slot });
+        self.set(station, layer, Slot { up: None, confirmed: false, doubt: lost.is_some(), leaving: false, ..slot });
         if let Some(graphic) = &graphic {
             log(station, graphic, "down", requested_by);
         }
@@ -384,10 +397,11 @@ impl Air {
     /// After a connect and after a deploy: makes the engine and this record agree. An engine that
     /// started again gets what was up a short time ago (`COMES_BACK_WITHIN`); one that kept running
     /// has it, however old it is, and gets nothing. Of two in the same place only the one taken last
-    /// stays. A layer that the engine does not tell about is asked again for a few seconds, and
+    /// stays, and one that was asked to come down does. A layer that the engine does not tell about is asked again for a few seconds, and
     /// meanwhile nobody says that its graphic is on air.
     pub async fn reconcile<S: Station>(&self, station: &S) {
         let mine = self.0.checks.fetch_add(1, Ordering::SeqCst) + 1;
+        self.0.gave_up_at.store(0, Ordering::SeqCst);
         let mut open = LAYERS.map(|layer| (layer, None)).to_vec();
         let mut pauses = ASK_AGAIN.into_iter();
         loop {
@@ -404,6 +418,7 @@ impl Air {
                 return;
             }
             let Some(pause) = pauses.next() else {
+                self.0.gave_up_at.store(station.now(), Ordering::SeqCst);
                 log::warn!("[Graphics] CasparCG did not say what is on layers {:?}", open.iter().map(|(layer, _)| layer).collect::<Vec<_>>());
                 return;
             };
@@ -440,7 +455,7 @@ impl Air {
                 }
                 continue;
             };
-            if beaten == Some(layer) {
+            if beaten == Some(layer) || slot.leaving {
                 match found {
                     Found::Ours => {
                         if let Err(why) = self.lower(station, layer, false, "operator").await {
@@ -448,7 +463,7 @@ impl Air {
                         }
                     }
                     Found::Empty | Found::Other => {
-                        self.set(station, layer, Slot { up: None, confirmed: false, doubt: false, ..slot });
+                        self.set(station, layer, Slot { up: None, confirmed: false, doubt: false, leaving: false, ..slot });
                     }
                 }
                 continue;
@@ -478,6 +493,7 @@ impl Air {
                             up: Some(Shown { seen_at: station.now(), ..now }),
                             confirmed: true,
                             doubt: false,
+                            leaving: false,
                             loads: slot.loads + 1,
                             connection: station.connection(),
                         },
@@ -694,9 +710,7 @@ pub async fn graphics_reconcile<R: Runtime>(app: AppHandle<R>) -> Result<(), Str
 /// For `services/caspar.ts`, after every heartbeat that the engine answered.
 #[tauri::command]
 pub async fn graphics_seen<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
-    if air(&app).seen(&app) {
-        air(&app).reconcile(&app).await;
-    }
+    air(&app).seen(&app).await;
     Ok(())
 }
 
