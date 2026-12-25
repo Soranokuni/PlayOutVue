@@ -314,51 +314,62 @@ describe('timing and content, without the reference', () => {
 })
 
 /**
- * What the Studio's "What is on air" and fixed text do to the rows on air today.
- * The rule: badge, explanation and warnings come from the row alone, so every
- * case below must look like the first one. The marked ones do not. They are
- * known, seen in the engine too, and A1 mends them: `wrong` names the rows that
- * are wrong today, all of them, so the test turns red as soon as one comes
- * right or another breaks. A mended case loses its `known`.
+ * Badge, explanation and warnings come from the row alone. What the Studio last
+ * showed ("What is on air") and the fixed text of a preset change nothing on
+ * air, whether they come with the row or are baked into the template, and in
+ * whatever order the rows follow each other. An old preset has both: it wrote
+ * "16" beside the badge of a 12, or showed no badge at all.
  */
 describe('the settings of the Studio leave the badge alone', () => {
   const FIXED = 'ΚΑΤΑΛΛΗΛΟ ΑΝΩ ΤΩΝ 16 ΕΤΩΝ'
-  const rows = [...['k', '8', '12', '16', '18'].map((r) => row(r, '')), row('12', 'violence sex'), row('12', '', { badgeOnly: true })]
-  // Row 16 says "16" anyway, and a row with the badge alone has no text to get wrong.
-  const wrongAge = { fault: 'wrong age', wrong: rows.filter((r) => r.rating !== '16' && !r.badgeOnly).map(rowName) }
-  const noBadge = { fault: 'no badge', wrong: rows.map(rowName) }
-  const cases: { mode: string; text: string; how: 'first' | 'next'; known?: typeof wrongAge }[] = [
-    { mode: 'combo', text: '', how: 'first' },
-    { mode: 'combo', text: '', how: 'next' },
-    { mode: 'combo', text: FIXED, how: 'first', known: wrongAge },
-    { mode: 'combo', text: FIXED, how: 'next', known: wrongAge },
-    { mode: 'rating', text: '', how: 'first' },
-    { mode: 'rating', text: '', how: 'next' },
-    { mode: 'rating', text: FIXED, how: 'first', known: wrongAge },
-    { mode: 'rating', text: FIXED, how: 'next', known: wrongAge },
-    { mode: 'logo', text: '', how: 'first', known: noBadge },
-    { mode: 'logo', text: '', how: 'next' },
-    { mode: 'logo', text: FIXED, how: 'first', known: noBadge },
-    { mode: 'logo', text: FIXED, how: 'next', known: wrongAge },
-  ]
-  for (const { mode, text, how, known } of cases) {
-    const name = `"${mode}", ${text ? 'fixed text "16"' : 'no fixed text'}, ${how === 'first' ? 'first row after a CLEAR' : 'rows after it'}`
-    it(known ? `KNOWN, for A1 (${known.fault}): ${name}` : name, async () => {
-      const page = stage.pages[0]
-      const jobs = rows.map((r) => ({ ...job(r), candidate: forLayers(livePayload(r, { ...styling, displayMode: mode, customText: text })) }))
-      const wrong: string[] = []
-      if (how === 'next') {
-        await open(page)
-        await page.run((a: any, b: any) => (compare(a, b), null), [jobs[0]], [1])
-      }
-      for (const j of jobs) {
-        if (how === 'first') await open(page)
-        const { found } = await page.run((a: any, b: any) => compare(a, b, 1), [j], EVERY_ROW)
-        if (found.length) wrong.push(j.name)
-      }
-      expect(wrong).toEqual(known?.wrong ?? [])
-    })
+  const rows = [...['k', '8', '12', '16', '18'].map((r) => row(r, '')), row('12', 'violence sex'), row('12', '', { badgeOnly: true }), row('none', '')]
+  const modes = ['combo', 'rating', 'logo']
+  const looks = modes.flatMap((displayMode) => ['', FIXED].map((customText) => ({ displayMode, customText })))
+  const called = (look: (typeof looks)[number]) => `"${look.displayMode}", ${look.customText ? 'fixed text "16"' : 'no fixed text'}`
+  const jobFor = (r: Row, look: object) => ({ ...job(r), candidate: forLayers(livePayload(r, { ...styling, ...look })) })
+  /** The template as a deploy leaves it: with that preset baked in, or with none. */
+  const baked = (look?: (typeof looks)[number]) => {
+    if (!look) return change('baked-nothing', 'let BAKED_DEFAULT_PRESET = ', 'let BAKED_DEFAULT_PRESET = null, NOT_BAKED = '), 'baked-nothing'
+    const name = `baked-${looks.indexOf(look)}`
+    change(name, '"displayMode":"combo"', `"displayMode":"${look.displayMode}"`, '"customText":""', `"customText":"${look.customText}"`)
+    return name
   }
+
+  it('finds the preset in the template', () => {
+    const source = readFileSync(path.join(TEMPLATES, 'advisory.html'), 'utf8')
+    for (const text of ['let BAKED_DEFAULT_PRESET = {', '"displayMode":"combo"', '"customText":""']) expect(source.split(text).length, text).toBe(2)
+  })
+
+  it.each([undefined, ...looks].map((look) => ({ name: look ? called(look) : 'nothing', look })))(
+    'baked in $name, the first row after a CLEAR, with every look',
+    async ({ look }) => {
+      const root = baked(look)
+      const wrong: string[] = []
+      await spread(looks.flatMap((sent) => rows.map((r) => ({ sent, r }))), async (page, { sent, r }) => {
+        await open(page, root)
+        const { found } = await page.run((a: any, b: any) => compare(a, b, 1), [jobFor(r, sent)], EVERY_ROW)
+        if (found.length) wrong.push(`${rowName(r)}, sent ${called(sent)}`)
+      })
+      expect(wrong).toEqual([])
+    },
+  )
+
+  it.each([undefined, ...looks].map((look) => ({ name: look ? called(look) : 'nothing', look })))(
+    'baked in $name, rows one after the other and every change of look between them',
+    async ({ look }) => {
+      const root = baked(look)
+      const found: any[] = []
+      await spread(looks, async (page, from) => {
+        const jobs = looks.flatMap((to) => rows.flatMap((r, n) => [
+          { ...jobFor(r, from), name: `${rowName(r)}, ${called(from)}` },
+          { ...jobFor(rows[(n + 2) % rows.length]!, to), name: `${rowName(rows[(n + 2) % rows.length]!)}, ${called(to)} after ${called(from)}` },
+        ]))
+        await open(page, root)
+        found.push(...(await page.run((a: any, b: any) => compare(a, b), jobs, EVERY_ROW)).found)
+      })
+      expect(found).toEqual([])
+    },
+  )
 })
 
 describe('a deliberate fault is noticed', () => {

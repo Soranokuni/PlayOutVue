@@ -2,6 +2,7 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
+import { buildAdvisoryCgData, NO_ADVISORY_SVGS } from '../advisoryPayload';
 
 /**
  * On-air guard tests for the CG advisory template.
@@ -274,6 +275,56 @@ describe('CG advisory: on-air runtime', () => {
         // And a normally tagged type can be switched off.
         update({ content_type: 'movie', show_tag: 'movie', styling: { tagEnabled: { movie: false } } });
         expect(activeTag()).toBe('none');
+    });
+
+    describe('the rating on air comes from the row, never from a setting of the studio', () => {
+        const update = (data: unknown) => (window as unknown as { update: (d: unknown) => void }).update(data);
+        const shows = () => ({
+            badge: document.getElementById('advisory-stage')!.style.display !== 'none',
+            logo: document.getElementById('station-logo-stage')!.style.display !== 'none',
+            number: document.getElementById('stencil-text')!.textContent,
+            words: document.querySelector('#slot-primary .advisory-text')?.textContent ?? null,
+        });
+        const WORDS: Record<string, string> = {
+            k: 'ΚΑΤΑΛΛΗΛΟ ΓΙΑ ΟΛΟΥΣ',
+            8: 'ΚΑΤΑΛΛΗΛΟ ΑΝΩ ΤΩΝ 8 ΕΤΩΝ',
+            12: 'ΚΑΤΑΛΛΗΛΟ ΑΝΩ ΤΩΝ 12 ΕΤΩΝ',
+            16: 'ΚΑΤΑΛΛΗΛΟ ΑΝΩ ΤΩΝ 16 ΕΤΩΝ',
+            18: 'ΚΑΤΑΛΛΗΛΟ ΑΝΩ ΤΩΝ 18 ΕΤΩΝ',
+        };
+        const FIXED = WORDS[16]!;
+        const row = (rating: string, styling: object, over: object = {}) => buildAdvisoryCgData(
+            { type: 'media', complianceRating: rating, complianceText: '', complianceDescriptors: [], ...over } as any,
+            { cgAdvisoryConfig: styling as any },
+            NO_ADVISORY_SVGS,
+        );
+        const modes = ['combo', 'rating', 'logo'];
+
+        for (const from of modes) for (const to of modes) for (const customText of ['', FIXED]) {
+            it(`${from} then ${to}, ${customText ? 'fixed text' : 'no fixed text'}`, () => {
+                for (const rating of Object.keys(WORDS)) {
+                    for (const displayMode of [from, to]) {
+                        const styling = { displayMode, customText };
+                        const number = rating === 'k' ? 'Κ' : rating; // the badge has a Greek Κ
+                        update(row(rating, styling));
+                        expect(shows(), `${rating}, ${displayMode}`).toEqual({ badge: true, logo: true, number, words: WORDS[rating] });
+
+                        // The badge alone keeps its badge, and has no words.
+                        update(row(rating, styling, { complianceText: '__LOGO_ONLY__' }));
+                        expect(shows(), `${rating}, badge only, ${displayMode}`).toEqual({ badge: true, logo: true, number, words: null });
+
+                        // With a warning the explanation is still that of the rating.
+                        update(row(rating, styling, { complianceText: 'ΠΕΡΙΕΧΕΙ ΣΚΗΝΕΣ ΒΙΑΣ', complianceDescriptors: ['violence'] }));
+                        expect(shows(), `${rating}, violence, ${displayMode}`).toEqual({ badge: true, logo: true, number, words: WORDS[rating] });
+                        expect(document.getElementById('slot-warning-violence')).not.toBeNull();
+
+                        // A row without a rating shows the logo alone.
+                        update(row('none', styling));
+                        expect(shows(), `none, ${displayMode}`).toMatchObject({ badge: false, logo: true, words: null });
+                    }
+                }
+            });
+        }
     });
 
     it('keeps the on-air console silent', () => {
