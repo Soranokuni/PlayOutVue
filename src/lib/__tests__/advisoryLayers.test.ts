@@ -169,13 +169,60 @@ describe('who draws the logo', () => {
 });
 
 describe.each(['advisory.html', 'logo.html'])('the first paint of %s', (file) => {
-    it.each(['update', 'play'] as const)('waits in the engine for %s()', (first) => {
+    const isLogoPage = file === 'logo.html';
+    const badge = () => !isLogoPage && el('advisory-stage').style.display !== 'none';
+
+    it('waits in the engine for the data of the row, however long it takes', () => {
         const page = open(file, { engine: true });
-        page.pass(1);
+        page.pass(60);
         expect(waits()).toBe(true);
-        if (first === 'update') page.update(payload());
-        else page.play();
+        page.update(payload({ rating: '12' }));
         expect(waits()).toBe(false);
+        page.pass(3);
+        if (!isLogoPage) expect(el('stencil-text').textContent).toBe('12');
+        // The limit of a page without data is over with the first data.
+        page.play();
+        page.pass(5);
+        expect(tag()).toBe('MOVIE TIME');
+        expect(badge()).toBe(!isLogoPage);
+    });
+
+    it.each([
+        ['no data at all', []],
+        ['broken data', ['{not json']],
+        ['empty data', ['']],
+        ['data without a rating', ['{"show_station_logo":true}']],
+        ['broken data, twice', ['{', '{']],
+    ])('without data: the logo of the last deploy after 1 s, and never a rating that nobody sent (%s)', (_name, updates) => {
+        const page = open(file, { engine: true });
+        updates.forEach((data) => page.update(data));
+        page.play();
+        page.pass(0.9);
+        expect(waits()).toBe(true);
+        page.pass(0.2);
+        expect(waits()).toBe(false);
+        for (const seconds of [0, 1, 5, 40]) {
+            page.pass(seconds);
+            expect(el('station-logo-stage').style.display).toBe('flex');
+            expect(badge()).toBe(false);
+            expect(tag()).toBe('');
+        }
+        // The next row is shown as ever.
+        page.update(payload());
+        page.pass(3);
+        expect(tag()).toBe('MOVIE TIME');
+        expect(badge()).toBe(!isLogoPage);
+    });
+
+    it('does not wait for the limit when the data comes after play()', () => {
+        const page = open(file, { engine: true });
+        page.play();
+        page.pass(0.5);
+        page.update(payload());
+        expect(waits()).toBe(false);
+        page.pass(10);
+        expect(tag()).toBe('MOVIE TIME');
+        expect(badge()).toBe(!isLogoPage);
     });
 
     it('comes at once in a browser', () => {
@@ -183,10 +230,15 @@ describe.each(['advisory.html', 'logo.html'])('the first paint of %s', (file) =>
         expect(waits()).toBe(false);
     });
 
-    it('is not lost when the data is broken', () => {
-        const page = open(file, { engine: true });
-        page.update('{not json');
-        expect(waits()).toBe(false);
+    it.runIf(!isLogoPage)('brings no second logo when broken data says that layer 30 has it', () => {
+        for (const data of ['{"rating":"16","logo_layer":30,', '{"logo_layer": 30}']) {
+            const page = open(file, { engine: true });
+            page.update(data);
+            page.play();
+            page.pass(5);
+            expect(el('station-logo-stage').style.display).toBe('none');
+            expect(badge()).toBe(false);
+        }
     });
 });
 
