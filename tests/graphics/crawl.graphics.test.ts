@@ -57,9 +57,10 @@ const look = (name: string) => page.run((side: string) => {
   return [strip.opacity, strip.transform, strip.backgroundImage, strip.borderTopColor, css('crawl-badge').backgroundColor, doc.body.innerText]
 }, name)
 const sameLook = async () => expect(await look('candidate')).toEqual(await look('reference'))
-const samePixels = async (most = 3) => {
-  const difference = pixelDifference(await shoot(page, 'reference', true), await shoot(page, 'candidate', true))
+const samePixels = async (most = 3, pixels = Infinity) => {
+  const difference = pixelDifference(await shoot(page, 'reference', true), await shoot(page, 'candidate', true), 3)
   expect(difference.most, `${difference.pixels} pixels`).toBeLessThanOrEqual(most)
+  expect(difference.pixels).toBeLessThanOrEqual(pixels)
 }
 
 const TEXTS = {
@@ -88,8 +89,9 @@ describe('the text is where it always was', () => {
       t > at && (await pass(Math.round((t - at) * 50) / 50))
       at = t
       await sameLook()
-      // Between two lines of pixels Chrome shades the two edges of the strip by how it cached them.
-      await samePixels(t < 0.4 ? 64 : 3)
+      // The clock of the test holds the slide between two lines of pixels, and there Chrome shades
+      // the edges of the strip in another way: a few lines of the picture, and no more.
+      await (t < 0.4 ? samePixels(64, 4 * 1920) : samePixels())
     }
     await send({ text: TEXTS.Greek, badge: 'Έκτακτο', emergency: true })
     await pass(0.7)

@@ -204,8 +204,8 @@ function pixelsOf(base64) {
   return { out, size }
 }
 
-/** Largest difference of one colour value, and how many pixels differ. */
-export function pixelDifference(a, b) {
+/** Largest difference of one colour value, and how many pixels differ by more than `slight`. */
+export function pixelDifference(a, b, slight = 0) {
   const [x, y] = [pixelsOf(a), pixelsOf(b)]
   if (x.size !== y.size || x.out.length !== y.out.length) return { pixels: Infinity, most: 255 }
   let pixels = 0
@@ -213,7 +213,7 @@ export function pixelDifference(a, b) {
   for (let i = 0; i < x.out.length; i += x.size) {
     let d = 0
     for (let c = 0; c < x.size; c++) d = Math.max(d, Math.abs(x.out[i + c] - y.out[i + c]))
-    if (d) pixels++
+    if (d > slight) pixels++
     if (d > most) most = d
   }
   return { pixels, most }
