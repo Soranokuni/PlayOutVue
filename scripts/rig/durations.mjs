@@ -43,6 +43,8 @@ const http = async (path, method = 'GET', body) => {
 }
 
 const engine = await until('the engine', 30, () => Amcp.open())
+// This build holds a clip started with PLAY one or two frames longer. Newer ones do not: there it is a fault.
+const latePlay = (await engine.send('VERSION')).body.includes('6dee72e0')
 const page = await until('the Aether window', 60, () => Page.open(cdpPort, (t) => t.url.includes('tauri.localhost')))
 await until('Aether to start', 30, () => page.run(() => !!document.querySelector('#app')?.__vue_app__))
 await page.run(() => {
@@ -216,10 +218,10 @@ try {
     const frames = end.frame - start.frame
     const want = ((row.out - row.in) * fps) / 1000
     // When the length falls between two frames, one frame either way is the best there is.
-    // Only the first row starts with PLAY. The engine does the same without Aether, about one time in three.
+    // Only the first row starts with PLAY, and only extra frames are known. A missing one always fails.
     const extra = frames - want
     check(`${label}: frames on air`, Math.abs(extra) <= (row.exact && Number.isInteger(want) ? 0.001 : 1), `${frames}, right is ${Math.round(want * 100) / 100}`,
-      n === 0 && extra > 0 ? 'waits for the engine: a clip started with PLAY is held one or two frames longer' : '', extra > 0 && extra <= 2)
+      latePlay && n === 0 && extra > 0 ? 'the engine of 6dee72e0 holds a clip started with PLAY longer; mended in newer ones' : '', extra > 0 && extra <= 2)
     result.rows.push({ ...row, frames, want })
 
     // Half a second is left out at each cut, where the window is allowed to catch up.
