@@ -97,6 +97,9 @@ pub struct V2AssetDto {
     pub gop_frames: Option<i64>,
     #[serde(default)]
     pub keyframe_safe_start_ms: Option<i64>,
+    /// The full-length asset a sub-clip was cut from; absent on any other.
+    #[serde(default)]
+    pub parent_uuid: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,6 +143,9 @@ pub struct AssetResponse {
     pub qc_report: Option<V2QcReportDto>,
     #[serde(default)]
     pub loudness: Option<V2LoudnessDto>,
+    /// The full-length asset a sub-clip was cut from; absent on any other.
+    #[serde(default)]
+    pub parent_uuid: Option<String>,
 }
 
 /// Centralized Strict Readiness Predicate.
@@ -331,6 +337,7 @@ pub fn map_v2_to_asset_response(v2: V2AssetDto) -> AssetResponse {
         playoutvue_id: Some(if v2.playoutvue_id.is_empty() { v2.uuid } else { v2.playoutvue_id }),
         qc_report: v2.qc_report,
         loudness: v2.loudness,
+        parent_uuid: v2.parent_uuid,
     }
 }
 
@@ -2355,6 +2362,7 @@ mod tests {
             playoutvue_id: None,
             qc_report: None,
             loudness: None,
+            parent_uuid: None,
         };
 
         let mapped = apply_strict_readiness(asset);
@@ -2394,6 +2402,7 @@ mod tests {
             playoutvue_id: None,
             qc_report: None,
             loudness: None,
+            parent_uuid: None,
         };
 
         assert_eq!(apply_strict_readiness(asset).status, "ready");
@@ -2426,6 +2435,7 @@ mod tests {
             playoutvue_id: None,
             qc_report: None,
             loudness: None,
+            parent_uuid: None,
         };
 
         assert_eq!(apply_strict_readiness(asset).status, "processing");
@@ -2489,6 +2499,7 @@ mod tests {
             total_frames: Some(750),
             gop_frames: Some(50),
             keyframe_safe_start_ms: Some(0),
+            parent_uuid: Some("asset-v2-parent".into()),
         };
 
         let mapped = map_v2_to_asset_response(v2);
@@ -2507,6 +2518,7 @@ mod tests {
         assert_eq!(mapped.total_frames, Some(750));
         assert_eq!(mapped.gop_frames, Some(50));
         assert_eq!(mapped.keyframe_safe_start_ms, Some(0));
+        assert_eq!(mapped.parent_uuid.as_deref(), Some("asset-v2-parent"));
     }
 
     #[test]

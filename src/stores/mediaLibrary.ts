@@ -61,6 +61,8 @@ export interface LibraryAsset {
     loudness?: LoudnessMetadata;
     deleted_at?: string;
     original_virtual_folder?: string;
+    /** The full-length asset a sub-clip was cut from. A sub-clip plays its parent's file. */
+    parent_uuid?: string;
 }
 
 export interface TreeNode {
