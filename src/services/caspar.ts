@@ -1038,8 +1038,11 @@ async function forkTake(
     fenceForkNaturalCuts();
     const clip = await prepareForkClip(hydratePlayoutItem(item), 'take', resumeSeekMs);
     // Before the queue is touched: from here on there are SVGs, and `getSoon` never waits long.
-    const settings = getSettingsSnapshot() as any;
-    if (!(await advisorySvgCache.getSoon(settings)).svgs) await advisorySvgCache.get(settings);
+    // Again when a deploy meanwhile dropped what was being read.
+    while (!(await advisorySvgCache.getSoon(getSettingsSnapshot() as any)).svgs) {
+        await advisorySvgCache.get(getSettingsSnapshot() as any);
+        if (isStale()) return null;
+    }
     if (isStale()) return null;
     forkTakeCounter += 1;
     const tag = takeTag(item.id, forkForegroundTag, forkTakeCounter);
@@ -3323,8 +3326,8 @@ async function takeBadgeOff(): Promise<void> {
     }
     if (!staysLogo) return;
     const settings = getSettingsSnapshot() as any;
-    // The video is still on air: a disk that does not answer must not keep it there.
-    const { svgs } = await advisorySvgCache.getSoon(settings);
+    // Nothing is waited for: the video is still on air, and a take may be right behind.
+    const svgs = advisorySvgCache.now(settings);
     if (!svgs) {
         // Nothing was read yet, so we cannot say how the logo looks. Its own page stays as
         // it is. A page with the badge on it goes.
