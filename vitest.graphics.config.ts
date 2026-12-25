@@ -6,6 +6,9 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['tests/graphics/**/*.test.ts'],
+    globalSetup: ['tests/graphics/harness.mjs'],
     testTimeout: 600_000,
+    // The first load of the pages can be slow on a busy runner.
+    hookTimeout: 60_000,
   },
 })

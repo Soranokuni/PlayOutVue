@@ -26,12 +26,13 @@ function open(file: string, { engine = false, deployed = null as object | null }
     const w = window as any;
     delete w.caspar;
     if (engine) w.caspar = {};
-    const html = deployed ? read(file).replace(/^ {4}let BAKED_DEFAULT_PRESET = [^\r\n]*/m, () => `    let BAKED_DEFAULT_PRESET = ${JSON.stringify(deployed)};`) : read(file);
+    const source = deployed ? read(file).replace(/^ {4}let BAKED_DEFAULT_PRESET = [^\r\n]*/m, () => `    let BAKED_DEFAULT_PRESET = ${JSON.stringify(deployed)};`) : read(file);
+    // The scripts are taken out here and run below, once the page is in place.
+    const html = new DOMParser().parseFromString(source, 'text/html');
+    const scripts = [...html.querySelectorAll('script')];
+    scripts.forEach((script) => script.remove());
     document.documentElement.className = '';
-    document.documentElement.innerHTML = html
-        .replace(/<script[\s\S]*?<\/script>/gi, '')
-        .replace(/^[\s\S]*?<html[^>]*>/i, '')
-        .replace(/<\/html>[\s\S]*$/i, '');
+    document.documentElement.innerHTML = html.documentElement.innerHTML;
     w.gsap = undefined;
     // eslint-disable-next-line no-new-func -- the vendored library, as the page loads it
     new Function('module', 'exports', 'define', read('vendor/gsap.min.js')).call(w);
@@ -43,9 +44,9 @@ function open(file: string, { engine = false, deployed = null as object | null }
     const listen = w.addEventListener;
     w.addEventListener = (name: string, run: () => void) => { if (name === 'DOMContentLoaded') start.push(run); };
     try {
-        for (const [, code] of html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi)) {
+        for (const script of scripts.filter((one) => !one.hasAttribute('src'))) {
             // eslint-disable-next-line no-new-func -- evaluating the template under test
-            new Function(code!).call(w);
+            new Function(script.textContent ?? '').call(w);
         }
     } finally {
         w.addEventListener = listen;

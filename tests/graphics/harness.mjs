@@ -16,20 +16,19 @@ export const TEMPLATES = path.resolve(process.env.GRAPHICS_TEMPLATES ?? path.joi
 
 const approved = new Map()
 function readApproved(name) {
-  if (!approved.has(name)) {
-    const show = () => execFileSync('git', ['show', `${APPROVED}:public/templates/playout/${name}`], { cwd: here, maxBuffer: 1e8, stdio: ['ignore', 'pipe', 'ignore'] })
-    let file
-    try {
-      file = show()
-    } catch {
-      // A shallow clone, as CI makes, does not have the commit yet.
-      const shallow = execFileSync('git', ['rev-parse', '--is-shallow-repository'], { cwd: here, encoding: 'utf8' }).trim() === 'true'
-      execFileSync('git', ['fetch', '--quiet', ...(shallow ? ['--depth=1'] : []), 'origin', APPROVED], { cwd: here })
-      file = show()
-    }
-    approved.set(name, file)
-  }
+  if (!approved.has(name)) approved.set(name, execFileSync('git', ['show', `${APPROVED}:public/templates/playout/${name}`], { cwd: here, maxBuffer: 1e8 }))
   return approved.get(name)
+}
+
+/** Runs once, before all the files: two that fetch at the same time get in each other's way. */
+export function setup() {
+  try {
+    execFileSync('git', ['cat-file', '-e', `${APPROVED}^{commit}`], { cwd: here, stdio: 'ignore' })
+  } catch {
+    // A shallow clone, as CI makes, does not have the commit yet.
+    const shallow = execFileSync('git', ['rev-parse', '--is-shallow-repository'], { cwd: here, encoding: 'utf8' }).trim() === 'true'
+    execFileSync('git', ['fetch', '--quiet', ...(shallow ? ['--depth=1'] : []), 'origin', APPROVED], { cwd: here })
+  }
 }
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.woff2': 'font/woff2', '.json': 'application/json' }
