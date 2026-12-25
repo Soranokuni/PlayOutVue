@@ -54,7 +54,7 @@ fn encode(picture: &DynamicImage) -> Vec<u8> {
     png
 }
 
-fn png(width: u32, height: u32, corner_alpha: u8) -> Vec<u8> {
+pub(super) fn png(width: u32, height: u32, corner_alpha: u8) -> Vec<u8> {
     encode(&picture(width, height, corner_alpha))
 }
 
@@ -71,7 +71,7 @@ fn header(width: u32, height: u32) -> Vec<u8> {
     [b"\x89PNG\r\n\x1a\n".as_slice(), &chunk(b"IHDR", &[&width.to_be_bytes()[..], &height.to_be_bytes(), &[8, 6, 0, 0, 0]].concat())].concat()
 }
 
-fn svg(inside: &str) -> String {
+pub(super) fn svg(inside: &str) -> String {
     format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 40 20">{inside}</svg>"#)
 }
 

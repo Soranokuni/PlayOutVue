@@ -193,3 +193,10 @@ Not promises, but not to be deleted in passing either: decide on each one when i
 restoring a whole folder from the bin; custom logo and rating SVG files (read for air, no control sets them); badge text,
 speed and emergency style of the crawl; as-run viewer; the history of recoveries; ready-made rating presets in the
 right-click menu (today they are only in the inspector).
+
+**Graphics bank and Brand Kit.** The bank (`graphics/bank.db` and `graphics/assets/` in the data folder) keeps graphics
+with all their versions and their pictures. Since 4.0 it also holds the Brand Kit of the station: official logos, colours,
+fonts and safe areas (3.5 % and 5 %, EBU R 95, until the station says otherwise). It has no screen yet, and nothing on air
+reads it. The kit travels as a plain folder: `kit.json` and the pictures in `logos/`. A folder with only pictures is taken
+too, and an import is all or nothing. A logo of the kit is official for good: Aether never changes or deletes its picture,
+and taking it out of the kit only hides it. The kit is data of the station and never goes into this repository.

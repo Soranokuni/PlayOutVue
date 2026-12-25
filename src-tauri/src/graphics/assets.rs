@@ -3,13 +3,16 @@
 //!
 //! The file is written first and the row after it. A power cut between the two leaves a file
 //! that no row names; the next `put_asset` of the same bytes takes it over.
+//!
+//! The rows are written here and nowhere else. The triggers of the table refuse every change of
+//! an official one, with the code `official_locked`.
 
 use super::bank::{now_ms, refuse, write, Bank, BankError, Result};
 use super::upload::SVG_MIME;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, OptionalExtension, Transaction};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// What the caller has already checked about the bytes.
 #[derive(Debug, Clone)]
@@ -47,32 +50,44 @@ impl Bank {
     /// Same bytes, same row: a second time returns the row that is there. The one change it can
     /// make is from not official to official.
     pub fn put_asset(&self, bytes: &[u8], meta: &AssetMeta) -> Result<Asset> {
-        let sha = sha256(bytes);
-        let file = self.asset_file(&sha, &meta.mime)?;
+        self.put_assets(&[(bytes, meta.clone())], |_, mut assets| {
+            assets.pop().ok_or_else(|| BankError::Unavailable("the picture was not recorded".into()))
+        })
+    }
+
+    /// Several pictures, and what `rest` writes about them: all of it or nothing.
+    pub(super) fn put_assets<T>(
+        &self,
+        pictures: &[(&[u8], AssetMeta)],
+        rest: impl FnOnce(&Transaction<'_>, Vec<Asset>) -> Result<T>,
+    ) -> Result<T> {
         self.with(|conn| {
-            // Also repairs a file that is missing or damaged.
-            if !std::fs::read(&file).is_ok_and(|there| sha256(&there) == sha) {
-                let failed = |e: std::io::Error| BankError::Unavailable(format!("the picture was not written: {e}"));
-                crate::atomic_fs::write_atomic(&file, bytes).map_err(failed)?;
-                if sha256(&std::fs::read(&file).map_err(failed)?) != sha {
-                    return Err(BankError::Unavailable("the picture was not written correctly".into()));
+            let mut made = Vec::new();
+            let done = (|| {
+                let mut shas = Vec::new();
+                for (bytes, meta) in pictures {
+                    let sha = sha256(bytes);
+                    let file = self.asset_file(&sha, &meta.mime)?;
+                    if !file.exists() {
+                        made.push(file.clone());
+                    }
+                    write_file(&file, bytes, &sha)?;
+                    shas.push(sha);
+                }
+                let tx = write(conn)?;
+                let recorded = pictures.iter().zip(&shas).map(|((_, meta), sha)| record(&tx, sha, meta));
+                let assets = recorded.collect::<Result<Vec<_>>>()?;
+                let done = rest(&tx, assets)?;
+                tx.commit()?;
+                Ok(done)
+            })();
+            if done.is_err() {
+                // The bank is still locked, so nothing here has taken one of them over.
+                for file in &made {
+                    let _ = std::fs::remove_file(file);
                 }
             }
-            let tx = write(conn)?;
-            tx.execute(
-                "INSERT INTO asset(sha256, mime, width, height, has_alpha, source, official, bytes_path, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(sha256) DO NOTHING",
-                params![
-                    sha, meta.mime, meta.width, meta.height, meta.has_alpha, meta.source, meta.official,
-                    format!("assets/{}/{}", &sha[..2], file_name(&sha, &meta.mime)), now_ms()
-                ],
-            )?;
-            if meta.official {
-                tx.execute("UPDATE asset SET official = 1, source = ?2 WHERE sha256 = ?1 AND official = 0", params![sha, meta.source])?;
-            }
-            let asset = find_asset(&tx, &sha)?;
-            tx.commit()?;
-            asset.ok_or_else(|| BankError::Unavailable("the picture was not recorded".into()))
+            done
         })
     }
 
@@ -108,27 +123,53 @@ impl Bank {
     }
 }
 
+/// Also repairs a file that is missing or damaged.
+fn write_file(file: &Path, bytes: &[u8], sha: &str) -> Result<()> {
+    if std::fs::read(file).is_ok_and(|there| sha256(&there) == sha) {
+        return Ok(());
+    }
+    let failed = |e: std::io::Error| BankError::Unavailable(format!("the picture was not written: {e}"));
+    crate::atomic_fs::write_atomic(file, bytes).map_err(failed)?;
+    if sha256(&std::fs::read(file).map_err(failed)?) != sha {
+        return Err(BankError::Unavailable("the picture was not written correctly".into()));
+    }
+    Ok(())
+}
+
+fn record(tx: &Transaction<'_>, sha: &str, meta: &AssetMeta) -> Result<Asset> {
+    tx.execute(
+        "INSERT INTO asset(sha256, mime, width, height, has_alpha, source, official, bytes_path, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(sha256) DO NOTHING",
+        params![
+            sha, meta.mime, meta.width, meta.height, meta.has_alpha, meta.source, meta.official,
+            format!("assets/{}/{}", &sha[..2], file_name(sha, &meta.mime)), now_ms()
+        ],
+    )?;
+    if meta.official {
+        tx.execute("UPDATE asset SET official = 1, source = ?2 WHERE sha256 = ?1 AND official = 0", params![sha, meta.source])?;
+    }
+    find_asset(tx, sha)?.ok_or_else(|| BankError::Unavailable("the picture was not recorded".into()))
+}
+
 fn file_name(sha: &str, mime: &str) -> String {
     if mime == SVG_MIME { format!("{sha}.svg") } else { sha.to_string() }
 }
 
 fn find_asset(conn: &rusqlite::Connection, sha: &str) -> Result<Option<Asset>> {
-    Ok(conn
-        .query_row(
-            "SELECT sha256, mime, width, height, has_alpha, source, official, bytes_path FROM asset WHERE sha256 = ?1",
-            [sha],
-            |r| {
-                Ok(Asset {
-                    sha256: r.get(0)?,
-                    mime: r.get(1)?,
-                    width: r.get(2)?,
-                    height: r.get(3)?,
-                    has_alpha: r.get(4)?,
-                    source: r.get(5)?,
-                    official: r.get(6)?,
-                    bytes_path: r.get(7)?,
-                })
-            },
-        )
-        .optional()?)
+    Ok(conn.query_row(&format!("SELECT {ASSET_COLUMNS} FROM asset WHERE sha256 = ?1"), [sha], read_asset_row).optional()?)
+}
+
+pub(super) const ASSET_COLUMNS: &str = "sha256, mime, width, height, has_alpha, source, official, bytes_path";
+
+pub(super) fn read_asset_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
+    Ok(Asset {
+        sha256: r.get("sha256")?,
+        mime: r.get("mime")?,
+        width: r.get("width")?,
+        height: r.get("height")?,
+        has_alpha: r.get("has_alpha")?,
+        source: r.get("source")?,
+        official: r.get("official")?,
+        bytes_path: r.get("bytes_path")?,
+    })
 }

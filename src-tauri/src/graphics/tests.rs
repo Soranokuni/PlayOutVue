@@ -22,7 +22,7 @@ impl Home {
     pub(super) fn folder(&self) -> PathBuf {
         self.0.join("graphics")
     }
-    fn db(&self) -> PathBuf {
+    pub(super) fn db(&self) -> PathBuf {
         self.folder().join("bank.db")
     }
     pub(super) fn bank(&self) -> Bank {
@@ -43,7 +43,7 @@ impl Drop for Home {
     }
 }
 
-fn title(id: Option<&str>, text: &str) -> SaveGraphic {
+pub(super) fn title(id: Option<&str>, text: &str) -> SaveGraphic {
     SaveGraphic {
         id: id.map(str::to_string),
         kind: "lower_third".into(),
@@ -359,10 +359,10 @@ fn a_picture_that_was_cut_short_or_lost_is_never_given_and_can_be_put_back() {
 // --- the file ---------------------------------------------------------------
 
 /// Without the -shm: it is only shared memory, and SQLite makes it again from the journal.
-fn copy_database(from: &Path, to: &Path) {
+pub(super) fn copy_database(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap().flatten() {
-        if !entry.file_name().to_string_lossy().ends_with("-shm") {
+        if entry.path().is_file() && !entry.file_name().to_string_lossy().ends_with("-shm") {
             fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
         }
     }
@@ -810,7 +810,7 @@ async fn a_look_that_is_on_air_is_restored_even_if_the_bank_cannot_say_so() {
 }
 
 /// Holds the right to write, so that every write of the bank fails.
-fn hold(home: &Home) -> Connection {
+pub(super) fn hold(home: &Home) -> Connection {
     let holder = Connection::open(home.db()).unwrap();
     holder.execute_batch("BEGIN IMMEDIATE").unwrap();
     holder

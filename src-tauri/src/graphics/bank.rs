@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// `PRAGMA user_version` that this build writes and understands.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = STEPS.len() as i64;
 const DB_FILE: &str = "bank.db";
 /// Next to the database while it is being moved aside, so that a move that was cut short is finished.
 const MOVING_FILE: &str = "bank.db.moving";
@@ -25,9 +25,9 @@ pub const KINDS: [&str; 11] = [
     "logo", "station_id", "crawl", "lower_third", "next_up", "breaking", "countdown", "clock", "tag", "scene", "overlay",
 ];
 
-const MAX_NAME_CHARS: usize = 120;
-const MAX_TAG_CHARS: usize = 60;
-const MAX_NOTE_CHARS: usize = 500;
+pub(super) const MAX_NAME_CHARS: usize = 120;
+pub(super) const MAX_TAG_CHARS: usize = 60;
+pub(super) const MAX_NOTE_CHARS: usize = 500;
 const MAX_TAGS: usize = 20;
 const MAX_CONTENT_BYTES: usize = 512 * 1024;
 
@@ -92,10 +92,44 @@ CREATE TRIGGER official_stays BEFORE DELETE ON asset WHEN OLD.official = 1
     BEGIN SELECT RAISE(ABORT, 'an official asset is never removed'); END;
 ";
 
+/// The Brand Kit. What it says of a logo is here; the picture itself is an official asset.
+const BRAND_SCHEMA: &str = "
+CREATE TABLE brand_logo(
+    sha256     TEXT PRIMARY KEY REFERENCES asset(sha256),
+    name       TEXT NOT NULL,
+    medium     TEXT NOT NULL,
+    note       TEXT NOT NULL,
+    background TEXT NOT NULL CHECK(background IN ('light', 'dark', 'any')),
+    min_px     INTEGER NOT NULL CHECK(min_px >= 0),
+    sort       INTEGER NOT NULL,
+    removed_at INTEGER
+);
+CREATE TABLE brand_version(
+    version    INTEGER PRIMARY KEY CHECK(version >= 1),
+    data_json  TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    created_by TEXT NOT NULL CHECK(created_by IN ('operator', 'studio', 'mcp', 'ai')),
+    note       TEXT NOT NULL
+);
+CREATE TRIGGER brand_version_is_final BEFORE UPDATE ON brand_version
+    BEGIN SELECT RAISE(ABORT, 'a version never changes'); END;
+CREATE TRIGGER brand_version_stays BEFORE DELETE ON brand_version
+    BEGIN SELECT RAISE(ABORT, 'a version is never removed'); END;
+";
+
+/// Step n takes a bank from version n to n + 1, and names the tables that it makes. A step that
+/// was released never changes; the next change of the schema is a new one.
+const STEPS: [(&str, &[&str]); 2] = [
+    (SCHEMA, &["asset", "graphic", "graphic_version", "onair_log"]),
+    (BRAND_SCHEMA, &["brand_logo", "brand_version"]),
+];
+
 #[derive(Debug)]
 pub enum BankError {
     /// The request is not allowed. The text is for the operator.
     Refused(String),
+    /// The same, with the stable code that `Refusal` carries to the screen.
+    Coded(&'static str, String),
     /// The bank cannot be used now; the next use tries again.
     Unavailable(String),
     /// Written by a newer Aether. Left alone.
@@ -107,8 +141,16 @@ pub enum BankError {
 
 pub type Result<T> = std::result::Result<T, BankError>;
 
+pub(super) const OFFICIAL_LOCKED: &str = "official_locked";
+
 impl From<rusqlite::Error> for BankError {
     fn from(error: rusqlite::Error) -> Self {
+        // The triggers of `asset` stop every writer, whichever way it came.
+        if let rusqlite::Error::SqliteFailure(_, Some(why)) = &error {
+            if why.starts_with("an official asset") {
+                return Self::Coded(OFFICIAL_LOCKED, why.clone());
+            }
+        }
         match error.sqlite_error_code() {
             Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => Self::Broken(error.to_string()),
             _ => Self::Sql(error),
@@ -120,6 +162,7 @@ impl std::fmt::Display for BankError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Refused(why) => f.write_str(why),
+            Self::Coded(code, why) => write!(f, "{code}: {why}"),
             Self::Unavailable(why) => write!(f, "The graphics bank cannot be used now: {why}"),
             Self::Newer(version) => write!(
                 f,
@@ -602,7 +645,7 @@ fn open_checked(file: &Path) -> Result<Connection> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     // One transaction: another Aether may be making the bank between two reads.
     let tx = conn.transaction()?;
-    has_schema(&tx)?;
+    schema_of(&tx)?;
     let verdict: String = tx.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
     if verdict != "ok" {
         return Err(BankError::Broken(verdict));
@@ -615,8 +658,11 @@ fn open_checked(file: &Path) -> Result<Connection> {
     // FULL: what was answered as saved survives a power cut.
     conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
     let tx = write(&mut conn)?;
-    if !has_schema(&tx)? {
-        tx.execute_batch(SCHEMA)?;
+    let there = schema_of(&tx)?;
+    if there < STEPS.len() {
+        for (step, _) in &STEPS[there..] {
+            tx.execute_batch(step)?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     tx.commit()?;
@@ -637,22 +683,21 @@ fn use_journal(conn: &Connection) -> Result<()> {
     }
 }
 
-/// False for a new, empty file. An error if it is not a bank that this build can use.
-fn has_schema(tx: &Transaction<'_>) -> Result<bool> {
+/// How many of the `STEPS` the file has: 0 for a new, empty one. An error if it is not a bank that
+/// this build can use.
+fn schema_of(tx: &Transaction<'_>) -> Result<usize> {
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version > SCHEMA_VERSION {
         return Err(BankError::Newer(version));
     }
-    let (tables, ours): (i64, i64) = tx.query_row(
-        "SELECT count(*), count(CASE WHEN name IN ('graphic', 'graphic_version', 'asset', 'onair_log') THEN 1 END)
-         FROM sqlite_master WHERE type = 'table'",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    if (version == 0 && tables > 0) || (version != 0 && ours != 4) {
-        return Err(BankError::Broken("it does not have the tables of a graphics bank".into()));
+    let mut query = tx.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?;
+    let tables = query.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+    let has = |step: &(&str, &[&str])| step.1.iter().all(|name| tables.iter().any(|table| table == name));
+    match usize::try_from(version) {
+        Ok(0) if tables.is_empty() => Ok(0),
+        Ok(there) if there > 0 && STEPS[..there].iter().all(has) => Ok(there),
+        _ => Err(BankError::Broken("it does not have the tables of a graphics bank".into())),
     }
-    Ok(version != 0)
 }
 
 /// Finishes a move aside that a power cut stopped. Without its journal the database may look
@@ -770,7 +815,7 @@ fn read_graphic(r: &rusqlite::Row<'_>) -> rusqlite::Result<Graphic> {
     })
 }
 
-fn read_version(r: &rusqlite::Row<'_>) -> rusqlite::Result<GraphicVersion> {
+pub(super) fn read_version(r: &rusqlite::Row<'_>) -> rusqlite::Result<GraphicVersion> {
     Ok(GraphicVersion { version: r.get(0)?, created_at: r.get(1)?, created_by: r.get(2)?, note: r.get(3)? })
 }
 
@@ -894,7 +939,7 @@ pub(super) fn same_json(a: &Value, b: &Value) -> bool {
 }
 
 /// Keys and tokens have no place in a look; the bank travels with every copy of the data.
-fn holds_secret(value: &Value) -> bool {
+pub(super) fn holds_secret(value: &Value) -> bool {
     match value {
         Value::Object(map) => map.iter().any(|(key, value)| {
             let key: String = key.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect();
@@ -951,7 +996,7 @@ fn new_id() -> String {
     format!("g-{}", super::assets::hex(&bytes))
 }
 
-fn check_text(what: &str, text: &str, max: usize) -> Result<String> {
+pub(super) fn check_text(what: &str, text: &str, max: usize) -> Result<String> {
     let text = text.trim();
     if text.chars().count() > max {
         return refuse(format!("The {what} is too long: up to {max} characters."));

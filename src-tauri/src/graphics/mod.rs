@@ -7,6 +7,9 @@
 
 mod assets;
 mod bank;
+pub mod brand;
+#[cfg(test)]
+mod brand_tests;
 mod looks;
 mod svg_draws;
 #[cfg(test)]
