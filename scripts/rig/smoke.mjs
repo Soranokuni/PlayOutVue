@@ -1,11 +1,11 @@
 // Plays a short rundown through the real Aether window and saves what the engine shows.
-// Started by rig.ps1. Usage: node smoke.mjs <cdp port> <engine media folder> <output folder>
+// Started by rig.ps1. Usage: node smoke.mjs <cdp port> <engine media folder> <output folder> <Aether pid>
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Amcp, Page, sleep, until } from './lib.mjs'
 
-const [cdpPort, mediaFolder, outFolder] = process.argv.slice(2)
+const [cdpPort, mediaFolder, outFolder, aetherPid] = process.argv.slice(2)
 mkdirSync(outFolder, { recursive: true })
 const result = { startedAt: new Date().toISOString(), checks: [], frames: [] }
 const check = (name, ok, detail = '') => {
@@ -96,6 +96,12 @@ try {
   const after = await onAir()
   check('STOP takes the rows off air', !rows.some((id) => String(after).startsWith(id)), String(after))
   await grab('3-after-stop')
+
+  // Parts that nobody opened cost nothing: the only port is the one the window plays previews from.
+  const ports = execFileSync('powershell', ['-NoProfile', '-Command',
+    `(Get-NetTCPConnection -State Listen -OwningProcess ${Number(aetherPid)} -ErrorAction SilentlyContinue).LocalPort`])
+    .toString().split(/\s+/).filter(Boolean).map(Number)
+  check('Aether opens no port for a part that is not in use', ports.length === 1 && ![6258, 6259].includes(ports[0]), ports.join(', '))
 } catch (error) {
   check('run', false, error.message)
 } finally {

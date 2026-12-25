@@ -29,6 +29,8 @@ import ToastHost from './components/ui/ToastHost.vue';
 import Tooltip from './components/ui/Tooltip.vue';
 import { vTooltip } from './lib/tooltip';
 import { applyTheme, applyUiScale } from './lib/theme';
+import { appProfile, loadAppProfile, saveAppProfile } from './services/appProfile';
+import { showToast } from './lib/toasts';
 import { activePlayoutCapabilities, activePlayoutLabel, currentPlayoutTime, getActivePlayoutService, isPlayoutConnected, isPlayoutPlaying, isPlayoutLive } from './services/playout';
 import { useSettingsStore } from './stores/settings';
 import type { SettingsSection } from './lib/settingsSearch';
@@ -388,6 +390,32 @@ watch(
   },
   { immediate: true, deep: true }
 );
+
+/** The settings file was damaged at start-up; the operator has not read it yet. */
+const settingsProblem = ref<string | null>(null);
+
+/** Says once on each PC that another profile suits it. Nothing waits for an answer. */
+const startAppProfile = async () => {
+  try {
+    await loadAppProfile();
+  } catch (error) {
+    console.warn('[Profile] Could not read the profile:', error);
+    return;
+  }
+  const { chosen, profile, suggested, problem } = appProfile.value;
+  settingsProblem.value = problem;
+  // With a file that could not be read, nobody knows what was chosen on this PC.
+  if (chosen || problem) return;
+  if (suggested !== profile) {
+    showToast('This PC has little to spare. The Light profile suits it better.', 'info', {
+      detail: 'Everything keeps working, without blur and motion in this window.',
+      timeoutMs: 20000,
+      action: { label: 'Show me', run: () => openSettings('performance') },
+    });
+  }
+  // Written down as the choice, so that it is said once.
+  await saveAppProfile({ profile }).catch((error) => console.warn('[Profile] Could not save the profile:', error));
+};
 
 const toggleProductInfo = () => {
   showProductInfo.value = !showProductInfo.value;
@@ -830,6 +858,7 @@ onMounted(async () => {
   window.addEventListener('pointerdown', handleGlobalPointerDown);
   window.addEventListener('playout:open-inspector', handleInspectorOpenEvent);
   startControlBarObserver();
+  void startAppProfile();
   mediaRoot.start();
   startFallbackMonitor();
   lookAhead.start();
@@ -985,6 +1014,14 @@ onUnmounted(() => {
         <span class="halt-text">{{ persistenceFault.message }} Save the rundown to a file now.</span>
       </div>
       <button class="halt-dismiss-btn" @click="clearPersistenceFault()">Dismiss</button>
+    </div>
+
+    <div v-if="settingsProblem && !persistenceFault" class="halt-banner persist-banner" role="alert">
+      <div class="halt-content">
+        <AppIcon class="halt-icon" name="alert" :size="20" />
+        <span class="halt-text">{{ settingsProblem }} Check your Settings.</span>
+      </div>
+      <button class="halt-dismiss-btn" @click="settingsProblem = null">Dismiss</button>
     </div>
 
     <!-- Audit T1-12: unhandled frontend faults, non-blocking -->

@@ -146,6 +146,7 @@ The fork's as-run log is written to `recovery\asrun-YYYY-MM-DD.jsonl` (UTC days)
   changing the CG Studio default preset or upgrading Aether.
 - **Keep the station ID bug on air** (default on) keeps the logo through STOP.
 - **Open CG Studio** opens the designer in a browser through the local studio bridge (`127.0.0.1:6258`, or 6259).
+  The bridge starts the first time the Studio is opened, not when Aether starts.
 
 ### AI designer (optional)
 
@@ -186,7 +187,7 @@ Relaunch plan settings (Playout engine › PlayOut recovery):
 | TCP 5250 | Aether → 127.0.0.1 | AMCP (fixed) |
 | UDP 6250 (configurable) | CasparCG → 127.0.0.1 | OSC |
 | TCP random, loopback | local | Preview media server (per-launch token) |
-| TCP 6258 / 6259, loopback | local | CG Studio bridge (per-launch bearer token) |
+| TCP 6258 / 6259, loopback | local | CG Studio bridge, only after the Studio is opened (per-launch bearer token) |
 | TCP 4353 (configurable) | outbound | PlayoutTranscode |
 | TCP 443 | outbound | api.anthropic.com (AI designer only) |
 
