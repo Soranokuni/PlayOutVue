@@ -46,33 +46,41 @@ describe('templates that were not installed', () => {
     wrapper.unmount();
   });
 
-  const PARTIAL = `playout/advisory_studio.html (${WHY})`;
-  const partial = { template_dir: 'D:/caspar/template/playout', deployed: ['playout/advisory.html'], skipped: ['playout/crawl.html', PARTIAL] };
+  // Both ways in which Rust says it: the outcome does not depend on the words.
+  const REASONS = [WHY, "Template 'D:/caspar/template/playout/advisory_studio.html' does not contain what was written to it"];
+  const named = (why: string) => `playout/advisory_studio.html (${why})`;
+  const partial = (why: string) => ({ template_dir: 'D:/caspar/template/playout', deployed: ['playout/advisory.html'], skipped: ['playout/crawl.html'], failed: [named(why)] });
 
-  it('are named when only a file CasparCG does not read is missing: Settings', async () => {
-    answers.deploy_caspar_templates = partial;
+  it.each(REASONS)('are named when only a file CasparCG does not read is missing: Settings, %s', async (why) => {
+    answers.deploy_caspar_templates = partial(why);
     const wrapper = mount(SettingsModal, { props: { isOpen: true, initialSection: 'graphics' }, attachTo: document.body });
     await nextTick();
     await (wrapper.vm as any).deployTemplatesFromSettings();
     await flushPromises();
-    expect(toasts.value.map((t) => [t.tone, t.detail])).toEqual([['error', PARTIAL]]);
+    expect(toasts.value.map((t) => [t.tone, t.detail])).toEqual([['error', named(why)]]);
     wrapper.unmount();
   });
 
-  it('are named when only a file CasparCG does not read is missing: DeckLink wizard', async () => {
-    answers.deploy_caspar_templates = partial;
+  it.each(REASONS)('are named when only a file CasparCG does not read is missing: DeckLink wizard, %s', async (why) => {
+    answers.deploy_caspar_templates = partial(why);
     const wrapper = mount(DeckLinkWizard, { props: { isOpen: true }, attachTo: document.body });
     const vm = wrapper.vm as any;
     await vm.deployTemplates();
     expect(vm.statusMessage).toContain('1 installed, 1 existing');
-    expect(vm.errorMessage).toContain(PARTIAL);
+    expect(vm.errorMessage).toContain(named(why));
     wrapper.unmount();
   });
 
-  it.each([[WHY, true], [null, false]])('are reported by the DeckLink wizard, which stays open to say it: %s', async (template_error, stays) => {
+  it.each([
+    [WHY, null, WHY],
+    [null, partial(REASONS[1]!), named(REASONS[1]!)],
+    [null, { ...partial(''), failed: [] }, ''],
+    [null, null, ''],
+  ])('are reported by the DeckLink wizard, which stays open to say it: %s, %o', async (template_error, templates_deployed, said) => {
+    const stays = said !== '';
     vi.useFakeTimers();
     try {
-      answers.apply_caspar_decklink_config = { backup_path: 'D:/caspar/casparcg.config.bak', template_error };
+      answers.apply_caspar_decklink_config = { backup_path: 'D:/caspar/casparcg.config.bak', template_error, templates_deployed };
       const wrapper = mount(DeckLinkWizard, { props: { isOpen: true }, attachTo: document.body });
       const vm = wrapper.vm as any;
       await nextTick();
@@ -82,7 +90,7 @@ describe('templates that were not installed', () => {
       button('Apply and save').click();
       await vi.advanceTimersByTimeAsync(3000);
 
-      expect(document.body.querySelector('.status.error')?.textContent ?? '').toContain(stays ? WHY : '');
+      expect(document.body.querySelector('.status.error')?.textContent ?? '').toContain(said);
       expect(!!document.body.querySelector('.status.error')).toBe(stays);
       expect(!wrapper.emitted('close')).toBe(stays);
       wrapper.unmount();

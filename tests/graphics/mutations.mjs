@@ -22,8 +22,8 @@ export const templateFaults = [
   ['the text box is not reset', "gsap.set(textSlotMask, { width: 0, height: 44, opacity: 1 });\n      gsap.set(accentLine, { scaleX: 0 });", ''],
   ['a box cuts the glow of the logo', '</head>', '<style>#station-logo-container{overflow:hidden!important}</style></head>'],
   // Seen only after CG ADD, which is update() and then play().
-  ['play() hides the logo', "window.__cgDebug.updates++;\n      if (!goesOn) window.play();",
-    "window.__cgDebug.updates++;\n      if (masterTL) masterTL.play(0);",
+  ['play() hides the logo', "startedByUpdate = false;\n        window.play();",
+    "startedByUpdate = false;\n        if (masterTL) masterTL.play(0);",
     "window.play = function() {", "window.play = function() {\n      gsap.set('#station-logo-stage', { opacity: 0 });"],
   ['the badge disappears with the explanation', "scaleX: 0,\n            duration: 0.3,", "scaleX: 0,\n            onComplete: () => gsap.set(stAdvStage, { opacity: 0 }),\n            duration: 0.3,"],
 ]
