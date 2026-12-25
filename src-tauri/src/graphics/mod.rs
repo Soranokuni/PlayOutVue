@@ -43,7 +43,14 @@ async fn run<R: Runtime, T: Send + 'static>(
     work: impl FnOnce(&Bank) -> bank::Result<T> + Send + 'static,
 ) -> Result<T, String> {
     let app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || work(bank(&app)))
+    run_on(move || bank(&app), work).await
+}
+
+async fn run_on<T: Send + 'static>(
+    bank: impl FnOnce() -> &'static Bank + Send + 'static,
+    work: impl FnOnce(&Bank) -> bank::Result<T> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || work(bank()))
         .await
         .map_err(|e| format!("The graphics bank stopped working on this: {e}"))?
         .map_err(|e| e.to_string())
@@ -181,30 +188,45 @@ pub async fn bank_versions<R: Runtime>(app: AppHandle<R>, id: String) -> Result<
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Restored {
+    /// With a `bank_error`, as the bank had it before.
     pub graphic: Graphic,
     /// Only for the look on air: it is restored, but it did not reach CasparCG.
     pub deploy_error: Option<String>,
+    /// Only for the look on air: it is restored, but the bank does not say so yet. Its next use
+    /// puts that right.
+    pub bank_error: Option<String>,
 }
 
-/// Restoring the look on air also saves and deploys it, as the Studio does. The file is written
-/// first: if that fails, the bank still says what is on air.
+/// Restoring the look on air also saves and deploys it, as the Studio does.
 #[tauri::command]
 pub async fn bank_restore<R: Runtime>(app: AppHandle<R>, id: String, version: i64) -> Result<Restored, String> {
-    let is_look = id == looks::LOOK_ID;
-    let mut deploy_error = None;
-    if is_look {
-        let look = run(&app, move |bank| bank.look_to_restore(version)).await?;
-        deploy_error = crate::studio_server::put_preset_on_air(&app, &look).await?.deploy_error();
+    if id != looks::LOOK_ID {
+        let graphic = change(&app, move |bank| bank.restore(&id, version)).await?;
+        return Ok(Restored { graphic, deploy_error: None, bank_error: None });
     }
-    let graphic = change(&app, move |bank| {
-        let restored = bank.restore(&id, version)?;
-        if is_look && bank.follow_look()? {
-            return bank.get(&id, None).map(|content| content.graphic);
-        }
-        Ok(restored)
+    let restored = restore_look(bank(&app), version, |look| {
+        let app = app.clone();
+        async move { Ok(crate::studio_server::put_preset_on_air(&app, &look).await?.deploy_error()) }
     })
     .await?;
-    Ok(Restored { graphic, deploy_error })
+    changed(&app, Some(looks::LOOK_ID));
+    Ok(restored)
+}
+
+/// `put_on_air` writes the file of the look and deploys it; its error means that the file was not
+/// written. It goes first: if it fails, the bank still says what is on air, and once it is done
+/// an error of the bank no longer changes the outcome.
+async fn restore_look<F>(bank: &'static Bank, version: i64, put_on_air: impl FnOnce(Value) -> F) -> Result<Restored, String>
+where
+    F: std::future::Future<Output = Result<Option<String>, String>>,
+{
+    let before = run_on(move || bank, move |bank| bank.look_to_restore(version)).await?;
+    let deploy_error = put_on_air(before.style).await?;
+    let (graphic, bank_error) = match run_on(move || bank, move |bank| bank.look_restored(version)).await {
+        Ok(graphic) => (graphic, None),
+        Err(why) => (before.graphic, Some(why)),
+    };
+    Ok(Restored { graphic, deploy_error, bank_error })
 }
 
 #[tauri::command]

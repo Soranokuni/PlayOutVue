@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { graphicsModeFor, isLogoPage, pageDraws, pagesAfterConnect, rowGraphicsActions } from '../graphicsLayers';
+import { graphicsModeFor, isLogoPage, layerAnswer, pageDraws, pagesAfterConnect, rowGraphicsActions } from '../graphicsLayers';
 import { advisoryStyleKey, buildAdvisoryCgData, createAdvisorySvgCache, NO_ADVISORY_SVGS, splitGraphicsData } from '../advisoryPayload';
 
 const info = (producer: string, path = '') =>
@@ -30,6 +30,60 @@ describe('which page draws the logo', () => {
             info('image', 'D:/media/playout/logo.html.png'),
             info('empty'), '', '404 INFO FAILED',
         ]) expect(isLogoPage(other), other).toBe(false);
+    });
+
+    // From the engine of the rig (fork 6dee72e0), while nothing plays on layer 10.
+    const channel = `201 INFO OK\r\n<?xml version="1.0" encoding="utf-8"?>
+<channel>
+   <format>1080i5000</format>
+   <stage>
+      <frame>1767</frame>
+      <layer>
+         <layer_10>
+            <event>
+               <onair>e2b8a450-ad50-4319-95ca-c43ae078c187</onair>
+               <seq>20</seq>
+            </event>
+         </layer_10>
+         <layer_30>
+            <background>
+               <producer>empty</producer>
+            </background>
+            <foreground>
+               <file>
+                  <path>file://D:/aether-rig/run/engine/template/playout/logo.html</path>
+               </file>
+               <paused>false</paused>
+               <producer>html</producer>
+            </foreground>
+         </layer_30>
+         <layer_32>
+            <background>
+               <producer>empty</producer>
+            </background>
+            <foreground>
+               <file>
+                  <path>file://D:/aether-rig/run/engine/template/playout/advisory.html</path>
+               </file>
+               <paused>false</paused>
+               <producer>html</producer>
+            </foreground>
+         </layer_32>
+      </layer>
+   </stage>
+</channel>
+`;
+    it('reads one layer from the answer of the engine, which is always about all of them', () => {
+        expect(isLogoPage(layerAnswer(channel, 30))).toBe(true);
+        expect(layerAnswer(channel, 32)).toContain('playout/advisory.html');
+        expect(layerAnswer(channel, 32)).not.toContain('logo.html');
+        // Empty: with only the events of its last clip, never used, and a number that starts the same.
+        for (const layer of [10, 20, 3]) expect(layerAnswer(channel, layer), String(layer)).toBe('<foreground><producer>empty</producer></foreground>');
+        // Only waiting is not playing.
+        const waiting = '<channel><stage><layer><layer_10><background><producer>ffmpeg</producer></background></layer_10></layer></stage></channel>';
+        expect(layerAnswer(waiting, 10)).toContain('empty');
+        // An answer about one layer, or none at all.
+        for (const other of [info('html', 'x'), '', '404 INFO FAILED']) expect(layerAnswer(other, 32)).toBe(other);
     });
 
     const known = (mode: 'split' | 'combined', logoLoaded: boolean, badgeLoaded: boolean) => ({ mode, logoLoaded, badgeLoaded });

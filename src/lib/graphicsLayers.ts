@@ -33,6 +33,19 @@ export function graphicsModeFor(advisoryTemplate: string, files: GraphicsTemplat
     return { mode: files.split ? 'split' : 'combined', reason: files.reason };
 }
 
+/**
+ * What plays on one layer, from the answer to `INFO 1-<layer>`. CasparCG 2.5 answers with the
+ * whole channel, whatever layer was asked: without this the lowest layer that plays would be
+ * taken for each of them. An answer about one layer only is returned as it is.
+ */
+export function layerAnswer(response: string, layer: number): string {
+    const text = String(response || '');
+    if (!/<channel>/i.test(text)) return text;
+    const own = new RegExp(`<layer_${layer}>([\\s\\S]*?)</layer_${layer}>`, 'i').exec(text)?.[1] ?? '';
+    // A layer that is empty has no part of its own, or only the events of its last clip.
+    return /<foreground>[\s\S]*?<\/foreground>/i.exec(own)?.[0] ?? '<foreground><producer>empty</producer></foreground>';
+}
+
 /** `INFO 1-30`: an HTML page that is ours. Any other producer there is somebody else's logo. */
 export function isLogoPage(info: string): boolean {
     const text = String(info || '');

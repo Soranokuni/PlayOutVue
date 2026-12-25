@@ -10270,6 +10270,8 @@
     const PRESETS_IN_BANK = 'PLAYOUT_PRESETS_IN_BANK';
     // The bridge takes 4 MB at a time, and a letter is up to 3 bytes.
     const BANK_BATCH_CHARS = 1000000;
+    // MAX_PRESETS in looks.rs: more in one request are refused.
+    const BANK_BATCH_PRESETS = 500;
 
     /** Every preset that was saved in this browser, as it is stored. */
     function presetsOfThisBrowser() {
@@ -10302,6 +10304,23 @@
       return JSON.stringify(value);
     }
 
+    /** How many of these came back from the bank as they were sent. */
+    async function copyBatchToBank(batch) {
+      try {
+        const answer = await postToBridge('/api/bank/import-presets', { presets: batch });
+        const stored = (answer && answer.stored) || [];
+        return batch.filter(function (preset, i) {
+          return stored[i] && stored[i].preset && comparableJson(stored[i].preset) === comparableJson(preset);
+        }).length;
+      } catch (err) {
+        // 400: one of them cannot be read there, and it must not keep the others out.
+        if (batch.length === 1 || !String(err && err.message).includes('(400)')) return 0;
+        let kept = 0;
+        for (const preset of batch) kept += await copyBatchToBank([preset]);
+        return kept;
+      }
+    }
+
     /**
      * Copies the presets to the bank at every opening. What the bank has already
      * makes no doubles there, and a bank that was lost fills again by itself. The
@@ -10317,16 +10336,9 @@
         for (let from = 0; from < presets.length;) {
           let to = from + 1;
           let size = JSON.stringify(presets[from]).length;
-          while (to < presets.length && (size += JSON.stringify(presets[to]).length) <= BANK_BATCH_CHARS) to++;
-          const batch = presets.slice(from, to);
+          while (to < presets.length && to - from < BANK_BATCH_PRESETS && (size += JSON.stringify(presets[to]).length) <= BANK_BATCH_CHARS) to++;
+          kept += await copyBatchToBank(presets.slice(from, to));
           from = to;
-          try {
-            const answer = await postToBridge('/api/bank/import-presets', { presets: batch });
-            const stored = (answer && answer.stored) || [];
-            kept += batch.filter(function (preset, i) {
-              return stored[i] && stored[i].preset && comparableJson(stored[i].preset) === comparableJson(preset);
-            }).length;
-          } catch (_) { /* counted below */ }
         }
 
         if (kept === presets.length) localStorage.setItem(PRESETS_IN_BANK, new Date().toISOString());

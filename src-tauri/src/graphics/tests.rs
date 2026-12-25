@@ -476,6 +476,132 @@ fn a_locked_or_read_only_bank_is_tried_again_on_the_next_use() {
     assert_eq!((bank.status().state, bank.status().graphics), ("ok", 1));
 }
 
+fn beside(file: &Path, end: &str) -> PathBuf {
+    file.with_file_name(format!("{}{end}", file.file_name().unwrap().to_string_lossy()))
+}
+
+/// A damaged bank, with the journal that has its last changes.
+fn damaged_with_journal() -> Home {
+    let home = Home::new();
+    home.write_look(&json!({ "id": "default" }));
+    home.write_db(&[b'x'; 9000]);
+    fs::write(beside(&home.db(), "-wal"), b"journal").unwrap();
+    fs::write(beside(&home.db(), "-shm"), b"memory").unwrap();
+    home
+}
+
+/// The one damaged copy, which must have its journal, and a new bank in its place.
+fn the_copy_with_its_journal(home: &Home) -> String {
+    let status = home.bank().status();
+    assert_eq!((status.state, status.graphics, status.broken_copies.len()), ("ok", 1, 1), "{:?}", status.error);
+    let copy = home.folder().join(&status.broken_copies[0]);
+    assert_eq!(fs::read(&copy).unwrap(), [b'x'; 9000]);
+    assert_eq!(fs::read(beside(&copy, "-wal")).unwrap(), b"journal");
+    assert!(beside(&copy, "-shm").exists() && !home.folder().join("bank.db.moving").exists());
+    status.broken_copies[0].clone()
+}
+
+#[test]
+fn a_damaged_bank_goes_aside_with_its_journal() {
+    the_copy_with_its_journal(&damaged_with_journal());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_damaged_bank_stays_whole_while_one_of_its_files_is_held_open() {
+    use std::os::windows::fs::OpenOptionsExt;
+    for held in ["-wal", "-shm", ""] {
+        let home = damaged_with_journal();
+        // Others may read and write it, as with SQLite, but not rename it.
+        let holder = fs::OpenOptions::new().read(true).share_mode(1 | 2).open(beside(&home.db(), held)).unwrap();
+        let bank = home.bank();
+        assert_eq!(bank.status().state, "unavailable", "{held}");
+        let mut names: Vec<_> = fs::read_dir(home.folder()).unwrap().flatten().map(|e| e.file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["bank.db", "bank.db-shm", "bank.db-wal"], "{held}");
+        assert_eq!(fs::read(beside(&home.db(), "-wal")).unwrap(), b"journal");
+        drop(holder);
+        the_copy_with_its_journal(&home);
+    }
+}
+
+#[test]
+fn a_move_that_a_power_cut_stopped_is_finished_under_the_same_name() {
+    const NAME: &str = "bank.db.broken-20260101-000000";
+    let healthy = {
+        let home = Home::new();
+        home.bank().save(&title(None, "x"), "operator").unwrap();
+        fs::read(home.db()).unwrap()
+    };
+    let cut = |home: &Home| {
+        for side in ["-wal", "-shm"] {
+            fs::rename(beside(&home.db(), side), home.folder().join(format!("{NAME}{side}"))).unwrap();
+        }
+        fs::write(home.folder().join("bank.db.moving"), b"").unwrap();
+    };
+
+    let home = damaged_with_journal();
+    cut(&home);
+    assert_eq!(the_copy_with_its_journal(&home), NAME);
+
+    // Without its journal the database can look sound. It is not whole.
+    let home = damaged_with_journal();
+    cut(&home);
+    fs::write(home.db(), &healthy).unwrap();
+    assert_eq!(home.bank().status().broken_copies, [NAME]);
+    assert_eq!(fs::read(home.folder().join(NAME)).unwrap(), healthy);
+    assert_eq!(home.bank().status().graphics, 1, "only the look");
+
+    // Cut later: the database was moved too.
+    let home = damaged_with_journal();
+    cut(&home);
+    fs::rename(home.db(), home.folder().join(NAME)).unwrap();
+    assert_eq!(the_copy_with_its_journal(&home), NAME);
+
+    // Another Aether made a new journal in between: that one overwrites nothing.
+    let home = damaged_with_journal();
+    cut(&home);
+    fs::write(beside(&home.db(), "-wal"), b"second").unwrap();
+    let copies = home.bank().status().broken_copies;
+    assert!(copies.len() == 1 && copies[0] != NAME, "{copies:?}");
+    assert_eq!(fs::read(home.folder().join(format!("{NAME}-wal"))).unwrap(), b"journal");
+    assert_eq!(fs::read(home.folder().join(format!("{}-wal", copies[0]))).unwrap(), b"second");
+}
+
+#[test]
+fn a_leftover_journal_of_an_old_copy_does_not_move_a_sound_bank() {
+    let home = Home::new();
+    home.bank().save(&title(None, "x"), "operator").unwrap();
+    fs::write(home.folder().join("bank.db.broken-20260101-000000-wal"), b"journal").unwrap();
+    let status = home.bank().status();
+    assert_eq!((status.state, status.graphics, status.broken_copies.len()), ("ok", 1, 0));
+
+    // Nor is it given to a bank that is damaged later.
+    home.write_db(&[b'x'; 9000]);
+    let copies = home.bank().status().broken_copies;
+    assert!(copies.len() == 1 && copies[0] != "bank.db.broken-20260101-000000", "{copies:?}");
+}
+
+#[test]
+fn several_first_openings_at_once_make_one_bank() {
+    for round in 0..60 {
+        let home = Home::new();
+        let start = std::sync::Barrier::new(6);
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| {
+                    let bank = home.bank();
+                    start.wait();
+                    let status = bank.status();
+                    assert_eq!(status.state, "ok", "round {round}: {:?}", status.error);
+                });
+            }
+        });
+        let status = home.bank().status();
+        assert_eq!((status.state, status.broken_copies.len()), ("ok", 0), "round {round}: {:?}", status.error);
+    }
+}
+
 // --- the look on air --------------------------------------------------------
 
 #[test]
@@ -570,6 +696,7 @@ fn the_file_decides_which_look_is_current() {
     bank.look_saved(Some(&look(2)), &look(3)).unwrap();
     bank.look_saved(Some(&look(1)), &look(2)).unwrap();
     assert_eq!(look_now(&bank), look(3));
+    assert_eq!(numbers(&bank, LOOK_ID), [3, 2, 1], "each save once");
     drop(bank);
 
     // The power went after the file and before the bank, or Aether 3.x saved it.
@@ -595,10 +722,9 @@ fn restoring_the_look_on_air_makes_no_version() {
     bank.look_saved(None, &look(2)).unwrap();
 
     // What the command does, with the deploy in the middle.
-    let style = bank.look_to_restore(1).unwrap();
+    let style = bank.look_to_restore(1).unwrap().style;
     home.write_look(&style);
-    assert_eq!(bank.restore(LOOK_ID, 1).unwrap().current_version, 1);
-    assert!(!bank.follow_look().unwrap());
+    assert_eq!(bank.look_restored(1).unwrap().current_version, 1);
     assert_eq!(numbers(&bank, LOOK_ID), [2, 1]);
     assert_eq!(numbers(&home.bank(), LOOK_ID), [2, 1]);
 
@@ -630,6 +756,128 @@ fn a_deploy_neither_waits_for_the_bank_nor_hears_of_its_errors() {
         assert!(from.elapsed() < Duration::from_millis(500));
         assert!(heard.recv_timeout(Duration::from_secs(20)).unwrap());
     }
+}
+
+/// A bank whose look was 1 and is now 2.
+fn two_looks() -> (Home, &'static Bank) {
+    let home = Home::new();
+    let bank: &'static Bank = Box::leak(Box::new(home.bank()));
+    for n in [1, 2] {
+        home.write_look(&json!({ "id": "default", "n": n }));
+        bank.look_saved(None, &json!({ "id": "default", "n": n })).unwrap();
+    }
+    (home, bank)
+}
+
+#[tokio::test]
+async fn the_bank_says_that_a_look_is_restored_only_after_it_went_on_air() {
+    let (home, bank) = two_looks();
+    let failed = super::restore_look(bank, 1, |_| async { Err("disk full".to_string()) }).await;
+    assert_eq!(failed.unwrap_err(), "disk full");
+    assert_eq!((look_now(bank)["n"].clone(), numbers(bank, LOOK_ID)), (json!(2), vec![2, 1]));
+
+    let restored = super::restore_look(bank, 1, |look| {
+        assert_eq!(look_now(bank)["n"], 2, "not before the file");
+        home.write_look(&look);
+        async { Ok(Some("no template folder".to_string())) }
+    })
+    .await
+    .unwrap();
+    assert_eq!((restored.graphic.current_version, restored.bank_error), (1, None));
+    assert_eq!(restored.deploy_error.as_deref(), Some("no template folder"));
+    assert_eq!((look_now(bank)["n"].clone(), numbers(bank, LOOK_ID)), (json!(1), vec![2, 1]));
+}
+
+#[tokio::test]
+async fn a_look_that_is_on_air_is_restored_even_if_the_bank_cannot_say_so() {
+    let (home, bank) = two_looks();
+    let mut holder = None;
+    let restored = super::restore_look(bank, 1, |look| {
+        home.write_look(&look);
+        holder = Some(hold(&home));
+        async { Ok(None) }
+    })
+    .await
+    .unwrap();
+    assert!(restored.bank_error.unwrap().contains("locked") && restored.deploy_error.is_none());
+    assert!(bank.status().look_error.is_some());
+    drop(holder);
+
+    // The next use follows the file, and so does a restart. No version is added for it.
+    assert_eq!((look_now(bank)["n"].clone(), numbers(bank, LOOK_ID)), (json!(1), vec![2, 1]));
+    assert_eq!(bank.status().look_error, None);
+    assert_eq!(numbers(&home.bank(), LOOK_ID), [2, 1]);
+}
+
+/// Holds the right to write, so that every write of the bank fails.
+fn hold(home: &Home) -> Connection {
+    let holder = Connection::open(home.db()).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    holder
+}
+
+#[test]
+fn a_look_that_the_bank_missed_is_added_with_the_next_one() {
+    let home = Home::new();
+    let look = |n: i64| json!({ "id": "default", "n": n });
+    home.write_look(&look(1));
+    let bank = home.bank();
+    bank.status();
+
+    let holder = hold(&home);
+    home.write_look(&look(2));
+    bank.look_saved(Some(&look(1)), &look(2)).unwrap_err();
+    assert!(bank.status().look_error.unwrap().contains("locked"));
+    drop(holder);
+
+    home.write_look(&look(3));
+    assert!(bank.look_saved(Some(&look(2)), &look(3)).unwrap());
+    assert_eq!(numbers(&bank, LOOK_ID), [3, 2, 1]);
+    assert_eq!(bank.get(LOOK_ID, Some(2)).unwrap().style, look(2));
+    assert_eq!((look_now(&bank), bank.status().look_error), (look(3), None));
+}
+
+#[test]
+fn a_look_that_the_bank_missed_is_added_even_if_a_screen_read_the_bank_first() {
+    let home = Home::new();
+    let look = |n: i64| json!({ "id": "default", "n": n });
+    home.write_look(&look(1));
+    let bank = home.bank();
+    bank.status();
+    let holder = hold(&home);
+    home.write_look(&look(2));
+    bank.look_saved(Some(&look(1)), &look(2)).unwrap_err();
+    drop(holder);
+
+    // The next one is in the file, and a screen asks before the bank hears of it.
+    home.write_look(&look(3));
+    assert_eq!(look_now(&bank), look(3));
+    bank.look_saved(Some(&look(2)), &look(3)).unwrap();
+    assert_eq!(look_now(&bank), look(3));
+    let mut all: Vec<_> = numbers(&bank, LOOK_ID).iter().map(|v| bank.get(LOOK_ID, Some(*v)).unwrap().style["n"].clone()).collect();
+    all.sort_by_key(|n| n.as_i64());
+    assert_eq!(all, [1, 2, 3]);
+}
+
+#[test]
+fn a_look_that_is_too_large_is_said_until_one_that_fits() {
+    let home = Home::new();
+    let (small, large) = (json!({ "id": "default" }), json!({ "id": "default", "svg": "x".repeat(600 * 1024) }));
+    home.write_look(&small);
+    let bank = home.bank();
+    bank.status();
+    home.write_look(&large);
+    refusal(bank.look_saved(Some(&small), &large));
+    for bank in [&bank, &home.bank()] {
+        let status = bank.status();
+        assert_eq!(status.state, "ok");
+        assert!(status.look_error.unwrap().contains("too large"));
+        bank.save(&title(None, "x"), "operator").unwrap();
+    }
+    let next = json!({ "id": "default", "n": 2 });
+    home.write_look(&next);
+    bank.look_saved(Some(&large), &next).unwrap();
+    assert_eq!((look_now(&bank), bank.status().look_error), (next, None));
 }
 
 // --- presets of the Studio --------------------------------------------------

@@ -11,11 +11,13 @@ use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Transaction, Tr
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// `PRAGMA user_version` that this build writes and understands.
 pub const SCHEMA_VERSION: i64 = 1;
 const DB_FILE: &str = "bank.db";
+/// Next to the database while it is being moved aside, so that a move that was cut short is finished.
+const MOVING_FILE: &str = "bank.db.moving";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The same list is in the CHECK of `SCHEMA`; a test compares them.
@@ -148,7 +150,7 @@ pub struct BankStatus {
     pub graphics: i64,
     /// Damaged databases that were moved aside, by file name.
     pub broken_copies: Vec<String>,
-    /// Why the look on air is not in the bank, if it is not.
+    /// Why the look on air is not the current one in the bank, if it is not.
     pub look_error: Option<String>,
 }
 
@@ -249,7 +251,17 @@ pub struct OnAirEntry {
 #[derive(Default)]
 struct Opened {
     conn: Option<Connection>,
+    /// While it is set, the current version of the look may not be what is on air.
     look_error: Option<String>,
+}
+
+impl Opened {
+    fn note_look(&mut self, error: Option<String>) {
+        if let Some(why) = error.as_ref().filter(|_| error != self.look_error) {
+            log::warn!("[GraphicsBank] the look on air is not in the bank: {why}");
+        }
+        self.look_error = error;
+    }
 }
 
 pub struct Bank {
@@ -264,29 +276,32 @@ impl Bank {
         Self { dir, look_file, opened: Mutex::default() }
     }
 
-    /// Runs `work` on the connection, opening it first if needed.
+    /// Runs `work` on the connection. The first use, and every use after a look that did not get
+    /// in, first follows the file of the look. A failure of that is shown in the status and stops
+    /// nothing.
     pub(super) fn with<T>(&self, work: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
-        self.with_first(|conn| looks::follow_file(conn, &self.look_file, looks::MOVED_NOTE).map(|_| ()), work)
+        let mut opened = self.opened.lock();
+        if opened.conn.is_none() || opened.look_error.is_some() {
+            self.run(&mut opened, |_| Ok(()))?;
+            let followed = self.run(&mut opened, |conn| looks::follow_file(conn, &self.look_file, looks::MOVED_NOTE));
+            opened.note_look(followed.err().map(|e| e.to_string()));
+        }
+        self.run(&mut opened, work)
     }
 
-    /// `on_open` runs only when this call opens the file. Its failure is shown in the status and
-    /// stops nothing.
-    pub(super) fn with_first<T>(
-        &self,
-        on_open: impl FnOnce(&mut Connection) -> Result<()>,
-        work: impl FnOnce(&mut Connection) -> Result<T>,
-    ) -> Result<T> {
+    /// For work that brings the look on air into the bank. The status says whether it is in.
+    pub(super) fn with_look<T>(&self, work: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut opened = self.opened.lock();
+        let done = self.run(&mut opened, work);
+        opened.note_look(done.as_ref().err().map(|e| e.to_string()));
+        done
+    }
+
+    /// Opens the file first if needed.
+    fn run<T>(&self, opened: &mut Opened, work: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut conn = match opened.conn.take() {
             Some(conn) => conn,
-            None => {
-                let mut conn = self.open_file()?;
-                opened.look_error = on_open(&mut conn).err().map(|e| e.to_string());
-                if let Some(why) = &opened.look_error {
-                    log::warn!("[GraphicsBank] the look on air was not copied into the bank: {why}");
-                }
-                conn
-            }
+            None => self.open_file()?,
         };
         let done = work(&mut conn);
         // After an error of the file itself the next use opens, and checks, it again.
@@ -301,15 +316,12 @@ impl Bank {
         done
     }
 
-    /// A look that made it into the bank clears what an earlier try left in the status.
-    pub(super) fn look_is_in(&self) {
-        self.opened.lock().look_error = None;
-    }
-
     fn open_file(&self) -> Result<Connection> {
         let unavailable = |e: std::io::Error| BankError::Unavailable(e.to_string());
         std::fs::create_dir_all(&self.dir).map_err(unavailable)?;
         let file = self.dir.join(DB_FILE);
+        finish_moving(&file)
+            .map_err(|e| BankError::Unavailable(format!("it is damaged and could not be moved aside: {e}")))?;
         let opened = match open_checked(&file) {
             Err(BankError::Broken(why)) => {
                 let aside = set_aside(&file).map_err(|e| {
@@ -447,10 +459,7 @@ impl Bank {
             let tx = write(conn)?;
             find_editable(&tx, id)?;
             read_content(&tx, id, Some(version))?;
-            tx.execute(
-                "UPDATE graphic SET current_version = ?2, updated_at = ?3 WHERE id = ?1",
-                params![id, version, now_ms()],
-            )?;
+            set_current(&tx, id, version)?;
             let restored = find(&tx, id)?;
             tx.commit()?;
             Ok(restored)
@@ -591,15 +600,50 @@ fn open_checked(file: &Path) -> Result<Connection> {
     conn.busy_timeout(BUSY_TIMEOUT)?;
     // Without this, closing a newer bank would still move its journal into it.
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-    let version = user_version(&conn)?;
-    if version > SCHEMA_VERSION {
-        return Err(BankError::Newer(version));
-    }
-    let verdict: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+    // One transaction: another Aether may be making the bank between two reads.
+    let tx = conn.transaction()?;
+    has_schema(&tx)?;
+    let verdict: String = tx.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
     if verdict != "ok" {
         return Err(BankError::Broken(verdict));
     }
-    let (tables, ours): (i64, i64) = conn.query_row(
+    tx.commit()?;
+    if conn.is_readonly("main")? {
+        return Err(BankError::Unavailable("the file is read-only".into()));
+    }
+    use_journal(&conn)?;
+    // FULL: what was answered as saved survives a power cut.
+    conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
+    let tx = write(&mut conn)?;
+    if !has_schema(&tx)? {
+        tx.execute_batch(SCHEMA)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    tx.commit()?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
+    Ok(conn)
+}
+
+/// SQLite does not wait here by itself when several instances open a new bank at once.
+fn use_journal(conn: &Connection) -> Result<()> {
+    let from = Instant::now();
+    loop {
+        match conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(())) {
+            Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) && from.elapsed() < BUSY_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done => return Ok(done?),
+        }
+    }
+}
+
+/// False for a new, empty file. An error if it is not a bank that this build can use.
+fn has_schema(tx: &Transaction<'_>) -> Result<bool> {
+    let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(BankError::Newer(version));
+    }
+    let (tables, ours): (i64, i64) = tx.query_row(
         "SELECT count(*), count(CASE WHEN name IN ('graphic', 'graphic_version', 'asset', 'onair_log') THEN 1 END)
          FROM sqlite_master WHERE type = 'table'",
         [],
@@ -608,46 +652,89 @@ fn open_checked(file: &Path) -> Result<Connection> {
     if (version == 0 && tables > 0) || (version != 0 && ours != 4) {
         return Err(BankError::Broken("it does not have the tables of a graphics bank".into()));
     }
-    if conn.is_readonly("main")? {
-        return Err(BankError::Unavailable("the file is read-only".into()));
-    }
-    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
-    conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
-    // FULL: what was answered as saved survives a power cut.
-    conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
-    let tx = write(&mut conn)?;
-    if user_version(&tx)? == 0 {
-        tx.execute_batch(SCHEMA)?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    }
-    tx.commit()?;
-    Ok(conn)
+    Ok(version != 0)
 }
 
-fn user_version(conn: &Connection) -> Result<i64> {
-    Ok(conn.pragma_query_value(None, "user_version", |r| r.get(0))?)
+/// Finishes a move aside that a power cut stopped. Without its journal the database may look
+/// sound, so this does not ask whether it is.
+fn finish_moving(file: &Path) -> std::io::Result<()> {
+    let moving = file.with_file_name(MOVING_FILE);
+    if !moving.try_exists()? {
+        return Ok(());
+    }
+    if !file.try_exists()? {
+        // Only the mark was left.
+        return std::fs::remove_file(moving);
+    }
+    let aside = set_aside(file)?;
+    log::error!("[GraphicsBank] a damaged one was half moved; kept as {} and started a new one", aside.display());
+    Ok(())
 }
 
-/// Renames the database, with its journal, so that it can still be examined or repaired.
+/// Renames the database, with its journal, so that it can still be examined or repaired. All of
+/// it or nothing: the journal goes first, because a new database would take the place of the old
+/// journal, and it comes back if the rest cannot follow.
 fn set_aside(file: &Path) -> std::io::Result<PathBuf> {
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let mut aside = file.with_file_name(format!("{DB_FILE}.broken-{stamp}"));
-    let mut n = 1;
-    while aside.exists() {
-        n += 1;
-        aside = file.with_file_name(format!("{DB_FILE}.broken-{stamp}-{n}"));
-    }
-    std::fs::rename(file, &aside)?;
-    for side in ["-wal", "-shm"] {
-        let beside = |path: &Path| {
-            let mut name = path.as_os_str().to_owned();
-            name.push(side);
-            PathBuf::from(name)
-        };
-        match std::fs::rename(beside(file), beside(&aside)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
+    let moving = file.with_file_name(MOVING_FILE);
+    let aside = name_aside(file)?;
+    std::fs::File::create(&moving)?.sync_all()?;
+    let mut moved = Vec::new();
+    for end in ["-wal", "-shm", ""] {
+        match std::fs::rename(beside(file, end), beside(&aside, end)) {
+            Ok(()) => moved.push(end),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !end.is_empty() => {}
+            Err(e) => {
+                for end in moved {
+                    if let Err(e) = std::fs::rename(beside(&aside, end), beside(file, end)) {
+                        log::error!("[GraphicsBank] {} was not put back: {e}", beside(&aside, end).display());
+                    }
+                }
+                // Something is still aside: the next opening has to go on with this move.
+                if !SIDES.iter().any(|end| beside(&aside, end).exists()) {
+                    let _ = std::fs::remove_file(&moving);
+                }
+                return Err(e);
+            }
         }
+    }
+    // While the mark is there no new database is made, or the next opening would move that one.
+    std::fs::remove_file(&moving)?;
+    Ok(aside)
+}
+
+/// What SQLite keeps next to a database.
+const SIDES: [&str; 2] = ["-wal", "-shm"];
+
+fn beside(file: &Path, end: &str) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(end);
+    PathBuf::from(name)
+}
+
+/// A name that nothing has, or the one that a move which was cut short gave to the journal.
+fn name_aside(file: &Path) -> std::io::Result<PathBuf> {
+    let prefix = format!("{DB_FILE}.broken-");
+    let mut begun: Vec<PathBuf> = Vec::new();
+    // Without the mark, a journal alone is what is left of an older copy.
+    let folder = file.parent().filter(|_| file.with_file_name(MOVING_FILE).exists());
+    for entry in folder.map(std::fs::read_dir).transpose()?.into_iter().flatten() {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if let Some(base) = SIDES.iter().find_map(|end| name.strip_suffix(end)).filter(|base| base.starts_with(&prefix)) {
+            begun.push(file.with_file_name(base));
+        }
+    }
+    let overwrites = |aside: &Path| {
+        beside(aside, "").exists() || SIDES.iter().any(|end| beside(file, end).exists() && beside(aside, end).exists())
+    };
+    if let Some(aside) = begun.into_iter().filter(|aside| !overwrites(aside)).max() {
+        return Ok(aside);
+    }
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let mut aside = file.with_file_name(format!("{prefix}{stamp}"));
+    let mut n = 1;
+    while ["", "-wal", "-shm"].iter().any(|end| beside(&aside, end).exists()) {
+        n += 1;
+        aside = file.with_file_name(format!("{prefix}{stamp}-{n}"));
     }
     Ok(aside)
 }
@@ -758,9 +845,17 @@ impl<'a> Content<'a> {
         same(data_json, self.data) && same(style_json, self.style)
     }
 
+    /// False also when there is no such graphic.
     pub fn is_current(&self, conn: &Connection, id: &str) -> Result<bool> {
-        let current = find(conn, id)?.current_version;
-        Ok(self.versions_like_this(conn, id)?.contains(&current))
+        let current: Option<(String, String)> = conn
+            .query_row(
+                "SELECT v.data_json, v.style_json FROM graphic g JOIN graphic_version v ON v.graphic_id = g.id AND v.version = g.current_version
+                 WHERE g.id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(current.is_some_and(|(data, style)| self.matches(&data, &style)))
     }
 
     /// Versions of `id` with this same content, newest first.
@@ -833,17 +928,21 @@ pub(super) fn insert_graphic(tx: &Transaction<'_>, new: &NewGraphic<'_>, content
     add_version(tx, new.id, content, new.created_by, note)
 }
 
+pub(super) fn set_current(conn: &Connection, id: &str, version: i64) -> Result<()> {
+    conn.execute("UPDATE graphic SET current_version = ?2, updated_at = ?3 WHERE id = ?1", params![id, version, now_ms()])?;
+    Ok(())
+}
+
 /// The next version, which becomes the current one. After a restore the next number is still a
 /// new one.
 pub(super) fn add_version(tx: &Transaction<'_>, id: &str, content: &Content<'_>, created_by: &str, note: &str) -> Result<i64> {
-    let now = now_ms();
     let version: i64 =
         tx.query_row("SELECT coalesce(max(version), 0) + 1 FROM graphic_version WHERE graphic_id = ?1", [id], |r| r.get(0))?;
     tx.execute(
         "INSERT INTO graphic_version(graphic_id, version, data_json, style_json, created_at, created_by, note) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![id, version, content.data_json, content.style_json, now, created_by, note],
+        params![id, version, content.data_json, content.style_json, now_ms(), created_by, note],
     )?;
-    tx.execute("UPDATE graphic SET current_version = ?2, updated_at = ?3 WHERE id = ?1", params![id, version, now])?;
+    set_current(tx, id, version)?;
     Ok(version)
 }
 

@@ -124,6 +124,28 @@ describe('who draws the logo', () => {
         }
     });
 
+    it('leaves nothing at all on layer 32 while the channel is idle, and the next row brings its badge', () => {
+        const idle = {
+            ...buildAdvisoryCgData({ complianceRating: 'none', complianceText: '__LOGO_ONLY__', complianceDescriptors: [] } as any, { cgAdvisoryConfig: preset }, NO_ADVISORY_SVGS),
+            logo_layer: 30,
+        };
+        // After a clear of the inspector the item keeps its tag, ΤΠ among them.
+        for (const more of [{}, { tp: true, show_tag: 'telemarketing', content_type: 'movie' }]) {
+            const page = open('advisory.html', { engine: true });
+            page.update({ ...idle, ...more });
+            page.play();
+            for (const seconds of [0, 0.5, 3, 40]) {
+                page.pass(seconds);
+                expect(el('advisory-stage').style.display, JSON.stringify(more)).toBe('none');
+                expect(el('station-logo-stage').style.display).toBe('none');
+            }
+            page.update(payload({ logo_layer: 30, row: 'a' }));
+            page.pass(3);
+            expect(el('advisory-stage').style.display).toBe('flex');
+            expect(el('stencil-text').textContent).toBe('16');
+        }
+    });
+
     it('is decided by every payload', () => {
         const page = open('advisory.html');
         page.update(payload());

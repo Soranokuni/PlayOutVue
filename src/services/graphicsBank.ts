@@ -31,6 +31,7 @@ export interface BankStatus {
   graphics: number;
   /** Damaged databases that were moved aside. */
   brokenCopies: string[];
+  /** Why the look on air is not the current one in the bank, if it is not. */
   lookError: string | null;
 }
 
@@ -99,9 +100,12 @@ export interface GraphicPatch {
 }
 
 export interface RestoredGraphic {
+  /** With a `bankError`, as the bank had it before. */
   graphic: Graphic;
   /** Only for the look on air: restored, but it did not reach CasparCG. */
   deployError: string | null;
+  /** Only for the look on air: restored, but the bank does not say so yet. Its next use puts that right. */
+  bankError: string | null;
 }
 
 export interface OnAirLogEntry {

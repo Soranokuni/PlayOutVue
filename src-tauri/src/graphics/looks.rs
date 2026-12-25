@@ -5,9 +5,10 @@
 
 use super::assets::sha256;
 use super::bank::{
-    add_version, find_editable, find_opt, insert_graphic, read_content, refuse, write, Bank, BankError, Content, NewGraphic, Result,
+    add_version, find, find_editable, find_opt, insert_graphic, read_content, refuse, same_json, set_current, write, Bank, BankError,
+    Content, Graphic, GraphicContent, NewGraphic, Result,
 };
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -31,33 +32,60 @@ pub struct StoredPreset {
 
 impl Bank {
     /// The Studio saved a look and its file is written. `previous` is what the file held before:
-    /// if this opens the bank, nothing else would keep it.
+    /// if the bank missed it, nothing else keeps it. True when the history changed.
     ///
     /// Two saves can reach this in the other order than they reached the file, so the file has
     /// the last word on what is current.
     pub fn look_saved(&self, previous: Option<&Value>, preset: &Value) -> Result<bool> {
-        let changed = self.with_first(
-            |conn| previous.map_or(Ok(()), |previous| record_look(conn, previous, MOVED_NOTE).map(|_| ())),
-            |conn| {
-                let recorded = record_look(conn, preset, "")?;
-                Ok(follow_file(conn, &self.look_file, "")? || recorded)
-            },
-        )?;
-        self.look_is_in();
-        Ok(changed)
-    }
-
-    /// The version whose look goes on air, or why it cannot be restored.
-    pub fn look_to_restore(&self, version: i64) -> Result<Value> {
-        self.with(|conn| {
-            find_editable(conn, LOOK_ID)?;
-            Ok(read_content(conn, LOOK_ID, Some(version))?.style)
+        self.with_look(|conn| {
+            let data = json!({});
+            let content = Content::new(&data, preset);
+            let late = matches!(read_look(&self.look_file), Ok(Some(on_air)) if !same_json(&on_air, preset));
+            let tx = write(conn)?;
+            let before = look_state(&tx)?;
+            // The bank followed the file before it heard of this save.
+            let heard = match (&content, before) {
+                (Ok(content), Some((current, _))) if content.is_current(&tx, LOOK_ID)? => Some(current),
+                _ => None,
+            };
+            match previous.map(|previous| Content::new(&data, previous)) {
+                Some(Ok(previous)) => settle(&tx, &previous, MOVED_NOTE)?,
+                Some(Err(why)) => log::warn!("[GraphicsBank] the look before this one cannot be kept: {why}"),
+                None => {}
+            }
+            match (&content, heard) {
+                (_, Some(version)) => set_current(&tx, LOOK_ID, version)?,
+                (Ok(content), None) if late => settle(&tx, content, "")?,
+                (Ok(content), None) if !content.is_current(&tx, LOOK_ID)? => add_look(&tx, content, "")?,
+                _ => {}
+            }
+            tx.commit()?;
+            match content {
+                Err(why) if late => log::warn!("[GraphicsBank] a look that was replaced at once cannot be kept: {why}"),
+                Err(why) => return Err(why),
+                Ok(_) => {}
+            }
+            follow_file(conn, &self.look_file, "")?;
+            Ok(look_state(conn)? != before)
         })
     }
 
-    /// If another look was saved in the meantime, the bank follows that one.
-    pub fn follow_look(&self) -> Result<bool> {
-        self.with(|conn| follow_file(conn, &self.look_file, ""))
+    /// The version whose look goes on air, or why it cannot be restored.
+    pub fn look_to_restore(&self, version: i64) -> Result<GraphicContent> {
+        self.with(|conn| {
+            find_editable(conn, LOOK_ID)?;
+            read_content(conn, LOOK_ID, Some(version))
+        })
+    }
+
+    /// The look of this version went on air, so a lock does not stop this. If another look was
+    /// saved in the meantime, the bank follows that one.
+    pub fn look_restored(&self, version: i64) -> Result<Graphic> {
+        self.with_look(|conn| {
+            set_current(conn, LOOK_ID, version)?;
+            follow_file(conn, &self.look_file, "")?;
+            find(conn, LOOK_ID)
+        })
     }
 
     /// Everything a browser had. Content that the bank has seen before, as any version, makes no
@@ -75,33 +103,53 @@ impl Bank {
     }
 }
 
-/// Copies the look on air into the bank if it is not already the current version. True when it
-/// made a version.
-pub(super) fn follow_file(conn: &mut Connection, file: &Path, note: &str) -> Result<bool> {
+/// None on a new installation, where no look was saved yet.
+fn read_look(file: &Path) -> Result<Option<Value>> {
     let text = match std::fs::read_to_string(file) {
         Ok(text) => text,
-        // A new installation: no look was saved yet.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return refuse(format!("The saved look cannot be read: {e}")),
     };
-    let preset: Value = serde_json::from_str(&text).map_err(|e| BankError::Refused(format!("The saved look is not valid JSON: {e}")))?;
-    record_look(conn, &preset, note)
+    serde_json::from_str(&text).map(Some).map_err(|e| BankError::Refused(format!("The saved look is not valid JSON: {e}")))
 }
 
-fn record_look(conn: &mut Connection, preset: &Value, note: &str) -> Result<bool> {
+/// Makes the look on air the current version, if it is not.
+pub(super) fn follow_file(conn: &mut Connection, file: &Path, note: &str) -> Result<()> {
+    let Some(look) = read_look(file)? else { return Ok(()) };
     let data = json!({});
-    let content = Content::new(&data, preset)?;
+    let content = Content::new(&data, &look)?;
     let tx = write(conn)?;
-    // A lock does not stop this: the look is already on air, and the bank must not say otherwise.
-    if find_opt(&tx, LOOK_ID)?.is_none() {
-        insert_look(&tx, LOOK_ID, LOOK_NAME, &content, note)?;
-    } else if content.is_current(&tx, LOOK_ID)? {
-        return Ok(false);
-    } else {
-        add_version(&tx, LOOK_ID, &content, "studio", note)?;
+    settle(&tx, &content, note)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Makes this the current look: the newest version that has it, as a restore would, or a new one.
+/// A save that the bank hears of adds its version itself.
+fn settle(tx: &Transaction<'_>, content: &Content<'_>, note: &str) -> Result<()> {
+    if content.is_current(tx, LOOK_ID)? {
+        return Ok(());
     }
-    commit_verified(tx, LOOK_ID, None, &content)?;
-    Ok(true)
+    match content.versions_like_this(tx, LOOK_ID)?.first() {
+        Some(version) => set_current(tx, LOOK_ID, *version),
+        None => add_look(tx, content, note),
+    }
+}
+
+/// A lock does not stop this: the look is already on air, and the bank must not say otherwise.
+fn add_look(tx: &Transaction<'_>, content: &Content<'_>, note: &str) -> Result<()> {
+    if find_opt(tx, LOOK_ID)?.is_none() {
+        insert_look(tx, LOOK_ID, LOOK_NAME, content, note)?;
+    } else {
+        add_version(tx, LOOK_ID, content, "studio", note)?;
+    }
+    verify(tx, LOOK_ID, None, content).map(|_| ())
+}
+
+/// The current version of the look and its last one.
+fn look_state(conn: &Connection) -> Result<Option<(i64, i64)>> {
+    let sql = "SELECT current_version, (SELECT max(version) FROM graphic_version WHERE graphic_id = id) FROM graphic WHERE id = ?1";
+    Ok(conn.query_row(sql, [LOOK_ID], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
 }
 
 fn insert_look(tx: &Transaction<'_>, id: &str, name: &str, content: &Content<'_>, note: &str) -> Result<i64> {
@@ -109,20 +157,19 @@ fn insert_look(tx: &Transaction<'_>, id: &str, name: &str, content: &Content<'_>
     insert_graphic(tx, &new, content, note)
 }
 
-/// Reads the version back and keeps it only if it is what was written. Otherwise the transaction
-/// is dropped, and with it everything it did.
-fn commit_verified(tx: Transaction<'_>, id: &str, version: Option<i64>, content: &Content<'_>) -> Result<Value> {
+/// Reads the version back. If it is not what was written, the caller drops the transaction, and
+/// with it everything it did.
+fn verify(tx: &Transaction<'_>, id: &str, version: Option<i64>, content: &Content<'_>) -> Result<Value> {
     let (data, style): (String, String) = tx.query_row(
         "SELECT v.data_json, v.style_json FROM graphic_version v JOIN graphic g ON g.id = v.graphic_id
          WHERE g.id = ?1 AND v.version = coalesce(?2, g.current_version)",
         params![id, version],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let back = read_content(&tx, id, version)?.style;
+    let back = read_content(tx, id, version)?.style;
     if !content.matches(&data, &style) {
         return refuse("The look did not come back from the bank as it was written. Nothing was changed.");
     }
-    tx.commit()?;
     Ok(back)
 }
 
@@ -156,7 +203,8 @@ fn store_preset(conn: &mut Connection, preset: &Value, make_current: bool) -> Re
             add_version(&tx, &id, &content, "studio", note)?
         }
     };
-    let back = commit_verified(tx, &id, Some(version), &content)?;
+    let back = verify(&tx, &id, Some(version), &content)?;
+    tx.commit()?;
     Ok(StoredPreset { id: Some(id), version: Some(version), preset: Some(back), error: None })
 }
 
