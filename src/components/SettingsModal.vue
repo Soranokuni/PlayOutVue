@@ -25,7 +25,7 @@ import { isAbsoluteClipPath } from '../lib/fallbackHealth';
 import { applyForkFallbackSettings, engineMode } from '../services/caspar';
 import { describeError, describeErrorMessage } from '../lib/describeError';
 import { showToast } from '../lib/toasts';
-import { appProfile, saveAppProfile, type AppModules, type ProfileId } from '../services/appProfile';
+import { appProfile, loadAppProfile, saveAppProfile, type AppModules, type ProfileId } from '../services/appProfile';
 import BaseModal from './ui/BaseModal.vue';
 import BaseButton from './ui/BaseButton.vue';
 import ModalFooterActions from './ui/ModalFooterActions.vue';
@@ -329,6 +329,7 @@ const mapPerformance = () => {
     const { profile, modules } = appProfile.value;
     performanceDraft.value = { profile, modules: { ...modules } };
 };
+watch(appProfile, mapPerformance);
 const performanceChanged = computed(() => {
     const { profile, modules } = appProfile.value;
     return snapshotOf(performanceDraft.value) !== snapshotOf({ profile, modules: { ...modules } });
@@ -610,6 +611,8 @@ watch(
 onMounted(async () => {
     mapLocalState();
     savedSnapshot.value = snapshotOf(localState.value);
+    // The settings file may have been locked when Aether opened, and read since.
+    loadAppProfile().catch((err) => console.warn('[Profile] Could not read the profile:', err));
     await refreshStudioPresetState();
 
     try {

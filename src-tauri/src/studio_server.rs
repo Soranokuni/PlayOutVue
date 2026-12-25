@@ -79,7 +79,7 @@ pub fn escape_json_for_script_embed(json: &str) -> String {
 /// cannot tell when it closes. With the module off it does not start at all.
 pub async fn ensure_studio_server<R: Runtime>(app: &AppHandle<R>) -> Result<u16, String> {
     let mut running = STUDIO_SERVER.lock().await;
-    // Under the lock, so that it cannot start again behind `stop_studio_server`.
+    // Under the lock, so that it cannot start again behind `stop_if_turned_off`.
     if !crate::runtime_settings::get_modules(app).studio {
         return Err("CG Studio is off. Turn it on in Settings, Performance.".to_string());
     }
@@ -91,9 +91,14 @@ pub async fn ensure_studio_server<R: Runtime>(app: &AppHandle<R>) -> Result<u16,
     Ok(port)
 }
 
-/// Give the port back. Call it after the module was turned off.
-pub async fn stop_studio_server() {
-    if let Some((port, server)) = STUDIO_SERVER.lock().await.take() {
+/// Give the port back when the module was turned off. Looks at the setting under the lock, so that
+/// a save that finishes late cannot stop a server that was turned on again.
+pub async fn stop_if_turned_off<R: Runtime>(app: &AppHandle<R>) {
+    let mut running = STUDIO_SERVER.lock().await;
+    if crate::runtime_settings::get_modules(app).studio {
+        return;
+    }
+    if let Some((port, server)) = running.take() {
         server.abort();
         log::info!("[StudioServer] Stopped listening on port {}", port);
     }
