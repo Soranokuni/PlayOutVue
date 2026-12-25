@@ -3380,9 +3380,10 @@ async function takeBadgeOff(): Promise<void> {
     }
     if (!staysLogo) return;
     const settings = getSettingsSnapshot() as any;
-    // The video is still on air, so this waits for no file: a logo that was not read yet stays
-    // on its page as it is.
-    const svgs = advisorySvgCache.now(settings);
+    // The video is still on air, and a take may be right behind: nothing is waited for, unless
+    // this is the first to need the logo. Then it is as long as a disk that answers takes.
+    let svgs = advisorySvgCache.now(settings);
+    if (svgs.keepLogo && !svgs.customLogoSvg) ({ svgs } = await advisorySvgCache.getSoon(settings));
     if (svgs.keepLogo && !svgs.customLogoSvg && graphicsMode === 'combined' && badgePage.loaded) {
         // An older page would draw its own logo instead. One with the badge on it goes.
         forgetPage(badgePage);
@@ -3596,8 +3597,6 @@ async function runEngineRecovery(loss: EngineLossSnapshot) {
 }
 
 const performHandshake = async () => {
-    // Not awaited: a STOP uses the SVGs that there are, and it can be the first to need them.
-    void advisorySvgCache.get(getSettingsSnapshot() as any);
     await ensureFeedbackListener();
     await sendRawCommandCore('INFO');
     await detectEngineMode();
