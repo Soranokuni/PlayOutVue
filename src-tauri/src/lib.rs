@@ -63,9 +63,29 @@ use db::{MediaDb, default_db_path};
 
 /// Return an HTTP URL that streams a local file to <video src="…">
 /// No memory pressure — the media_server streams in 64 KB chunks.
+///
+/// Only for files inside a media folder: the server refuses anything else, and
+/// here the operator is told why.
 #[tauri::command]
-fn get_media_url(path: String) -> String {
-    media_server::url_for(&path)
+async fn get_media_url<R: tauri::Runtime>(app: tauri::AppHandle<R>, path: String) -> Result<String, String> {
+    let asked = path.clone();
+    let look = tauri::async_runtime::spawn_blocking(move || {
+        let roots = media_root::playback_roots(&app);
+        let found = media_server::resolve_in_roots(std::path::Path::new(asked.trim()), &roots).map(|_| ());
+        (roots, found)
+    });
+    let (roots, found) = tokio::time::timeout(std::time::Duration::from_secs(5), look)
+        .await
+        .map_err(|_| "The media folder did not answer within 5 s.".to_string())?
+        .map_err(|e| format!("The preview check failed: {}", e))?;
+    let folders = roots.join(", ");
+    media_server::set_roots(roots);
+    match found {
+        Ok(()) => Ok(media_server::url_for(path.trim())),
+        Err(404) => Err(format!("File not found on disk: {}", path)),
+        Err(_) if folders.is_empty() => Err("Set the local media path in Settings to preview clips.".to_string()),
+        Err(_) => Err(format!("No preview: the file is not a media file inside {}.", folders)),
+    }
 }
 
 /// Startup-time error reporting that is safe in a `windows_subsystem = "windows"`

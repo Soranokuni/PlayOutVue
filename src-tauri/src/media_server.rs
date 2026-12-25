@@ -9,13 +9,28 @@
 // the per-launch random token that only the Tauri frontend receives through
 // `get_media_url`; there are no CORS headers at all (a same-machine `<video>`
 // element does not need them, and a cross-origin `fetch` must fail).
+//
+// The token opens the media folders and nothing else: a path is followed to
+// the real file (junctions, links, `..`, short names) and has to be inside one
+// of the folders set with `set_roots`.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::OnceLock;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 static SERVER_PORT: AtomicU16 = AtomicU16::new(0);
+
+/// The folders files may be read from. Empty until the first preview: closed.
+static ROOTS: parking_lot::RwLock<Vec<String>> = parking_lot::RwLock::new(Vec::new());
+
+/// A look at a dead network share can hang for much longer than this.
+const FS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+pub fn set_roots(roots: Vec<String>) {
+    *ROOTS.write() = roots;
+}
 
 /// Longest request head (request line + headers) we are willing to buffer.
 const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -116,13 +131,23 @@ async fn handle(mut stream: tokio::net::TcpStream) {
     }
 
     let decision = match authorize_and_resolve(target, media_token()) {
+        Ok(path) => {
+            let roots = ROOTS.read().clone();
+            let look = tokio::task::spawn_blocking(move || resolve_in_roots(&path, &roots));
+            match tokio::time::timeout(FS_DEADLINE, look).await {
+                Ok(Ok(found)) => found,
+                _ => Err(404),
+            }
+        }
+        Err(status) => Err(status),
+    };
+    let file_path = match decision {
         Ok(path) => path,
         Err(status) => {
             let _ = stream.write_all(status_only(status).as_bytes()).await;
             return;
         }
     };
-    let file_path = decision;
 
     let meta = match tokio::fs::metadata(&file_path).await {
         Ok(m) if m.is_file() => m,
@@ -214,7 +239,7 @@ const ALLOWED_EXTENSIONS: &[&str] = &[
 /// Validate the request target: token present and correct, `file` present,
 /// no parent-directory components, extension allow-listed. Returns the HTTP
 /// status to answer with on failure.
-pub fn authorize_and_resolve(target: &str, expected_token: &str) -> Result<std::path::PathBuf, u16> {
+pub fn authorize_and_resolve(target: &str, expected_token: &str) -> Result<PathBuf, u16> {
     let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
     let mut file: Option<String> = None;
     let mut token: Option<String> = None;
@@ -238,20 +263,46 @@ pub fn authorize_and_resolve(target: &str, expected_token: &str) -> Result<std::
         return Err(400);
     }
 
-    let file_path = std::path::PathBuf::from(file.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let file_path = PathBuf::from(file.replace('/', std::path::MAIN_SEPARATOR_STR));
     if file_path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
         return Err(403);
     }
 
-    let ext = file_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !ALLOWED_EXTENSIONS.contains(&ext.as_str()) {
+    if !has_media_extension(&file_path) {
         return Err(403);
     }
     Ok(file_path)
+}
+
+fn has_media_extension(path: &Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    ALLOWED_EXTENSIONS.contains(&ext.as_str())
+}
+
+/// The real file behind `path`, if it is a media file inside one of `roots`.
+/// The answer is what must be opened, so that nothing can be swapped between
+/// the check and the read. Touches the disk: call it off the async threads.
+pub fn resolve_in_roots(path: &Path, roots: &[String]) -> Result<PathBuf, u16> {
+    use crate::media_root::strip_root;
+
+    let asked = path.to_string_lossy();
+    // Even looking at `\\host\share` sends this PC's sign-in to that host, so
+    // a network path has to be under a root before anything opens it.
+    if asked.replace('\\', "/").starts_with("//") && !roots.iter().any(|root| strip_root(&asked, root).is_some()) {
+        return Err(403);
+    }
+    let real = std::fs::canonicalize(path).map_err(|_| 404u16)?;
+    let real_text = real.to_string_lossy();
+    let inside = roots
+        .iter()
+        .filter(|root| Path::new(root.trim()).is_absolute())
+        .filter_map(|root| std::fs::canonicalize(root.trim()).ok())
+        .any(|root| strip_root(&real_text, &root.to_string_lossy()).is_some());
+    if inside && has_media_extension(&real) {
+        Ok(real)
+    } else {
+        Err(403)
+    }
 }
 
 /// Parse a `Range` header value against a file of `total` bytes. Supports
@@ -392,6 +443,91 @@ mod tests {
         assert_eq!(authorize_and_resolve(&format!("/?file=C:/m/casparcg.config&t={}", TOKEN), TOKEN).unwrap_err(), 403);
         assert_eq!(authorize_and_resolve(&format!("/?t={}", TOKEN), TOKEN).unwrap_err(), 400);
         assert_eq!(authorize_and_resolve(&format!("/?file=&t={}", TOKEN), TOKEN).unwrap_err(), 400);
+    }
+
+    struct Folders(PathBuf);
+    impl Drop for Folders {
+        fn drop(&mut self) {
+            // The link first, on its own: it must not be followed.
+            let _ = std::fs::remove_dir(self.0.join("media").join("link"));
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// `media/clip.mp4`, `media-old/old.mp4`, `secret/private.mp4`.
+    fn folders(name: &str) -> Folders {
+        let base = std::env::temp_dir().join(format!("aether-media-{}-{}", name, std::process::id()));
+        for (dir, file) in [("media/Ταινίες", "έργο.mp4"), ("media", "clip.mp4"), ("media", "notes.txt"),
+                            ("media-old", "old.mp4"), ("secret", "private.mp4")] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+            std::fs::write(base.join(dir).join(file), b"0123456789").unwrap();
+        }
+        Folders(base)
+    }
+
+    fn root_of(f: &Folders) -> Vec<String> {
+        vec![f.0.join("media").to_string_lossy().into_owned()]
+    }
+
+    #[test]
+    fn only_files_inside_a_media_folder_are_served() {
+        let f = folders("inside");
+        let roots = root_of(&f);
+        let look = |relative: &str| resolve_in_roots(&f.0.join(relative), &roots).map(|_| ());
+        assert_eq!(look("media/clip.mp4"), Ok(()));
+        assert_eq!(look("media/Ταινίες/έργο.mp4"), Ok(()));
+        assert_eq!(look("MEDIA/CLIP.MP4"), Ok(()), "Windows does not mind the case");
+        assert_eq!(look("media/../media/clip.mp4"), Ok(()));
+        assert_eq!(look("media/missing.mp4"), Err(404));
+        assert_eq!(look("media/notes.txt"), Err(403));
+        assert_eq!(look("secret/private.mp4"), Err(403));
+        assert_eq!(look("media/../secret/private.mp4"), Err(403));
+        assert_eq!(look("media-old/old.mp4"), Err(403), "a longer name is another folder");
+        // Any spelling of the root will do.
+        for spelling in [roots[0].replace('\\', "/"), format!("{}\\", roots[0]), roots[0].to_uppercase()] {
+            assert!(resolve_in_roots(&f.0.join("media/clip.mp4"), &[spelling]).is_ok());
+        }
+    }
+
+    #[test]
+    fn nothing_is_served_before_a_folder_is_known() {
+        let f = folders("closed");
+        for roots in [vec![], vec![String::new()], vec![" ".into()], vec![".".into()], vec!["media".into()]] {
+            assert_eq!(resolve_in_roots(&f.0.join("media/clip.mp4"), &roots), Err(403), "{roots:?}");
+        }
+    }
+
+    #[test]
+    fn a_junction_does_not_lead_out_of_the_media_folder() {
+        let f = folders("junction");
+        let link = f.0.join("media").join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(f.0.join("secret"))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert!(link.join("private.mp4").is_file(), "the link works");
+        assert_eq!(resolve_in_roots(&link.join("private.mp4"), &root_of(&f)), Err(403));
+        // The same folder, allowed by its real name, may be reached through the link.
+        let secret = f.0.join("secret").to_string_lossy().into_owned();
+        assert!(resolve_in_roots(&link.join("private.mp4"), &[secret]).is_ok());
+    }
+
+    /// Refused on its spelling. Opening it would already talk to that host,
+    /// and here take seconds.
+    #[test]
+    fn an_unknown_network_path_is_never_opened() {
+        let f = folders("unc");
+        let mut roots = root_of(&f);
+        roots.push(r"\\nas\media".into());
+        let begin = std::time::Instant::now();
+        for path in [r"\\192.0.2.1\share\clip.mp4", "//192.0.2.1/share/clip.mp4", r"\\?\UNC\192.0.2.1\share\clip.mp4",
+                     r"\\nas\media2\clip.mp4", r"\\nas\media\..\other\clip.mp4", r"\\.\C:\clip.mp4"] {
+            assert_eq!(resolve_in_roots(Path::new(path), &roots), Err(403), "{path}");
+        }
+        assert!(begin.elapsed() < std::time::Duration::from_millis(500));
     }
 
     #[test]
