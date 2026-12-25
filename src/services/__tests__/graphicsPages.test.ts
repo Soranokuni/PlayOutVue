@@ -267,7 +267,8 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (cmd: string, args?
     if (cmd === 'read_svg_file') await engine.disk;
     if (cmd === 'prepare_caspar_media_path' && engine.hangFile === args.path) await new Promise(() => {});
     if (engine.delay) await new Promise((done) => setTimeout(done, engine.delay));
-    if (cmd in engine.slowCall) await new Promise((done) => setTimeout(done, engine.slowCall[cmd]));
+    const slow = engine.slowCall[`${cmd} ${args?.path ?? ''}`.trim()];
+    if (slow) await new Promise((done) => setTimeout(done, slow));
     if (cmd === 'graphics_logo_image') await engine.picture;
     const answer = fakeInvoke(cmd, args);
     if (cmd === 'read_svg_file' && engine.slowRead[args.path]) await new Promise((done) => setTimeout(done, engine.slowRead[args.path]));
@@ -2075,8 +2076,8 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
     });
 
     it.each([
-        ['the preparation', 'prepare_caspar_media_path', [2800, 2900, 2940, 2950, 2960, 2970, 2980, 2990, 3000, 3020, 3100]],
-        ['the LOADBG', 'caspar_fork_item', [2500, 3500, 8000]],
+        ['the preparation', 'prepare_caspar_media_path D:/media/a.mp4', [2800, 2900, 2940, 2950, 2960, 2970, 2980, 2990, 3000, 3020, 3100]],
+        ['what follows its LOADBG', 'caspar_fork_onair', [2500, 3500, 8000]],
     ])('a slow take of the row on air goes out after an edit, also when %s takes about as long as the hold', async (_, call, times) => {
         for (const ms of times) {
             await onAir('new', 'path');
