@@ -29,7 +29,7 @@
     // Parse SVG markup and strip anything executable: <script>, <foreignObject>,
     // embedded documents, external <use>/<image> references, on* handlers and
     // javascript:/data:text URLs. Returns a detached <svg> element or null.
-    function sanitizeSvgMarkup(markup) {
+    function sanitizeSvgMarkup(markup, retried) {
       if (typeof markup !== 'string' || markup.length > 2 * 1024 * 1024) return null;
       let doc;
       try {
@@ -38,6 +38,11 @@
         return null;
       }
       const root = doc.documentElement;
+      // Without its namespace the browser takes it for unknown XML and draws nothing.
+      if (root && root.localName === 'svg' && !root.namespaceURI) {
+        if (retried) return null;
+        return sanitizeSvgMarkup(markup.replace(/<svg(?=[\s/>])/, '<svg xmlns="http://www.w3.org/2000/svg"'), true);
+      }
       if (!root || root.localName !== 'svg' || doc.getElementsByTagName('parsererror').length) return null;
       const FORBIDDEN = new Set(['script', 'foreignobject', 'iframe', 'object', 'embed', 'audio', 'video', 'animate', 'set', 'animatetransform', 'animatemotion']);
       const walker = [root];
