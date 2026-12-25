@@ -538,6 +538,8 @@ fn check_value(value: &str) -> std::result::Result<(), String> {
         "javascript:", "vbscript:", "data:", "http:", "https:", "file:", "@import", "@font-face", "expression(", "image-set(", "src(",
         // These let a small file ask a browser for endless work.
         ":has(", "@function",
+        // CSS that is hidden in any other attribute, where nothing looks for it.
+        "attr(",
     ];
     for text in [plain(value), plain(&without_css_escapes(value))] {
         if let Some(found) = FORBIDDEN.iter().find(|forbidden| text.contains(**forbidden)) {

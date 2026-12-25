@@ -317,6 +317,8 @@ fn an_svg_that_could_do_more_is_refused_in_plain_sight_and_in_disguise() {
         ("svg_css", svg("<style>g{fill:url(//x.example/a)}</style>")),
         ("svg_css", svg("<style>g{background:-webkit-image-set('//x.example/a' 1x)}</style>")),
         ("svg_css", svg("<style>g{}<g/></style>")),
+        ("svg_css", svg(r#"<style>.a{d:attr(id type(*))}</style><path class="a" id='path("M0 0")'/>"#)),
+        ("svg_link", svg(r#"<path id="0.0001" style="stroke-dasharray:a\74tr(id type(*))"/>"#)),
         ("svg_css", svg(r#"<s:style xmlns:s="http://www.w3.org/2000/svg">@import '//x.example'</s:style>"#)),
         // The document.
         ("svg_doctype", format!("<!DOCTYPE svg>{}", svg(""))),
