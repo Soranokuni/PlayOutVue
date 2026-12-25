@@ -1168,6 +1168,17 @@ describe('a restart', () => {
         expect(on(30, 32)).toEqual(['playout/logo', 'playout/advisory']);
     });
 
+    it.each(['fork', 'stock'] as const)('of Aether with nothing on layer 10: our own page is not taken for a clip on air (%s)', async (mode) => {
+        engine.mode = mode;
+        await start();
+        await take('a');
+        await stop();
+        engine.foreground = '';
+        vi.mocked(console.info).mockClear();
+        await start();
+        expect(vi.mocked(console.info).mock.calls.map(String).filter((line) => line.includes('Active on-air clip'))).toEqual([]);
+    });
+
     it('of Aether, with both pages running: they are taken over as they are', async () => {
         await start();
         await take('a');
