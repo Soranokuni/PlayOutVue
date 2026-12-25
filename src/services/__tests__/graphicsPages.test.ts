@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { readFileSync } from 'node:fs';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 /**
@@ -54,6 +55,10 @@ const engine = {
     refuse: null as null | RegExp,
     bootInfo: null as any,
     checkpoint: null as any,
+    /** What Rust was asked about the graphics of the bar. */
+    bar: [] as unknown[],
+    /** How often Rust was told that the engine answered a heartbeat. */
+    seen: 0,
 };
 let aether: typeof import('../caspar');
 
@@ -242,6 +247,14 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
             if (args.cmd === 'CLEAR 1-10') engine.foreground = '';
             return '202 OK';
         }
+        case 'graphics_reconcile':
+        case 'graphics_all_down':
+            engine.bar.push([cmd, args]);
+            // Without an answer: nothing else may wait for it.
+            return new Promise(() => {});
+        case 'graphics_seen':
+            engine.seen += 1;
+            throw new Error('nobody waits for it');
         case 'graphics_logo_image':
             engine.log.push(`PICTURE ${args.image}`);
             if (engine.noPicture) throw { code: 'deploy_failed', detail: 'no' };
@@ -325,7 +338,8 @@ async function take(id: string, items = show()) {
     if (engine.mode === 'fork' && engine.foreground) event('onair', engine.foreground, 'take');
     await pass(engine.mode === 'stock' ? 2500 : 50);
 }
-const stop = async () => { await aether.casparPlayoutService.stop(); };
+/** As the STOP button. */
+const stop = async () => { await aether.casparPlayoutService.stop({ lowerGraphics: true }); };
 /** What went to the engine since the last look at it, graphics and playout alike. */
 const sent = () => engine.log.splice(0);
 const clean = () => { sent(); engine.screens = []; };
@@ -339,7 +353,7 @@ beforeEach(async () => {
     vi.spyOn(console, 'info').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     Object.assign(engine, { refuse: null, noPicture: false, noSvg: false, slowRead: {}, failRead: '', hangFile: '', delay: 0, slowCall: {},
-        mode: 'fork', files: 'new', layers: new Map(), foreground: '', waiting: [], lines: new Map(), log: [], screens: [], fail: [], slow: false, missed: [], down: false, hang: null, disk: null, picture: null, late: null, hook: null, bootInfo: null, checkpoint: null,
+        mode: 'fork', files: 'new', layers: new Map(), foreground: '', waiting: [], lines: new Map(), log: [], screens: [], fail: [], slow: false, missed: [], down: false, hang: null, disk: null, picture: null, late: null, hook: null, bootInfo: null, checkpoint: null, bar: [], seen: 0,
     });
 });
 afterEach(() => {
@@ -2348,5 +2362,137 @@ describe('the crawl', () => {
         clean();
         await aether.updateCrawlTickerText();
         expect(sent()).toEqual(['UPDATE 33 {"text":"ΕΚΤΑΚΤΟ","emergency":false}']);
+    });
+});
+
+describe('the graphics of the bar, which Rust keeps', () => {
+    const DOWN = ['graphics_all_down', { stop: true }];
+    const CHECK = ['graphics_reconcile', {}];
+
+    it('are checked once at every connect and after a deploy', async () => {
+        await start();
+        expect(engine.bar.splice(0)).toEqual([CHECK]);
+        listeners.get('caspar://template-deployed')!({ payload: {} });
+        await pass(1000);
+        expect(engine.bar).toEqual([CHECK]);
+    });
+
+    it.each(['fork', 'stock'] as const)('stay as they are when rows change, and come down with STOP: %s mode', async (mode) => {
+        engine.mode = mode;
+        await start();
+        engine.bar = [];
+        clean();
+        await take('a');
+        if (mode === 'fork') cut().tell();
+        await pass();
+        await take('d');
+        await aether.casparPlayoutService.clearCompliance?.();
+        const reloaded = aether.casparPlayoutService.reloadComplianceTemplate?.();
+        await pass(1000);
+        await reloaded;
+        expect(engine.bar).toEqual([]);
+        await stop();
+        expect(engine.bar).toEqual([DOWN]);
+        // No command and no line of a row names their layers.
+        const all = JSON.stringify([sent(), [...engine.lines.values()]]);
+        expect(all).toContain('32');
+        expect(all).not.toMatch(/\b1?-?3[678]\b/);
+    });
+
+    it('are seen on air with every heartbeat that is answered, and not with one that fails', async () => {
+        await start();
+        engine.seen = 0;
+        await pass(15_000);
+        expect(engine.seen).toBe(3);
+        engine.refuse = /^INFO$/;
+        await pass(15_000);
+        expect(engine.seen).toBe(3);
+        engine.refuse = null;
+        engine.down = true;
+        await pass(15_000);
+        expect(engine.seen).toBe(3);
+        // Connected again: the check comes before the next heartbeat.
+        engine.bar = [];
+        engine.down = false;
+        for (let i = 0; i < 600 && engine.seen === 3; i += 1) await pass(100);
+        expect(engine.seen).toBe(4);
+        expect(engine.bar).toEqual([CHECK]);
+    });
+
+    it('are forgotten with a STOP while the engine is away', async () => {
+        await start({ connect: false });
+        await stop();
+        expect(engine.bar).toEqual([DOWN]);
+    });
+
+    describe.each(['fork', 'stock'] as const)('stay when a playback ends without the operator: %s mode', (mode) => {
+        const endOfClip = () => aether.advanceNext(true, aether.__forkTestHooks.state().currentKey);
+        const atRest = () => pass(mode === 'stock' ? 5000 : 500);
+        beforeEach(async () => {
+            engine.mode = mode;
+            await start();
+            settings.updateSettings({ forkFillOnDry: false });
+            await take('a');
+            engine.bar = [];
+            clean();
+        });
+        /** The playback stopped as ever, and nothing named the layers of the bar. */
+        const isOnlyThePlaybackGone = () => {
+            const all = JSON.stringify([sent(), [...engine.lines.values()]]);
+            expect(all).toContain('CLEAR 1-10');
+            expect(all).toContain('CLEAR 33');
+            expect(all).not.toMatch(/\b1?-?3[678]\b/);
+            expect(engine.bar).toEqual([]);
+        };
+
+        it('a row of another playlist is played', async () => {
+            store.setPlaylistOnAir(store.playlists[0].id, 0);
+            store.createPlaylist();
+            store.playlists[1].items = [row('z', '12', 'news')];
+            const playing = store.playFromIndex(0);
+            await atRest();
+            await playing;
+            await atRest();
+            expect(store.onAirPlaylistId).toBe(store.playlists[1].id);
+            expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
+            isOnlyThePlaybackGone();
+        });
+
+        it('the rundown ends', async () => {
+            await take('d');
+            clean();
+            const ending = endOfClip();
+            await atRest();
+            await ending;
+            expect(aether.isCasparPlaying.value).toBe(false);
+            isOnlyThePlaybackGone();
+        });
+
+        it('the last row is in error', async () => {
+            const last = [row('a'), row('b', 'none', 'none', { ingestorStatus: 'error' })];
+            await take('a', last);
+            clean();
+            const ending = endOfClip();
+            await atRest();
+            await ending;
+            expect(aether.isCasparPlaying.value).toBe(false);
+            isOnlyThePlaybackGone();
+        });
+
+        it('but come down with Disconnect', async () => {
+            const leaving = aether.casparPlayoutService.disconnect();
+            await atRest();
+            await leaving;
+            expect(engine.bar).toEqual([DOWN]);
+        });
+    });
+
+    it('come down only from the two STOP buttons and from Disconnect', () => {
+        const calls = ['src/App.vue', 'src/components/RundownList.vue', 'src/stores/rundown.ts', 'src/services/caspar.ts'].map((file) => {
+            const code = readFileSync(file, 'utf8');
+            return [...code.matchAll(/(?:const (\w+) = async|async (\w+)\()|\.stop\(\{ lowerGraphics: true \}\)/g)]
+                .flatMap((match, i, all) => (match[0].startsWith('.stop') ? [all[i - 1]![1] ?? all[i - 1]![2]] : []));
+        });
+        expect(calls).toEqual([['stopPlayback'], ['stopPlayback'], [], ['disconnect']]);
     });
 });

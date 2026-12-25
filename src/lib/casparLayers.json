@@ -6,5 +6,8 @@
   "explanation": 32,
   "crawl": 33,
   "tp": 34,
-  "stationId": 35
+  "stationId": 35,
+  "titles": 36,
+  "breaking": 37,
+  "corner": 38
 }

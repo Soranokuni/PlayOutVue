@@ -559,7 +559,6 @@ impl Bank {
         })
     }
 
-    #[allow(dead_code)] // The graphics bar writes it, when it takes a graphic.
     pub fn log_onair(&self, entry: &OnAirEntry) -> Result<()> {
         self.with(|conn| {
             conn.execute(

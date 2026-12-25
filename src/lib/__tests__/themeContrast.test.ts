@@ -136,6 +136,23 @@ describe('§10 · theme contrast floors', () => {
     expect(failures).toEqual([]);
   });
 
+  it('keeps the warning and armed texts of the graphics bar readable', () => {
+    const failures: string[] = [];
+
+    for (const theme of THEMES) {
+      const pairs = [
+        ['--status-warning', '--surface-panel-header'],
+        ['--status-armed', '--surface-row'],
+      ] as const;
+      for (const [fg, bg] of pairs) {
+        const ratio = contrast(token(theme, fg), token(theme, bg));
+        if (ratio < AA_NORMAL) failures.push(`${theme}: ${fg} on ${bg} is ${ratio.toFixed(2)}:1`);
+      }
+    }
+
+    expect(failures).toEqual([]);
+  });
+
   it('keeps the filled on-air and danger surfaces readable', () => {
     const failures: string[] = [];
 

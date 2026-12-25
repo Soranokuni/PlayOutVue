@@ -19,6 +19,8 @@ and plays media prepared by the companion ingest service
 - Live DeckLink input with a two-click armed cut, news crawl, station ID bug.
 - Engine supervision: crash relaunch with crash-loop breaker, on-air state restore, PlayOut self-recovery.
 - Optional **PlayOut fork** of CasparCG (engine-side queue, fallback slate and filler list).
+- Graphics bar for lower thirds, next up, breaking news and a corner graphic, each on air with two clicks.
+  Breaking news and the lower titles share one place in the picture: taking one lowers the other.
 - CG Studio for designing the advisory graphics, with an optional AI designer.
 
 ## Documentation

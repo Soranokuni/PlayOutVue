@@ -1915,7 +1915,8 @@ const startHeartbeat = () => {
     if (heartbeatTimer) return;
     heartbeatTimer = setInterval(() => {
         if (!isCasparConnected.value || reconnectInFlight) return;
-        sendRawCommand('INFO').catch(() => {});
+        // An answer also tells Rust that the graphics of the bar are still on air.
+        sendRawCommand('INFO').then(() => invoke('graphics_seen')).catch(() => {});
     }, HEARTBEAT_INTERVAL_MS);
 };
 
@@ -2741,6 +2742,8 @@ const ensureFeedbackListener = async () => {
                 debounceTimer = setTimeout(async () => {
                     debounceTimer = null;
                     if (!isCasparConnected.value) return;
+
+                    reconcileBarGraphics();
 
                     // 2. Refresh the graphics on air:
                     // If the page is already running, prefer in-place update (via CG UPDATE)
@@ -3572,6 +3575,18 @@ async function reconcileGraphicsLayers(freshEngine: boolean): Promise<{ isBadgeU
     return { isBadgeUnknown: badge.occupancy === 'unknown' && !isIdle };
 }
 
+/// The graphics of the bar (36 to 38) belong to Rust (`graphics/air.rs`), which puts back what a new
+/// engine does not have and follows a badge that moved. Nothing here waits for them.
+function reconcileBarGraphics(): void {
+    invoke('graphics_reconcile').catch((error) => console.warn('[CasparCG] The graphics of the bar were not checked', error));
+}
+
+/// Not awaited: the picture must not wait for them to leave. With the engine away they are
+/// forgotten, and a reconnect does not bring them back.
+function lowerBarGraphics(): void {
+    invoke('graphics_all_down', { stop: true }).catch((error) => console.warn('[CasparCG] The graphics of the bar did not come down', error));
+}
+
 /// Release the interrupted playback without touching the engine (nothing of
 /// it is on air any more): the channel stays on its restored graphics.
 async function releaseInterruptedPlayback(reason: string) {
@@ -3697,6 +3712,7 @@ const performHandshake = async () => {
     engineRestartSuspected = false;
     engineExitObserved = false;
     const { isBadgeUnknown } = await reconcileGraphicsLayers(freshEngine);
+    reconcileBarGraphics();
     await synchronizeOnAirState();
     // What is on air was not one of our rows. A badge that may be there with it, and
     // that the engine did not answer about, is not replaced by an empty page.
@@ -4769,7 +4785,7 @@ export const casparPlayoutService: PlayoutService = {
         clearReconnectTimer();
         stopHeartbeat();
         reconnectAttempt = 0;
-        await this.stop();
+        await this.stop({ lowerGraphics: true });
         isCasparConnected.value = false;
         await disposeFeedbackListener();
     },
@@ -4845,7 +4861,7 @@ export const casparPlayoutService: PlayoutService = {
         }
     },
 
-    async stop() {
+    async stop({ lowerGraphics = false } = {}) {
         const token = ++playToken;
         fenceForkNaturalCuts();
         forkPendingTakeTag = null;
@@ -4876,6 +4892,7 @@ export const casparPlayoutService: PlayoutService = {
             }
             await takeBadgeOff();
         }
+        if (lowerGraphics) lowerBarGraphics();
         await this.clearOverlays?.();
         try {
             if (isCasparConnected.value) {
@@ -5218,7 +5235,7 @@ export const casparPlayoutService: PlayoutService = {
         forkGraphicsChanged();
     },
 
-    /// Clears the on-demand crawl layer (33). (plan §B / §3.2)
+    /// STOP: clears the on-demand crawl layer (33). The graphics of the bar are not of a row: see `stop`.
     async clearOverlays() {
         // Also while the engine is away: a reconnect puts an active crawl back.
         if (getSettingsSnapshot().cgCrawlActive) useSettingsStore().updateSettings({ cgCrawlActive: false });
