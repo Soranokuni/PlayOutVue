@@ -3,6 +3,7 @@ import { ref } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { useRundownStore } from './rundown';
 import { useSettingsStore } from './settings';
+import { useMediaLibraryStore } from './mediaLibrary';
 import { getAdvertisedMediaRoot } from '../lib/mediaRootContext';
 import {
     mergeIssues,
@@ -31,6 +32,7 @@ export const useLookAheadStore = defineStore('lookAhead', () => {
         try {
             const rundown = useRundownStore();
             const settings = useSettingsStore();
+            const library = useMediaLibraryStore();
             const items = rundown.activeItems;
             const etas = rundown.activeItemsETAs as Array<{ epochMs: number }>;
             const afterIndex = rundown.isCurrentPlaylistOnAir ? rundown.currentPlayingIndex : -1;
@@ -43,13 +45,14 @@ export const useLookAheadStore = defineStore('lookAhead', () => {
                 Number(settings.lookAheadRows) || 5,
                 Number(settings.lookAheadMinutes) || 30,
                 advertisedRoot !== '',
+                (uuid) => library.assets.find((asset) => asset.uuid === uuid)?.parent_uuid,
             );
             if (rows.length === 0) {
                 issues.value = {};
                 return;
             }
             const results = await invoke<PreflightResult[]>('preflight_rows', {
-                rows: rows.map(({ id, path, playoutvueId }) => ({ id, path, playoutvueId })),
+                rows: rows.map(({ id, path, playoutvueId, parentId }) => ({ id, path, playoutvueId, parentId })),
                 mediaRoot: settings.localMediaPath || '',
                 advertisedRoot: advertisedRoot || null,
             });

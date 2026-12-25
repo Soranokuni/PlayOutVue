@@ -20,6 +20,7 @@ import {
   nudgeBoundary,
   validateTrim,
   isTrimDirty,
+  savedTrim,
   revertTrim,
   type TrimDraft
 } from '../lib/trimController';
@@ -649,9 +650,7 @@ const trimDraft = computed<TrimDraft>(() =>
 );
 
 const isTrimDirtyState = computed(() => {
-  const baselineIn = item.value?.inPoint !== undefined ? Math.round(item.value.inPoint * 1000) : (item.value?.trim_in_ms ?? 0);
-  const baselineOut = item.value?.outPoint !== undefined ? Math.round(item.value.outPoint * 1000) : (item.value?.trim_out_ms ?? (totalDurationMs.value || 0));
-  return isTrimDirty(trimDraft.value, { inMs: baselineIn, outMs: baselineOut });
+  return isTrimDirty(trimDraft.value, savedTrim(item.value, totalDurationMs.value));
 });
 
 const setInPoint = (ms = Math.round(currentVideoMs())) => {
@@ -681,9 +680,7 @@ const nudgeMarkerBoundary = (boundary: 'in' | 'out', deltaFrames: number) => {
 };
 
 const revertTrimToBaseline = () => {
-  const baselineIn = item.value?.trim_in_ms ?? 0;
-  const baselineOut = item.value?.trim_out_ms ?? (totalDurationMs.value || 0);
-  const reverted = revertTrim(trimDraft.value, { inMs: baselineIn, outMs: baselineOut });
+  const reverted = revertTrim(trimDraft.value, savedTrim(item.value, totalDurationMs.value));
   inMs.value = reverted.inMs;
   outMs.value = reverted.outMs;
   setTrimStatus('Reverted trim points to baseline.');

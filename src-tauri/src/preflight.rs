@@ -3,7 +3,7 @@
 //! Every 30 s the frontend sends the rows due in the next minutes. For each:
 //! the file exists under the verified media root, its size equals the
 //! sidecar's `file_size_bytes` (a copy still in flight is shorter), and the
-//! sidecar's `playoutvue_id` is the row's. Problems become a row badge minutes
+//! sidecar's `playoutvue_id` is the row's, or its parent's for a sub-clip. Problems become a row badge minutes
 //! before the cut instead of a failed queue at the cut. Read-only, off the
 //! UI thread and bounded: it never blocks a take.
 
@@ -21,6 +21,10 @@ pub struct PreflightRow {
     pub path: String,
     #[serde(default)]
     pub playoutvue_id: Option<String>,
+    /// For a sub-clip, the asset it was cut from: it plays that asset's file,
+    /// so the sidecar there carries that asset's id.
+    #[serde(default)]
+    pub parent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -111,7 +115,9 @@ pub fn check_row(row: &PreflightRow, media_root: &str, advertised_root: &str) ->
             }
         }
         if let Some(row_id) = row.playoutvue_id.as_deref().filter(|id| is_registry_id(id)) {
-            if !sidecar.playoutvue_id.is_empty() && !sidecar.playoutvue_id.eq_ignore_ascii_case(row_id.trim()) {
+            let owner = sidecar.playoutvue_id.as_str();
+            let is_owner = |id: &str| owner.eq_ignore_ascii_case(id.trim());
+            if !owner.is_empty() && !is_owner(row_id) && !row.parent_id.as_deref().is_some_and(is_owner) {
                 return fail(
                     row,
                     Some(&local),
@@ -177,7 +183,7 @@ mod tests {
     }
 
     fn row(id: &str, path: &str, uuid: Option<&str>) -> PreflightRow {
-        PreflightRow { id: id.to_string(), path: path.to_string(), playoutvue_id: uuid.map(str::to_string) }
+        PreflightRow { id: id.to_string(), path: path.to_string(), playoutvue_id: uuid.map(str::to_string), parent_id: None }
     }
 
     const UUID: &str = "0b9f6a3e-6f0c-4c1e-9a55-1f2d3c4b5a69";
@@ -214,6 +220,26 @@ mod tests {
 
         let no_root = check_row(&row("r5", "D:/Mezz/videos/short.mp4", Some(UUID)), "", "D:/Mezz");
         assert!(!no_root.ok);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_sub_clip_plays_its_parents_file() {
+        let root = temp_dir("sub");
+        let root_s = root.to_string_lossy().into_owned();
+        publish(&root, "whole", b"12345", serde_json::json!({ "playoutvue_id": UUID, "file_size_bytes": 5 }));
+        let sub = |parent: Option<&str>| PreflightRow {
+            parent_id: parent.map(str::to_string),
+            ..row("r1", "D:/Mezz/videos/whole.mp4", Some("9d1c1e52-7a35-4a0e-8f0b-6f2f6f6f0001"))
+        };
+        let ok = check_row(&sub(Some(UUID)), &root_s, "D:/Mezz");
+        assert!(ok.ok, "{:?}", ok.reason);
+        // The file of a third asset is still a problem, sub-clip or not.
+        assert!(!check_row(&sub(Some("9d1c1e52-7a35-4a0e-8f0b-6f2f6f6f0002")), &root_s, "D:/Mezz").ok);
+        assert!(!check_row(&sub(None), &root_s, "D:/Mezz").ok);
+        // And so is a short copy.
+        publish(&root, "whole", b"123", serde_json::json!({ "playoutvue_id": UUID, "file_size_bytes": 5 }));
+        assert!(check_row(&sub(Some(UUID)), &root_s, "D:/Mezz").reason.unwrap().contains("3 bytes"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
