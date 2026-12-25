@@ -452,7 +452,9 @@ export const useSettingsStore = defineStore('settings', {
             // Defaults are the store's own initial state.
             const defaults = (ctx.store.$options?.state?.() ?? {}) as Record<string, any>;
             sanitizeSettingsState(ctx.store.$state as Record<string, any>, defaults);
-            keepStartingAfterUpgrade(ctx.store.$state, localStorage.getItem(ctx.store.$id) !== null);
+            // A station that never changed a setting has only its rundown stored.
+            const usedBefore = ['settings', 'rundown'].some((key) => localStorage.getItem(key) !== null);
+            if (keepStartingAfterUpgrade(ctx.store.$state, usedBefore)) ctx.store.$persist();
         }
     }
 });

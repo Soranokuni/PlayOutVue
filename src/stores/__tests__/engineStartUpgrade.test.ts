@@ -37,6 +37,17 @@ describe('starting the engine after an upgrade from 3.x', () => {
         expect(openV4().casparAutoStart).toBe(true);
     });
 
+    it('turns on for a station that never changed a setting and has only its rundown', () => {
+        localStorage.setItem('rundown', '{}');
+        expect(openV4().casparAutoStart).toBe(true);
+    });
+
+    it('stays off in a new installation that got a rundown and no setting', () => {
+        openV4();
+        localStorage.setItem('rundown', '{}');
+        expect(openV4().casparAutoStart).toBe(false);
+    });
+
     it('stays off in a new installation, also after the next start', async () => {
         const first = openV4();
         expect(first.casparAutoStart).toBe(false);
