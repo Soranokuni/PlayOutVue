@@ -45,6 +45,8 @@ const engine = {
     /** How long the read of a drawing takes, by its path. */
     slowRead: {} as Record<string, number>,
     failRead: '',
+    /** The drive of this file does not answer. */
+    hangFile: '',
     /** Commands that the engine refuses for as long as this is set. */
     refuse: null as null | RegExp,
     bootInfo: null as any,
@@ -94,7 +96,7 @@ function run(verb: 'ADD' | 'UPDATE' | 'CLEAR', layer: number, data?: any, templa
     else if (verb === 'ADD') {
         const missing = template.startsWith('playout/logo') ? engine.files !== 'new' : engine.files === 'none';
         if (missing) return false;
-        engine.layers.set(layer, { template, data, old: engine.files === 'old' || template !== 'playout/advisory' });
+        engine.layers.set(layer, { template, data, old: engine.files === 'old' || !['playout/advisory', 'playout/logo'].includes(template) });
     } else {
         const page = engine.layers.get(layer);
         if (!page) {
@@ -186,6 +188,7 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
         }
         case 'caspar_fork_item': {
             const { verb, item } = args;
+            meet(`${verb.toUpperCase()} ${item.tag}`);
             engine.log.push(`${verb.toUpperCase()} ${item.tag}`);
             if (engine.refuse?.test(engine.log.at(-1)!)) return { code: 404, body: '404' };
             if (item.expect && item.expect !== engine.foreground) return { code: 409, body: '409' };
@@ -194,6 +197,7 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
             return { code: 202, body: '202 OK' };
         }
         case 'caspar_fork_onair':
+            meet(`ONAIR ${args.tag}`);
             engine.lines.set(args.tag, JSON.parse(JSON.stringify([...(engine.lines.get(args.tag) ?? []), ...args.actions])));
             return args.actions.map(() => ({ code: 202, body: '202 ONAIR OK' }));
         case 'caspar_clear_layer':
@@ -258,6 +262,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (cmd: string, args?
     if (engine.down && cmd.startsWith('caspar_')) throw new Error('connection lost');
     if (cmd === 'caspar_graphics_templates' && engine.hang) await engine.hang;
     if (cmd === 'read_svg_file') await engine.disk;
+    if (cmd === 'prepare_caspar_media_path' && engine.hangFile === args.path) await new Promise(() => {});
     if (cmd === 'graphics_logo_image') await engine.picture;
     const answer = fakeInvoke(cmd, args);
     if (cmd === 'read_svg_file' && engine.slowRead[args.path]) await new Promise((done) => setTimeout(done, engine.slowRead[args.path]));
@@ -327,7 +332,7 @@ beforeEach(async () => {
     setActivePinia(createPinia());
     vi.spyOn(console, 'info').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    Object.assign(engine, { refuse: null, noPicture: false, noSvg: false, slowRead: {}, failRead: '',
+    Object.assign(engine, { refuse: null, noPicture: false, noSvg: false, slowRead: {}, failRead: '', hangFile: '',
         mode: 'fork', files: 'new', layers: new Map(), foreground: '', waiting: [], lines: new Map(), log: [], screens: [], fail: [], slow: false, missed: [], down: false, hang: null, disk: null, picture: null, late: null, hook: null, bootInfo: null, checkpoint: null,
     });
 });
@@ -1730,8 +1735,8 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         const badges = (paths: Record<string, string>) => settings.updateSettings({ cgAdvisoryConfig: { ...settings.cgAdvisoryConfig, customRatingSvgPaths: paths } });
         const HANGS = 1e9;
 
-        it.each(['new', 'old'] as const)('the row on air gets the new logo when it is read, without a cut (%s files)', async (files) => {
-            const again = await onAir(files, 'path');
+        it('the row on air gets the new logo when it is read, without a cut', async () => {
+            const again = await onAir('new', 'path');
             engine.slowRead = { 'second.svg': 5000 };
             again();
             void aether.casparPlayoutService.play(store.playlists[0].items, 1);
@@ -1745,6 +1750,38 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
             expect(drawnLogo()).toBe('<svg>second.svg</svg>');
             expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
             expect(logos()).toEqual([1]);
+        });
+
+        it('with one page for everything the logo waits for the next row, and nothing is drawn over this one', async () => {
+            const again = await onAir('old', 'path');
+            engine.slowRead = { 'second.svg': 5000 };
+            again();
+            aether.forkGraphicsChanged();
+            await pass(4000);
+            clean();
+            await pass(2000);
+            expect(sent().filter((line) => /^(ADD|UPDATE|CLEAR) /.test(line))).toEqual([]);
+            expect(screen()).toEqual({ logos: 1, tag: 'movie', rating: '16' });
+            cut().tell();
+            await pass(500);
+            expect(drawnLogo()).toBe('<svg>second.svg</svg>');
+            expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
+        });
+
+        it.each(['new', 'old'] as const)('a rating that was sent after a STOP stays when the logo is read, or fails (%s files)', async (files) => {
+            for (const failRead of ['', 'second.svg']) {
+                const again = await onAir(files, 'path');
+                Object.assign(engine, { slowRead: { 'second.svg': 4000 }, failRead });
+                again();
+                void stop();
+                await pass(2500);
+                // As from the panel, over a live programme or with nothing on air.
+                void aether.casparPlayoutService.applyComplianceForItem!(show()[0]);
+                await pass(500);
+                expect(screen()).toEqual({ logos: 1, tag: 'movie', rating: '16' });
+                await pass(4000);
+                expect(screen()).toEqual({ logos: 1, tag: 'movie', rating: '16' });
+            }
         });
 
         it('a logo that is chosen while a row is on air comes too, and the badge does not hear of it', async () => {
@@ -1970,6 +2007,43 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
             expect(out).toBeGreaterThanOrEqual(0);
             expect(out).toBeLessThanOrEqual(350);
         });
+    });
+
+    it.each([/^QUEUE CLEAR/, /^LOADBG/, /^ONAIR/])('the row on air is taken again, and its queue is not filled before it plays (at %s)', async (at) => {
+        await onAir('new', 'path');
+        clean();
+        let asked = false;
+        engine.hook = { at, run: () => { asked = true; aether.forkGraphicsChanged(); } };
+        await take('a');
+        await pass(1000);
+        expect(asked).toBe(true);
+        expect(engine.foreground).toMatch(/^a:t/);
+        expect(screen()).toEqual({ logos: 1, tag: 'movie', rating: '16' });
+        const orders = sent().filter((line) => /^(QUEUE CLEAR|QUEUE 1-10|LOADBG|PLAY)/.test(line)).map((line) => line.split(' ')[0]);
+        expect(orders.slice(0, 3)).toEqual(['QUEUE', 'LOADBG', 'PLAY']);
+        expect(engine.waiting.map((tag) => tag.split(':')[0])).toEqual(['b', 'c']);
+    });
+
+    it('a take whose file hangs does not hold back the queue of the next take', async () => {
+        await onAir('new', 'path');
+        engine.hangFile = 'D:/media/a.mp4';
+        void aether.casparPlayoutService.play(store.playlists[0].items, 0);
+        await pass(1000);
+        engine.hangFile = '';
+        await take('b');
+        await pass(1000);
+        expect(engine.foreground).toMatch(/^b/);
+        expect(engine.waiting.map((tag) => tag.split(':')[0])).toEqual(['c', 'd']);
+    });
+
+    it('a take that is refused for good leaves the queue of the row on air filled', async () => {
+        await onAir('new', 'path');
+        engine.refuse = /^LOADBG a/;
+        engine.hook = { at: /^LOADBG/, run: () => aether.forkGraphicsChanged() };
+        void aether.casparPlayoutService.play(store.playlists[0].items, 0).catch(() => {});
+        await pass(8000);
+        expect(engine.foreground).toMatch(/^a/);
+        expect(engine.waiting.map((tag) => tag.split(':')[0])).toEqual(['b', 'c']);
     });
 
     it.each(['new', 'old'] as const)('a take right behind the STOP: its clip is not cleared (%s files)', async (files) => {

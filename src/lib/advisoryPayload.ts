@@ -292,7 +292,7 @@ export function createAdvisorySvgCache(
         },
         /**
          * `get` for what must not wait for a disk that does not answer. `isLate`: a file is still
-         * being read. `hasGap`: there is nothing to show in the place of one that was never read.
+         * being read. `hasGap`: that is so for one that has nothing to show in its place yet.
          */
         async getSoon(settings: AdvisorySettings): Promise<{ svgs: AdvisorySvgs; isLate: boolean; isLogoLate: boolean; hasGap: boolean }> {
             await settle(wanted(settings), ARTWORK_SOON_MS);
@@ -302,7 +302,7 @@ export function createAdvisorySvgCache(
                 svgs,
                 isLogoLate: isLogoLate(settings),
                 isLate: isLogoLate(settings) || ratings.some(([, path]) => isPending(path)),
-                hasGap: (!!svgs.keepLogo && !svgs.customLogoSvg) || ratings.some(([, path]) => known.get(path)?.markup === undefined),
+                hasGap: (!!svgs.keepLogo && !svgs.customLogoSvg) || ratings.some(([, path]) => isPending(path) && known.get(path)?.markup === undefined),
             };
         },
         /** Everything is read again, and waited for. What was read last stays as the way out. */

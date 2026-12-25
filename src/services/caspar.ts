@@ -938,6 +938,7 @@ function resetForkState() {
     forkForegroundTag = null;
     forkOnAirEndsAt = 0;
     forkPendingTakeTag = null;
+    forkTakeInWork = null;
     forkLiveOnAir = false;
     forkRowRetries = 0;
     clearForkTimers();
@@ -1092,6 +1093,23 @@ async function forkTake(
 
 const describeForkItem = (item: PlayoutItem) => item.filename || item.id;
 
+/** The newest take that is being prepared. Until `PLAY` the queue is its own: a sync that took one
+ *  of the row on air for the clip before it would put its own rows in the place of the take. One
+ *  that hangs holds nothing back any more when another take comes. */
+let forkTakeInWork: object | null = null;
+let isSyncHeldBack = false;
+async function whileTaking<T>(take: () => Promise<T>): Promise<T> {
+    const mine = forkTakeInWork = {};
+    try {
+        return await take();
+    } finally {
+        if (forkTakeInWork === mine) {
+            forkTakeInWork = null;
+            if (isSyncHeldBack) scheduleForkSync();
+        }
+    }
+}
+
 /** forkTake with dispatchPlayWithRetry's policy for transient failures. */
 async function forkTakeWithRetry(item: PlayoutItem, resumeSeekMs: number, isStale: () => boolean) {
     let lastError: unknown;
@@ -1140,6 +1158,8 @@ function scheduleForkSync(): void {
 }
 
 async function runForkSync(): Promise<void> {
+    isSyncHeldBack = forkTakeInWork !== null;
+    if (isSyncHeldBack) return;
     if (!isForkMode() || !isCasparPlaying.value || !currentKey || !forkForegroundTag) return;
     // A live row or a take not sent yet: nothing to queue behind.
     if (tagBase(forkForegroundTag) !== currentKey) return;
@@ -3304,25 +3324,25 @@ async function updateLogo(settings: any, svgs: AdvisorySvgs): Promise<void> {
     }
 }
 
-/** The STOP, by its `playToken`, that ended without the logo of the station. */
-let stopToFinish: number | null = null;
+/** The STOP that ended without the logo of the station. Any other order since then ends its claim. */
+let stopToFinish: { token: number; order: number } | null = null;
 /**
- * The read of a file has ended, and something went out without it. The row on air gets the logo
- * only: its rating and its texts stay as they are, and a badge that came late waits for the next row.
+ * The read of a file has ended, and something went out without it. A row on air gets the logo,
+ * and only where that has a layer of its own: there it cannot touch a rating or its texts. The
+ * rest is for the rows that come.
  */
 async function drawLateArtwork(hasFailed: boolean): Promise<void> {
     if (!isCasparConnected.value) return;
     const settings = getSettingsSnapshot() as any;
-    if (stopToFinish === playToken) {
+    if (stopToFinish?.token === playToken && stopToFinish.order === graphicsOrders) {
         if (!advisorySvgCache.isLogoLate(settings)) await finishStopGraphics();
         return;
     }
     if (hasFailed) return;
     scheduleForkSync();
     // A row that is on its way gets it when it is on air (`redrawIfBehind`).
-    if (forkPendingTakeTag !== null || !graphicsWanted || !arePagesLoaded()) return;
+    if (forkPendingTakeTag !== null || graphicsMode !== 'split' || !logoPage.loaded) return;
     await updateLogo(settings, advisorySvgCache.now(settings));
-    if (!isCasparPlaying.value) convertToSplit();
 }
 
 /** The page of the logo has drawn before the page on 32, with the same logo, goes away. */
@@ -3437,9 +3457,10 @@ async function finishStopGraphics(): Promise<void> {
         const { isLogoLate } = await advisorySvgCache.getSoon(getSettingsSnapshot() as any);
         if (token !== playToken) return;
         if (isLogoLate) {
-            // The STOP ends here all the same. `drawLateArtwork` does the rest, unless a take comes first.
-            stopToFinish = token;
-            await takeBadgeOff();
+            // The STOP ends here all the same. `drawLateArtwork` does the rest.
+            const isOff = takeBadgeOff();
+            stopToFinish = { token, order: graphicsOrders };
+            await isOff;
             pushCheckpoint('');
             return;
         }
@@ -4081,7 +4102,7 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
             // The clock, the progress bar and the checkpoint start on the
             // take's `onair` event; the queue behind it fills at once
             // (`EXPECT` counts a starting take as the foreground).
-            const record = await forkTakeWithRetry(item, resumeSeekMs, () => token !== playToken);
+            const record = await whileTaking(() => forkTakeWithRetry(item, resumeSeekMs, () => token !== playToken));
             if (!record || token !== playToken) return;
             isCasparPlaying.value = true;
             consecutiveSkips = 0;
@@ -4581,7 +4602,7 @@ export async function playItemWithIntent(
             const isStale = () => requestToken !== playToken
                 || intent.playGeneration !== playbackCoordinator.playGeneration
                 || intent.takeId !== playbackCoordinator.activeIntent?.takeId;
-            const record = await forkTake(item, 0, isStale);
+            const record = await whileTaking(() => forkTake(item, 0, isStale));
             if (!record || isStale()) return false;
             const forkConfirmed = playbackCoordinator.confirmTake(
                 intent.takeId,
