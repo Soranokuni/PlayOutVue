@@ -181,26 +181,24 @@ interface GraphicsPage {
     layer: number;
     /// It runs there: `CG UPDATE` from now on, no reload and no blink.
     loaded: boolean;
-    /// Its `CG ADD` is attached to a queued or taken item already (fork mode).
-    scheduled: boolean;
-    /// Desired state, reconciled against the engine on every connect. True from
-    /// the first draw until an explicit clear.
-    shouldBeOnAir: boolean;
     /// Goes up when the layer is cleared: a `CG ADD` sent before that and
     /// answered after it has not loaded anything.
     cleared: number;
 }
-const graphicsPage = (layer: number): GraphicsPage => ({ layer, loaded: false, scheduled: false, shouldBeOnAir: false, cleared: 0 });
+const graphicsPage = (layer: number): GraphicsPage => ({ layer, loaded: false, cleared: 0 });
 /// Layer 32: the badge and its texts, and in combined mode the logo and the tag too.
 const badgePage = graphicsPage(casparLayers.explanation);
 /// Layer 30: the station logo and the show tag, in split mode only.
 const logoPage = graphicsPage(casparLayers.stationLogo);
 /// Which of the two draws the logo. Changes only through `setGraphicsMode`.
 let graphicsMode: GraphicsMode = 'combined';
+/// Desired state, reconciled against the engine on every connect: every page of
+/// the mode is loaded, also while nothing plays, so that the next row only has to
+/// update them. True from the first draw until an explicit clear.
+let graphicsWanted = false;
 
 function forgetPage(page: GraphicsPage) {
     page.loaded = false;
-    page.scheduled = false;
     page.cleared += 1;
 }
 export const isLiveActive = ref(false);
@@ -413,8 +411,7 @@ async function ensureBootInfo() {
             const checkpoint = info.previousHandled ? info.liveCheckpoint : info.previousCheckpoint;
             // Desired graphics state from before the restart: the reconnect
             // reconciliation restores the station ID even before any take.
-            if (checkpoint?.graphics?.advisoryOnAir) badgePage.shouldBeOnAir = true;
-            if (checkpoint?.graphics?.logoOnAir) logoPage.shouldBeOnAir = true;
+            if (checkpoint?.graphics?.advisoryOnAir || checkpoint?.graphics?.logoOnAir) graphicsWanted = true;
             if (checkpoint?.onAir) {
                 relaunchCandidate = { checkpoint, onAir: checkpoint.onAir, source };
             } else if (!info.previousHandled) {
@@ -493,8 +490,8 @@ function checkpointContext() {
     return {
         onAir,
         graphics: {
-            advisoryOnAir: badgePage.shouldBeOnAir,
-            logoOnAir: logoPage.shouldBeOnAir,
+            advisoryOnAir: graphicsWanted,
+            logoOnAir: graphicsWanted && graphicsMode === 'split',
             advisoryItem: compactComplianceItem(lastAppliedComplianceItem),
             crawlActive: !!settings.cgCrawlActive,
             crawlText: settings.cgCrawlText || '',
@@ -658,7 +655,7 @@ export async function resolveRelaunchOffer(action: RelaunchAction) {
         isCasparPlaying.value = false;
         store.clearOnAirState();
         clearPlaybackState();
-        if (isIdleGraphicsMissing() && isCasparConnected.value) {
+        if (isGraphicsMissing() && isCasparConnected.value) {
             await casparPlayoutService.applyComplianceForItem?.(idleStationIdItem()).catch(() => {});
         }
         pushCheckpoint('hold');
@@ -849,12 +846,6 @@ const usesOwnTemplate = () => advisoryTemplateName(getSettingsSnapshot() as any)
 function setGraphicsMode(mode: GraphicsMode, reason: string) {
     if (mode === graphicsMode) return;
     graphicsMode = mode;
-    // What should be on air is the same; another page draws it.
-    if (mode === 'split') logoPage.shouldBeOnAir ||= badgePage.shouldBeOnAir;
-    else {
-        badgePage.shouldBeOnAir ||= logoPage.shouldBeOnAir;
-        logoPage.shouldBeOnAir = false;
-    }
     const message = mode === 'split'
         ? `The station logo has its own layer (${logoPage.layer}).`
         : `One page draws the logo and the rating (layer ${badgePage.layer}): ${reason}`;
@@ -873,20 +864,41 @@ async function askGraphicsMode() {
 }
 
 /**
+ * Fork mode: the `CG ADD` of a page is attached to the take on its way or to a row
+ * that still waits. The rows behind that one update the page. It goes with its row:
+ * one that was dropped from the queue loads nothing.
+ */
+const isPageScheduled = (page: GraphicsPage) => [forkPendingTakeTag, ...forkWaitingTags].some((tag) => {
+    const clip = forkClips.get(tag ?? '');
+    return page === logoPage ? clip?.addsLogo : clip?.addsTemplate;
+});
+
+/// The page of 32 is being loaded again under a row on air: the mode stays (`reloadComplianceTemplate`).
+let isModeHeld = false;
+const isModeSettled = () => badgePage.loaded || isModeHeld || isPageScheduled(badgePage);
+
+/**
  * Decides the mode before the page of layer 32 is loaded: the files in the
  * template folder can be older or newer than at the last time. While a page runs
  * there, or is on its way, the mode is the one it was loaded for.
  */
-async function settleGraphicsMode(idle = false): Promise<void> {
-    const settled = () => badgePage.loaded || badgePage.scheduled
-        // An idle channel needs only the logo.
-        || (idle && graphicsMode === 'split' && (logoPage.loaded || logoPage.scheduled));
-    if (settled()) return;
+async function settleGraphicsMode(): Promise<void> {
+    if (isModeSettled()) return;
     // It may be about to take its logo off layer 30 again.
     await splitConversion;
     const { mode, reason } = await askGraphicsMode();
-    if (settled()) return;
+    if (isModeSettled()) return;
     setGraphicsMode(mode, reason);
+}
+
+/**
+ * The same for rows whose places in the queue are empty already: they do not wait
+ * for the template folder. Another answer than the mode so far queues them again.
+ */
+function checkGraphicsModeLater(): void {
+    void askGraphicsMode().then(({ mode, reason }) => {
+        if (!badgePage.loaded) setGraphicsMode(mode, reason);
+    });
 }
 
 function forkQueueDepth(): number {
@@ -914,8 +926,6 @@ function resetForkState() {
     forkForegroundTag = null;
     forkOnAirEndsAt = 0;
     forkPendingTakeTag = null;
-    badgePage.scheduled = false;
-    logoPage.scheduled = false;
     forkLiveOnAir = false;
     forkRowRetries = 0;
     clearForkTimers();
@@ -976,15 +986,9 @@ async function forkComplianceActions(item: PlayoutItem, tag: string) {
     const { actions, addsBadge: addsTemplate, addsLogo, clearsLogo } = rowGraphicsActions(
         PROGRAM_CHANNEL,
         pageDraws(mode, data, advisoryTemplateName(settings as any), tag),
-        { logo: logoPage.loaded || logoPage.scheduled, badge: badgePage.loaded || badgePage.scheduled },
+        { logo: logoPage.loaded || isPageScheduled(logoPage), badge: badgePage.loaded || isPageScheduled(badgePage) },
     );
     return { actions, record: { mode, addsTemplate, addsLogo, clearsLogo } };
-}
-
-/** The lines are on their way to the engine: the rows after this one update the pages it adds. */
-function scheduleForkPages(record: { addsTemplate: boolean; addsLogo: boolean }) {
-    if (record.addsTemplate) badgePage.scheduled = true;
-    if (record.addsLogo) logoPage.scheduled = true;
 }
 
 async function attachForkOnair(tag: string, actions: OnairAction[]) {
@@ -1021,6 +1025,8 @@ async function forkTake(
     if (isStale()) return null;
 
     fenceForkNaturalCuts();
+    // A take that this one replaces may never reach its first frame, and so not load its pages.
+    forkPendingTakeTag = null;
     await invoke<ForkReply>('caspar_fork_queue_clear', {
         channel: PROGRAM_CHANNEL,
         layer: CASPAR_LAYERS.video,
@@ -1039,7 +1045,6 @@ async function forkTake(
 
     const record: ForkClipRecord = { ...clip, rowId: item.id, tag, fingerprint: forkFingerprint(item), ...graphics.record };
     forkClips.set(tag, record);
-    scheduleForkPages(graphics.record);
     forkPendingTakeTag = tag;
     await sendRawCommand(`PLAY ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.video}`);
     forkForegroundTag = tag;
@@ -1137,6 +1142,7 @@ async function runForkSync(): Promise<void> {
     const layer = CASPAR_LAYERS.video;
 
     const prepared = new Map<number, ForkClip>();
+    let modeIsAsked = false;
     const prepareRow = async (index: number): Promise<ForkClip | null> => {
         const row = rows[index]!;
         try {
@@ -1149,6 +1155,10 @@ async function runForkSync(): Promise<void> {
 
     const result = await syncForkQueue(onAirTag, desired, known, {
         prepare: async (index) => {
+            // Now, while the rows still wait: a template folder that does not answer
+            // must not leave the queue empty before a cut.
+            await settleGraphicsMode();
+            modeIsAsked = true;
             const ready = await prepareRow(index);
             if (ready) prepared.set(index, ready);
             return !!ready;
@@ -1172,7 +1182,8 @@ async function runForkSync(): Promise<void> {
             const clip = prepared.get(index) ?? await prepareRow(index);
             prepared.delete(index);
             if (!clip) return 422;
-            await settleGraphicsMode();
+            if (!modeIsAsked && !isModeSettled()) checkGraphicsModeLater();
+            modeIsAsked = true;
             if (isStale()) return 409;
             const reply = await dispatchForkItem('queue', channel, layer, clip, tag, { auto: true, expect });
             if (reply.code >= 400) {
@@ -1184,7 +1195,6 @@ async function runForkSync(): Promise<void> {
             forkWaitingTags = [...forkWaitingTags, tag];
             const graphics = await forkComplianceActions(row, tag);
             Object.assign(record, graphics.record);
-            scheduleForkPages(graphics.record);
             await attachForkOnair(tag, graphics.actions);
             return reply.code;
         },
@@ -1371,7 +1381,7 @@ function onForkOnAir(event: EngineEvent) {
     const record = forkClips.get(tag);
     const item = findLiveItemById(rowId) ?? queuedItems.find((it) => queueKey(it) === rowId) ?? null;
     if (item) lastAppliedComplianceItem = item;
-    wantGraphics();
+    graphicsWanted = true;
     if (record?.addsTemplate) badgePage.loaded = true;
     if (record?.addsLogo) logoPage.loaded = true;
     if (record?.clearsLogo) forgetPage(logoPage);
@@ -1441,8 +1451,6 @@ function onForkActionFailed(event: EngineEvent) {
         const item = findLiveItemById(rowId) ?? queuedItems.find((it) => queueKey(it) === rowId);
         if (item) await drawGraphics(item, row);
     };
-    badgePage.scheduled = false;
-    logoPage.scheduled = false;
     if (graphicsMode === 'combined') badgePage.loaded = false;
     const redrawn = graphicsMode === 'combined'
         ? redraw()
@@ -1888,7 +1896,7 @@ function enterEngineOutage(reason: string) {
         positionMs,
         durationMs,
         lostAt: Date.now(),
-        graphicsOnAir: badgePage.shouldBeOnAir || logoPage.shouldBeOnAir,
+        graphicsOnAir: graphicsWanted,
         crawlOnAir: !!getSettingsSnapshot().cgCrawlActive,
     };
 
@@ -2652,7 +2660,7 @@ const ensureFeedbackListener = async () => {
                     // 2. Refresh the graphics on air:
                     // If the page is already running, prefer in-place update (via CG UPDATE)
                     // so CasparCG updates shapes/fonts dynamically without destroying the CEF instance or blinking!
-                    if (graphicsMode === 'split' ? logoPage.loaded : badgePage.loaded) {
+                    if (arePagesLoaded()) {
                         console.info('[CasparCG] Live in-place update of the on-air graphics with new preset styling...');
                         await casparPlayoutService.applyComplianceForItem?.(itemForGraphics());
                         // Nothing plays: the new files may bring the logo its own layer now.
@@ -2839,7 +2847,14 @@ function onEngineInstanceChanged(reason: string) {
     if (!isForkMode()) return;
     engineRestartSuspected = true;
     resetForkState();
-    if (!isCasparPlaying.value || !currentKey) return;
+    if (!isCasparPlaying.value || !currentKey) {
+        if (reconnectInFlight || !isCasparConnected.value) return;
+        // Its layers are empty, also those of an idle channel.
+        forgetPage(badgePage);
+        forgetPage(logoPage);
+        if (graphicsWanted) void drawGraphics(idleStationIdItem());
+        return;
+    }
     enterEngineOutage(`CasparCG restarted (${reason})`);
     if (reconnectInFlight || !isCasparConnected.value) return;
     // Its layers are empty: the resumed row loads its pages, on its first frame.
@@ -3097,18 +3112,8 @@ const itemForGraphics = (): PlayoutItem =>
 
 const pageOf = (draw: PageDraw) => (draw.page === 'logo' ? logoPage : badgePage);
 
-/// Something should show on the graphics layers, and the page that draws the logo is not there.
-function isIdleGraphicsMissing(): boolean {
-    if (!badgePage.shouldBeOnAir && !logoPage.shouldBeOnAir) return false;
-    return !(graphicsMode === 'split' ? logoPage.loaded : badgePage.loaded);
-}
-
-/// Desired state: the pages of this mode belong on air from now on. A reconnect
-/// to a fresh engine restores them from this.
-function wantGraphics(idle = false) {
-    if (graphicsMode === 'split') logoPage.shouldBeOnAir = true;
-    if (graphicsMode === 'combined' || !idle) badgePage.shouldBeOnAir = true;
-}
+const arePagesLoaded = () => badgePage.loaded && (graphicsMode === 'combined' || logoPage.loaded);
+const isGraphicsMissing = () => graphicsWanted && !arePagesLoaded();
 
 /// One page: updated in place while it runs, so that nothing blinks, and loaded
 /// when it does not (first run, after a deploy, or when the update found nothing).
@@ -3157,7 +3162,11 @@ async function drawGraphics(item: PlayoutItem, row?: string): Promise<void> {
     timelineTimers.forEach(clearTimeout);
     timelineTimers = [];
     lastAppliedComplianceItem = item;
-    wantGraphics(item.id === IDLE_ITEM_ID);
+    graphicsWanted = true;
+    const token = playToken;
+    // A take that started after this order has sent its `PLAY`: its lines draw the
+    // graphics, and load what is not loaded. Nothing of ours may come behind them.
+    const isOvertaken = () => token !== playToken && forkPendingTakeTag !== null;
 
     // Ensure legacy PNG layers (31 & 34) are cleared defensively
     await invoke('caspar_clear_layer', { channel: PROGRAM_CHANNEL, layer: CASPAR_LAYERS.rating }).catch(() => {});
@@ -3172,25 +3181,30 @@ async function drawGraphics(item: PlayoutItem, row?: string): Promise<void> {
     const wanted = () => (isForkMode() ? lastAppliedComplianceItem : item);
     let drawn: PlayoutItem | null = null;
     for (let target = wanted(); target && target !== drawn; target = wanted()) {
-        const idle = target.id === IDLE_ITEM_ID;
-        await settleGraphicsMode(idle);
+        await settleGraphicsMode();
+        if (isOvertaken()) break;
         if (wanted() !== target) continue;
         drawn = target;
-        const isWanted = () => wanted() === target;
+        const isWanted = () => wanted() === target && !isOvertaken();
         const data = buildAdvisoryCgData(target, settings as any, svgs);
-        const draws = pageDraws(graphicsMode, data, advisoryTemplateName(settings as any), target === item ? row : undefined)
-            // An idle channel does not load a page to show nothing on it.
-            .filter((draw) => draw.page === 'logo' || graphicsMode === 'combined' || !idle || badgePage.loaded);
+        const draws = pageDraws(graphicsMode, data, advisoryTemplateName(settings as any), target === item ? row : undefined);
         // Together, and each on its own: one that fails does not reload the other.
         await Promise.all(draws.map((draw) => drawPage(draw, isWanted)));
         if (graphicsMode === 'combined' && logoPage.loaded) {
             // One page draws everything again: never two logos.
-            forgetPage(logoPage);
-            await invoke('caspar_clear_layer', { channel: PROGRAM_CHANNEL, layer: logoPage.layer }).catch(() => {});
+            await clearLogoPage();
         }
         advisoryDrawnAt = Date.now();
     }
     pushCheckpoint('');
+}
+
+/// Takes the logo off layer 30. When that fails it still counts as loaded, and the
+/// next row or draw of the mode with one page tries again.
+async function clearLogoPage(): Promise<void> {
+    await invoke('caspar_clear_layer', { channel: PROGRAM_CHANNEL, layer: logoPage.layer })
+        .then(() => forgetPage(logoPage))
+        .catch((e) => console.warn(`[CasparCG] Failed to clear layer ${logoPage.layer}`, e));
 }
 
 /** The page of the logo has drawn before the page on 32, with the same logo, goes away. */
@@ -3201,8 +3215,8 @@ let splitConversion: Promise<void> = Promise.resolve();
 /**
  * Nothing plays and one page draws the logo: gives the logo its own layer, if the
  * files of the engine allow it. The new page comes up under the old one, then the
- * old one goes. A take, a STOP or any other order meanwhile wins: the old page
- * stays, and layer 30 is cleared again.
+ * old one goes and comes back without a logo. A take, a STOP or any other order
+ * meanwhile wins: the old page stays, and layer 30 is cleared again.
  */
 function convertToSplit(): void {
     const isDue = () => graphicsMode === 'combined' && badgePage.loaded && isCasparConnected.value && !isCasparPlaying.value;
@@ -3211,6 +3225,7 @@ function convertToSplit(): void {
     const order = graphicsOrders;
     const cleared = badgePage.cleared;
     const isStale = () => !isDue() || token !== playToken || order !== graphicsOrders || cleared !== badgePage.cleared;
+    let isDone = false;
     splitConversion = splitConversion.then(async () => {
         if (isStale()) return;
         const { mode, reason } = await askGraphicsMode();
@@ -3221,47 +3236,82 @@ function convertToSplit(): void {
         const [logo] = pageDraws('split', buildAdvisoryCgData(idleStationIdItem(), settings, svgs), ADVISORY_TEMPLATE);
         try {
             await invoke('caspar_cg_add', { channel: PROGRAM_CHANNEL, layer: logo!.layer, template: logo!.template, play: true, data: logo!.data });
+            // Two pages draw it now: a row that comes up meanwhile clears layer 30.
+            logoPage.loaded = true;
             for (let waited = 0; waited < CONVERSION_OVERLAP_MS && !isStale(); waited += 50) await wait(50);
         } catch (error) {
             console.warn('[CasparCG] The page of the logo could not be loaded', error);
-            await invoke('caspar_clear_layer', { channel: PROGRAM_CHANNEL, layer: logoPage.layer }).catch(() => {});
+            await clearLogoPage();
             return;
         }
         if (isStale()) {
-            await invoke('caspar_clear_layer', { channel: PROGRAM_CHANNEL, layer: logoPage.layer }).catch(() => {});
+            await clearLogoPage();
             return;
         }
-        // A take from here on loads the page of 32 itself, after this CLEAR.
-        logoPage.loaded = true;
+        // From here on whoever draws first, a take or the draw below, clears layer 32
+        // and loads its page. That also makes up for this CLEAR if it fails.
         forgetPage(badgePage);
         setGraphicsMode('split', reason);
-        badgePage.shouldBeOnAir = false;
+        isDone = true;
         await invoke('caspar_clear_layer', { channel: PROGRAM_CHANNEL, layer: badgePage.layer }).catch(() => {});
-        pushCheckpoint('');
     }).catch((error) => console.warn('[CasparCG] Moving the logo to its own layer failed', error));
+    // Not inside the conversion: a draw waits for it.
+    void splitConversion.then(async () => {
+        if (isDone && token === playToken && order === graphicsOrders) await drawGraphics(idleStationIdItem());
+    });
+}
+
+/// Layers 31, 32 and 34, and whatever runs there.
+async function clearBadge(): Promise<void> {
+    graphicsOrders += 1;
+    timelineTimers.forEach(clearTimeout);
+    timelineTimers = [];
+    forgetPage(badgePage);
+    lastAppliedComplianceItem = null;
+    for (const layer of [CASPAR_LAYERS.rating, CASPAR_LAYERS.explanation, CASPAR_LAYERS.tp]) {
+        await invoke('caspar_clear_layer', { channel: PROGRAM_CHANNEL, layer }).catch(() => {});
+    }
+}
+
+/// A template of the station's own is cleared at STOP, as ever: what it would do is not known.
+const staysLogoAtStop = () => getSettingsSnapshot().cg?.stationIdEnabled !== false
+    && (graphicsMode === 'split' || usesOwnTemplate());
+
+/** STOP, first: the badge and its texts go at once. One page for everything is updated in `finishStopGraphics`. */
+async function takeBadgeOff(): Promise<void> {
+    graphicsOrders += 1;
+    lastAppliedComplianceItem = null;
+    if (graphicsMode === 'combined' && badgePage.loaded && staysLogoAtStop()) return;
+    forgetPage(badgePage);
+    await invoke('caspar_clear_layer', { channel: PROGRAM_CHANNEL, layer: badgePage.layer }).catch(() => {});
 }
 
 /**
- * STOP: the badge and its texts go at once, the station logo stays, without a tag.
- * A template of the station's own is cleared, as ever: what it would do is not known.
+ * STOP, last, when layer 10 is empty and no line of a row can run any more: a row
+ * that reached air during the STOP may have drawn its badge and tag again. The logo
+ * stays, without a tag, and the page of 32 is loaded again, empty, for the next take.
  */
-async function stopGraphics(): Promise<void> {
-    const oneOfOurs = graphicsMode === 'split' || usesOwnTemplate();
-    if (getSettingsSnapshot().cg?.stationIdEnabled === false || !oneOfOurs) {
-        await casparPlayoutService.clearCompliance?.();
+async function finishStopGraphics(): Promise<void> {
+    if (staysLogoAtStop()) {
+        await drawGraphics(idleStationIdItem());
+        convertToSplit();
         return;
     }
-    if (graphicsMode === 'split' || !badgePage.loaded) {
-        // Also when it is not known to be loaded: a take that this STOP
-        // overtakes may just have put it there.
-        badgePage.shouldBeOnAir = false;
-        forgetPage(badgePage);
-        lastAppliedComplianceItem = null;
-        graphicsOrders += 1;
-        await invoke('caspar_clear_layer', { channel: PROGRAM_CHANNEL, layer: badgePage.layer }).catch(() => {});
+    graphicsWanted = false;
+    await clearBadge();
+    if (getSettingsSnapshot().cg?.stationIdEnabled === false) await casparPlayoutService.clearBranding?.();
+    pushCheckpoint('');
+}
+
+/// Nothing is on air but, perhaps, the engine's own fallback. Asks the engine: after
+/// a relaunch Aether does not know yet. No answer counts as "a row is on air".
+async function isEngineIdle(): Promise<boolean> {
+    if (await probeLayerOccupancy(CASPAR_LAYERS.live) !== 'empty') return false;
+    if (isForkMode()) {
+        const info = await invoke<ForkQueueInfo | null>('caspar_fork_probe', { channel: PROGRAM_CHANNEL, layer: CASPAR_LAYERS.video }).catch(() => null);
+        if (info) return !info.foreground || isFallbackTag(info.foreground.tag);
     }
-    await drawGraphics(idleStationIdItem());
-    convertToSplit();
+    return await probeLayerOccupancy(CASPAR_LAYERS.video) === 'empty';
 }
 
 /// Desired-vs-actual reconciliation of the graphics layers on every connect.
@@ -3283,16 +3333,20 @@ async function reconcileGraphicsLayers(freshEngine: boolean) {
     badgePage.loaded = found.badgeLoaded;
     logoPage.loaded = found.logoLoaded;
     setGraphicsMode(found.mode, 'its page runs in the engine');
-    if (badge.occupancy === 'present') badgePage.shouldBeOnAir = true;
-    if (found.logoLoaded) logoPage.shouldBeOnAir = true;
-    const item = itemForGraphics();
-    const rowNeedsBadge = badgePage.shouldBeOnAir && !badgePage.loaded && item.id !== IDLE_ITEM_ID;
+    if (badge.occupancy === 'present' || found.logoLoaded) graphicsWanted = true;
+    const isIdle = await isEngineIdle();
+    // Both pages run, and the one on 32 may be of 3.x: it draws the logo whatever it is
+    // told, when Aether went away while the logo moved to its own layer. Nobody can tell
+    // from here, and with nothing on air it can simply be loaded again.
+    if (found.logoLoaded && found.badgeLoaded && isIdle) forgetPage(badgePage);
     // The page on 32 was told to leave the logo to a page that is gone.
     const logoIsLost = before === 'split' && found.mode === 'combined';
-    if (isIdleGraphicsMissing() || rowNeedsBadge || logoIsLost) {
+    // A row on air that Aether does not know yet brings its own graphics when it is adopted.
+    const isKnown = isIdle || isCasparPlaying.value;
+    if ((isGraphicsMissing() && isKnown) || logoIsLost) {
         console.info('[CasparCG] Restoring the station-ID and advisory pages');
         try {
-            await casparPlayoutService.applyComplianceForItem?.(item);
+            await casparPlayoutService.applyComplianceForItem?.(itemForGraphics());
         } catch (error) {
             console.warn('[CasparCG] Failed to restore the advisory template', error);
         }
@@ -3440,6 +3494,8 @@ const performHandshake = async () => {
     engineExitObserved = false;
     await reconcileGraphicsLayers(freshEngine);
     await synchronizeOnAirState();
+    // What is on air was not one of our rows.
+    if (isGraphicsMissing()) await drawGraphics(itemForGraphics());
 };
 
 /// Schedule the post-reconnect crash-resume evaluation. A single timer per
@@ -3497,7 +3553,7 @@ const evaluateResume = async (isForcedServerRestart = false) => {
             positionMs,
             durationMs: state.durationMs,
             lostAt: state.updatedAt ?? state.startTimestamp,
-            graphicsOnAir: badgePage.shouldBeOnAir || logoPage.shouldBeOnAir,
+            graphicsOnAir: graphicsWanted,
             crawlOnAir: !!settings.cgCrawlActive,
         });
     } finally {
@@ -4585,8 +4641,9 @@ export const casparPlayoutService: PlayoutService = {
     },
 
     async stop() {
-        playToken += 1;
+        const token = ++playToken;
         fenceForkNaturalCuts();
+        forkPendingTakeTag = null;
         invalidatePreloads();
         activeGuard.clear();
         playbackCoordinator.stop('operator stop');
@@ -4603,8 +4660,7 @@ export const casparPlayoutService: PlayoutService = {
         if (resumeEvalTimer) clearTimeout(resumeEvalTimer);
         resumeEvalTimer = null;
         if (isCasparConnected.value) {
-            // The queue first: a cut that the engine makes meanwhile would put
-            // the tag of its row beside the logo that stays.
+            // The queue first: a row that the engine cuts to meanwhile brings its own graphics.
             if (isForkMode()) {
                 await invoke('caspar_fork_queue_clear', {
                     channel: PROGRAM_CHANNEL,
@@ -4613,28 +4669,30 @@ export const casparPlayoutService: PlayoutService = {
                     expect: null,
                 }).catch((error) => console.warn('[CasparCG] QUEUE CLEAR on stop failed', error));
             }
-            await stopGraphics();
-            await this.clearOverlays?.();
-            const settings = getSettingsSnapshot();
-            if (settings.cg?.stationIdEnabled === false) {
-                await this.clearBranding?.();
-            }
-            await sendRawCommand(`CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.video}`);
-            await sendRawCommand(`CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}`);
-        } else {
-            await this.clearOverlays?.();
+            await takeBadgeOff();
         }
-        resetForkState();
-        fallbackHealth.onAir = null;
-        fallbackHealth.rundownFinished = false;
+        await this.clearOverlays?.();
+        try {
+            if (isCasparConnected.value) {
+                await sendRawCommand(`CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.video}`);
+                await sendRawCommand(`CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}`);
+            }
+            // A take that started meanwhile owns everything below, the graphics too.
+            if (token !== playToken) return;
+            resetForkState();
+            fallbackHealth.onAir = null;
+            fallbackHealth.rundownFinished = false;
 
-        // Release Rust playback ownership.
-        await invoke('caspar_clear_playback').catch(() => {});
-        await invoke('caspar_set_playback_paused', { paused: false }).catch(() => {});
+            // Release Rust playback ownership.
+            await invoke('caspar_clear_playback').catch(() => {});
+            await invoke('caspar_set_playback_paused', { paused: false }).catch(() => {});
 
-        const store = useRundownStore();
-        store.stopPlaybackProgressTimer();
-        pushCheckpoint('stop');
+            const store = useRundownStore();
+            store.stopPlaybackProgressTimer();
+            pushCheckpoint('stop');
+        } finally {
+            if (token === playToken && isCasparConnected.value) await finishStopGraphics();
+        }
     },
 
     async cue(item) {
@@ -4917,17 +4975,17 @@ export const casparPlayoutService: PlayoutService = {
     },
 
     /// Clears per-item compliance layers: 31 (rating), 32 (explanation), 34 (TP).
-    /// The logo on layer 30 stays, with its tag.
+    /// The logo on layer 30 stays, with its tag, and the page of 32 comes back empty.
     async clearCompliance() {
         if (!isCasparConnected.value) return;
-        graphicsOrders += 1;
-        timelineTimers.forEach(clearTimeout);
-        timelineTimers = [];
-        forgetPage(badgePage);
-        badgePage.shouldBeOnAir = false;
-        lastAppliedComplianceItem = null;
-        for (const layer of [CASPAR_LAYERS.rating, CASPAR_LAYERS.explanation, CASPAR_LAYERS.tp]) {
-            await invoke('caspar_clear_layer', { channel: PROGRAM_CHANNEL, layer }).catch(() => {});
+        const item = itemForGraphics();
+        const logoStays = graphicsMode === 'split' && graphicsWanted;
+        if (!logoStays) graphicsWanted = false;
+        await clearBadge();
+        // The engine may have cut meanwhile: then that row, with its badge.
+        if (logoStays) {
+            await drawGraphics(lastAppliedComplianceItem
+                ?? { ...item, complianceRating: 'none', complianceText: '__LOGO_ONLY__', complianceDescriptors: [] });
         }
         pushCheckpoint('');
     },
@@ -4941,14 +4999,17 @@ export const casparPlayoutService: PlayoutService = {
         // rows that wait: it stays so until the next STOP.
         const staysCombined = graphicsMode === 'combined' && badgePage.loaded && isCasparPlaying.value;
         for (const page of [badgePage, logoPage]) {
-            const isThere = page === badgePage || page.loaded || page.scheduled;
+            const isThere = page === badgePage || page.loaded || isPageScheduled(page);
             forgetPage(page);
             if (isThere) await invoke('caspar_clear_layer', { channel: PROGRAM_CHANNEL, layer: page.layer }).catch(() => {});
         }
-        badgePage.scheduled = staysCombined;
+        isModeHeld = staysCombined;
         await new Promise(r => setTimeout(r, 100));
-        await casparPlayoutService.applyComplianceForItem?.(itemForGraphics());
-        badgePage.scheduled = false;
+        try {
+            await casparPlayoutService.applyComplianceForItem?.(itemForGraphics());
+        } finally {
+            isModeHeld = false;
+        }
         forkGraphicsChanged();
     },
 
@@ -4966,7 +5027,7 @@ export const casparPlayoutService: PlayoutService = {
         if (!isCasparConnected.value) return;
         graphicsOrders += 1;
         forgetPage(logoPage);
-        logoPage.shouldBeOnAir = false;
+        if (graphicsMode === 'split') graphicsWanted = false;
         await invoke('caspar_clear_layer', { channel: PROGRAM_CHANNEL, layer: CASPAR_LAYERS.stationLogo }).catch(() => {});
     },
 

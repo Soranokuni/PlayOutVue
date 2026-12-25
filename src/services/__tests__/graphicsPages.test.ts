@@ -23,6 +23,14 @@ const engine = {
     /** Commands that fail once, by the text of the log. */
     fail: [] as RegExp[],
     /** Runs once, right before the first command whose log line matches. */
+    /** Updates for a page that was not there. */
+    missed: [] as string[],
+    /** The connection is gone: every command fails. */
+    down: false,
+    /** The template folder answers only then. */
+    hang: null as null | Promise<void>,
+    /** This command runs at once and is answered only then. */
+    late: null as null | { at: RegExp; until: Promise<void> },
     /** `PLAY` is answered, but the clip has no frame yet. */
     slow: false,
     hook: null as null | { at: RegExp; run: () => void },
@@ -53,14 +61,16 @@ const describeData = (layer: number, data: any) => (layer === 30
     : layer === 32
         ? `${data.rating}${data.logo_layer === 30 ? '' : ` with logo ${data.show_tag}`}${data.row ? ` row ${data.row}` : ''}`
         : JSON.stringify(data));
+const meet = (text: string) => {
+    if (!engine.hook?.at.test(text)) return;
+    const { run: act } = engine.hook;
+    engine.hook = null;
+    act();
+};
 /** One graphics command; returns whether it worked. */
 function run(verb: 'ADD' | 'UPDATE' | 'CLEAR', layer: number, data?: any, template = ''): boolean {
     const text = verb === 'CLEAR' ? `CLEAR ${layer}` : `${verb} ${layer} ${describeData(layer, data)}`;
-    if (engine.hook?.at.test(text)) {
-        const { run: act } = engine.hook;
-        engine.hook = null;
-        act();
-    }
+    meet(text);
     engine.log.push(text);
     const failing = engine.fail.findIndex((at) => at.test(text));
     if (failing >= 0) {
@@ -74,7 +84,10 @@ function run(verb: 'ADD' | 'UPDATE' | 'CLEAR', layer: number, data?: any, templa
         engine.layers.set(layer, { template, data, old: engine.files === 'old' || template !== 'playout/advisory' });
     } else {
         const page = engine.layers.get(layer);
-        if (!page) return false;
+        if (!page) {
+            engine.missed.push(text);
+            return false;
+        }
         page.data = data;
     }
     return true;
@@ -134,6 +147,7 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
                 fallback: { set: false, tag: '', active: false, stall: 0 },
             };
         case 'caspar_fork_queue_clear': {
+            meet('QUEUE CLEAR');
             engine.log.push(`QUEUE CLEAR${args.after ? ` AFTER ${args.after}` : ''}`);
             if (args.expect && args.expect !== engine.foreground) return { code: 409, body: '409' };
             const kept = args.after ? engine.waiting.slice(0, engine.waiting.indexOf(args.after) + 1) : [];
@@ -153,9 +167,12 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
             engine.lines.set(args.tag, JSON.parse(JSON.stringify([...(engine.lines.get(args.tag) ?? []), ...args.actions])));
             return args.actions.map(() => ({ code: 202, body: '202 ONAIR OK' }));
         case 'caspar_clear_layer':
-            run('CLEAR', args.layer);
+        {
+            const cleared = run('CLEAR', args.layer);
             look();
+            if (!cleared) throw new Error('Error (code 500)');
             return null;
+        }
         case 'caspar_cg_add':
         case 'caspar_cg_update': {
             const data = JSON.parse(JSON.stringify(args.data));
@@ -175,6 +192,7 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
                 return `201 INFO OK\r\n<layer><foreground><producer>${producer}</producer><file><path>file://C:/CasparCG/template/${page?.template}.html</path></file></foreground></layer>`;
             }
             if (args.cmd.startsWith('INFO')) return '201 INFO OK';
+            meet(args.cmd);
             engine.log.push(args.cmd.startsWith('PLAY 1-10 ') ? 'PLAY 1-10 clip' : args.cmd);
             if (args.cmd === 'PLAY 1-10') {
                 engine.foreground = engine.waiting.shift() ?? '';
@@ -194,7 +212,17 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
     }
 }
 
-vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (cmd: string, args?: any) => fakeInvoke(cmd, args)) }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (cmd: string, args?: any) => {
+    if (engine.down && cmd.startsWith('caspar_')) throw new Error('connection lost');
+    if (cmd === 'caspar_graphics_templates' && engine.hang) await engine.hang;
+    const answer = fakeInvoke(cmd, args);
+    if (engine.late && /^caspar_(cg_|clear_layer|send)/.test(cmd) && engine.late.at.test(engine.log.at(-1)!)) {
+        const { until } = engine.late;
+        engine.late = null;
+        await until;
+    }
+    return answer;
+}) }));
 const listeners = new Map<string, (event: any) => void>();
 vi.mock('@tauri-apps/api/event', () => ({
     listen: vi.fn(async (name: string, run: any) => { listeners.set(name, run); return () => {}; }),
@@ -208,6 +236,8 @@ const row = (id: string, rating = 'none', tag = 'none', extra: Record<string, un
     duration_ms: 10_000, trim_in_ms: 0, trim_out_ms: 10_000, ingestorStatus: 'ready',
     complianceRating: rating, content_type: tag, ...extra,
 }) as any;
+/** STOP with the logo on its own layer. The badge goes first; the page comes back when no row can draw on it any more. */
+const STOP_SPLIT = ['CLEAR 32', 'CLEAR 33', 'CLEAR 1-10', 'CLEAR 1-20', 'CLEAR 31', 'CLEAR 34', 'UPDATE 30 none', 'CLEAR 32', 'ADD 32 none'];
 const show = () => [row('a', '16', 'movie'), row('b', '12', 'news'), row('c', 'none', 'kids'), row('d', '18')];
 
 const pass = (ms = 200) => vi.advanceTimersByTimeAsync(ms);
@@ -252,7 +282,7 @@ beforeEach(async () => {
     vi.spyOn(console, 'info').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     Object.assign(engine, {
-        mode: 'fork', files: 'new', layers: new Map(), foreground: '', waiting: [], lines: new Map(), log: [], screens: [], fail: [], slow: false, hook: null, bootInfo: null, checkpoint: null,
+        mode: 'fork', files: 'new', layers: new Map(), foreground: '', waiting: [], lines: new Map(), log: [], screens: [], fail: [], slow: false, missed: [], down: false, hang: null, late: null, hook: null, bootInfo: null, checkpoint: null,
     });
 });
 afterEach(() => {
@@ -304,9 +334,10 @@ describe('the logo on its own layer', () => {
         clean();
         await stop();
         await pass(2000);
-        expect(sent()).toEqual(['QUEUE CLEAR', 'CLEAR 32', 'CLEAR 31', 'CLEAR 34', 'UPDATE 30 none', 'CLEAR 33', 'CLEAR 1-10', 'CLEAR 1-20']);
+        expect(sent()).toEqual(['QUEUE CLEAR', ...STOP_SPLIT]);
         expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
-        expect(engine.checkpoint.graphics).toMatchObject({ logoOnAir: true, advisoryOnAir: false });
+        expect(on(30, 32)).toEqual(['playout/logo', 'playout/advisory']);
+        expect(engine.checkpoint.graphics).toMatchObject({ logoOnAir: true, advisoryOnAir: true });
         expect(logos()).toEqual([1]);
     });
 
@@ -316,17 +347,20 @@ describe('the logo on its own layer', () => {
         clean();
         await stop();
         await pass(2000);
-        expect(sent()).toEqual(['QUEUE CLEAR', 'CLEAR 31', 'CLEAR 32', 'CLEAR 34', 'CLEAR 33', 'CLEAR 30', 'CLEAR 1-10', 'CLEAR 1-20']);
+        expect(sent()).toEqual(['QUEUE CLEAR', 'CLEAR 32', 'CLEAR 33', 'CLEAR 1-10', 'CLEAR 1-20', 'CLEAR 31', 'CLEAR 32', 'CLEAR 34', 'CLEAR 30']);
         expect(on(30, 32)).toEqual([null, null]);
         expect(engine.checkpoint.graphics).toMatchObject({ logoOnAir: false, advisoryOnAir: false });
     });
 
-    it('take after STOP: the logo is not loaded again', async () => {
+    it('take after STOP: both pages are there, so tag and badge start on the same frame', async () => {
         await take('a');
         await stop();
+        await pass(3000);
         clean();
         await take('b');
-        expect(sent().slice(0, 7)).toEqual(['QUEUE CLEAR', 'LOADBG b', 'PLAY 1-10', 'CLEAR 31', 'CLEAR 34', 'UPDATE 30 news', 'CLEAR 32']);
+        expect(sent()).toEqual([
+            'QUEUE CLEAR', 'LOADBG b', 'PLAY 1-10', 'CLEAR 31', 'CLEAR 34', 'UPDATE 30 news', 'UPDATE 32 12 row b', 'QUEUE c', 'QUEUE d',
+        ]);
         expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
         expect(logos()).toEqual([1]);
     });
@@ -346,12 +380,147 @@ describe('the logo on its own layer', () => {
         expect(logos()).toEqual([0, 1]);
     });
 
-    it('a cut during STOP does not leave its tag beside the logo', async () => {
+    it.each([/^CLEAR 32/, /^CLEAR 33/, /^CLEAR 1-10/])('a cut during STOP leaves neither its badge nor its tag (before %s)', async (at) => {
         await take('a');
-        engine.hook = { at: /^CLEAR 32/, run: () => { if (engine.waiting.length) cut(); } };
+        // Its lines were on their way to the first frame when the queue was cleared.
+        const lines = engine.lines.get('b')!;
+        let ran = false;
+        engine.hook = { at, run: () => { ran = true; engine.lines.set('b', lines); firstFrame('b'); } };
         await stop();
         await pass(2000);
+        expect(ran).toBe(true);
         expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
+        expect(on(30, 32)).toEqual(['playout/logo', 'playout/advisory']);
+    });
+
+    // The commands of a STOP, one after the other: the take begins behind each of them.
+    it.each(['QUEUE CLEAR', 'CLEAR 32', 'CLEAR 33', 'CLEAR 1-20', 'CLEAR 31', 'CLEAR 34', 'UPDATE 30 none', 'ADD 32 none'])('a take in the middle of a STOP, at %s: one page, the right badge', async (at) => {
+        await take('a');
+        clean();
+        let playing: Promise<unknown> = Promise.resolve();
+        engine.hook = {
+            at: new RegExp(`^${at}$`),
+            run: () => { playing = aether.casparPlayoutService.play(show(), 1); },
+        };
+        await stop();
+        await pass(100);
+        await playing;
+        event('onair', engine.foreground, 'take');
+        await pass(3000);
+        expect(engine.hook).toBeNull();
+        expect(engine.foreground).toBe('b');
+        expect(on(30, 32)).toEqual(['playout/logo', 'playout/advisory']);
+        expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
+        expect(engine.missed).toEqual([]);
+        expect(engine.waiting).toEqual(['c', 'd']);
+        cut().tell();
+        await pass();
+        expect(screen()).toEqual({ logos: 1, tag: 'kids', rating: '' });
+        expect(engine.missed).toEqual([]);
+        expect(logos()).toEqual([1]);
+    });
+
+    it('a take while the empty page is not answered yet loads its own', async () => {
+        await take('a');
+        clean();
+        let answer = () => {};
+        engine.late = { at: /^ADD 32 none/, until: new Promise<void>((resolve) => { answer = resolve; }) };
+        const stopping = stop();
+        await pass(50);
+        await take('b');
+        expect(sent()).toContain('ADD 32 12 row b');
+        expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
+        answer();
+        await stopping;
+        await pass(3000);
+        cut().tell();
+        await pass();
+        expect(screen()).toEqual({ logos: 1, tag: 'kids', rating: '' });
+        expect(engine.missed).toEqual([]);
+    });
+
+    /** A STOP that waits for the answer to one of its commands, and a take of `b` that overtakes it there. */
+    const overtake = async (at: RegExp) => {
+        await take('a');
+        await pass(5000);
+        let answer = () => {};
+        engine.late = { at, until: new Promise<void>((resolve) => { answer = resolve; }) };
+        const stopping = stop();
+        await pass(50);
+        const playing = aether.casparPlayoutService.play(show(), 1);
+        await pass(50);
+        await playing;
+        expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
+        clean();
+        return async () => { answer(); await stopping; await pass(); };
+    };
+    const bIsOnAir = async () => {
+        expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
+        expect(aether.__forkTestHooks.state().currentKey).toBe('b');
+        expect(engine.waiting).toEqual(['c', 'd']);
+        cut().tell();
+        await pass();
+        expect(aether.__forkTestHooks.state().currentKey).toBe('c');
+        expect(screen()).toEqual({ logos: 1, tag: 'kids', rating: '' });
+        expect(engine.missed).toEqual([]);
+    };
+
+    it.each([/^CLEAR 1-20/, /^CLEAR 34/])('a take that overtakes a STOP draws the graphics alone (at %s)', async (at) => {
+        const goOn = await overtake(at);
+        await goOn();
+        expect(sent().filter((line) => / 3[02]/.test(line))).toEqual([]);
+        event('onair', engine.foreground, 'take');
+        await pass();
+        await bIsOnAir();
+    });
+
+    it('also when the engine has reported it before the STOP goes on', async () => {
+        const goOn = await overtake(/^CLEAR 1-20/);
+        event('onair', engine.foreground, 'take');
+        await pass();
+        await goOn();
+        await bIsOnAir();
+    });
+
+    it('a template folder that hangs near a cut does not empty the queue', async () => {
+        await take('a');
+        // The page is gone and the row that waits has an older design: it is replaced.
+        engine.fail = [/^ADD 32/, /^UPDATE 32/];
+        await aether.casparPlayoutService.applyComplianceForItem!(show()[0]);
+        let answer = () => {};
+        engine.hang = new Promise<void>((resolve) => { answer = resolve; });
+        clean();
+        settings.updateCgAdvisoryFromDeployedPreset({ accentColor: '#333333' });
+        aether.forkGraphicsChanged();
+        await pass(1000);
+        expect(engine.waiting).toEqual(['b', 'c']);
+        expect(sent()).toEqual([]);
+        answer();
+        await pass();
+        expect(sent()).toEqual(['QUEUE CLEAR', 'QUEUE b', 'QUEUE c']);
+    });
+
+    it('nor does it hold up the row that takes the place of a deleted one', async () => {
+        await take('a');
+        engine.fail = [/^ADD 32/, /^UPDATE 32/];
+        await aether.casparPlayoutService.applyComplianceForItem!(show()[0]);
+        engine.files = 'old';
+        let answer = () => {};
+        engine.hang = new Promise<void>((resolve) => { answer = resolve; });
+        clean();
+        const left = show().filter((it) => it.id !== 'b');
+        store.playlists[0].items = left;
+        await aether.casparPlayoutService.refreshQueue!(left);
+        await pass(100);
+        expect(engine.waiting).toEqual(['c', 'd']);
+        // The answer is another mode: the rows get its lines.
+        answer();
+        await pass();
+        for (const tag of ['c', 'd']) expect(engine.lines.get(tag)!.some((action) => action.layer === 30)).toBe(false);
+        cut().tell();
+        await pass();
+        expect(screen()).toEqual({ logos: 1, tag: 'kids', rating: '' });
+        expect(engine.missed).toEqual([]);
     });
 
     it('the button shows the advisory again: no row, and both pages', async () => {
@@ -366,11 +535,12 @@ describe('the logo on its own layer', () => {
         clean();
         await aether.casparPlayoutService.clearCompliance!();
         await pass();
-        expect(sent()).toEqual(['CLEAR 31', 'CLEAR 32', 'CLEAR 34']);
+        expect(sent()).toEqual(['CLEAR 31', 'CLEAR 32', 'CLEAR 34', 'CLEAR 31', 'CLEAR 34', 'UPDATE 30 movie', 'CLEAR 32', 'ADD 32 none']);
         expect(screen()).toEqual({ logos: 1, tag: 'movie', rating: '' });
-        // The next row finds the page gone and brings its badge.
+        // The next row finds both pages.
         cut().tell();
         await pass();
+        expect(engine.missed).toEqual([]);
         expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
     });
 
@@ -425,7 +595,7 @@ describe('the logo on its own layer', () => {
         expect(sent().find((line) => line.startsWith('UPDATE 32'))).toMatch(/^UPDATE 32 16 row a:t\d+$/);
     });
 
-    it('the fillers get the logo alone, and the badge page is not loaded for them', async () => {
+    it('the fillers get the logo alone', async () => {
         await take('a');
         clean();
         event('onair', 'fallback:1', 'ended');
@@ -436,7 +606,7 @@ describe('the logo on its own layer', () => {
         clean();
         event('onair', 'fallback:2', 'ended');
         await pass();
-        expect(sent()).toEqual(['CLEAR 31', 'CLEAR 34', 'UPDATE 30 none']);
+        expect(sent()).toEqual(['CLEAR 31', 'CLEAR 34', 'UPDATE 30 none', 'UPDATE 32 none']);
     });
 
     it('a live row brings its tag and its badge', async () => {
@@ -483,11 +653,14 @@ describe('the logo on its own layer', () => {
 
     it('older files that came back while nothing played: one page again, and never two logos', async () => {
         await take('a');
-        await stop();
         engine.files = 'old';
         clean();
+        await stop();
+        expect(sent().slice(-3)).toEqual(['CLEAR 32', 'ADD 32 none with logo none', 'CLEAR 30']);
+        expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
+        clean();
         await take('b');
-        expect(sent().slice(0, 8)).toEqual(['QUEUE CLEAR', 'LOADBG b', 'PLAY 1-10', 'CLEAR 31', 'CLEAR 34', 'CLEAR 30', 'CLEAR 32', 'ADD 32 12 with logo news']);
+        expect(sent().slice(0, 6)).toEqual(['QUEUE CLEAR', 'LOADBG b', 'PLAY 1-10', 'CLEAR 31', 'CLEAR 34', 'UPDATE 32 12 with logo news']);
         expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
         cut().tell();
         await pass();
@@ -501,7 +674,8 @@ describe('the rows that wait, when the mode changes under them', () => {
     const lose = async () => {
         await start();
         await take('a');
-        await aether.casparPlayoutService.clearCompliance!();
+        engine.fail = [/^ADD 32/, /^UPDATE 32/];
+        await aether.casparPlayoutService.applyComplianceForItem!(show()[0]);
         engine.files = 'old';
         clean();
     };
@@ -567,6 +741,33 @@ describe('a take whose first frame comes late', () => {
         await pass();
         expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
     });
+
+    it('takes off the page that is too much, when the engine cut before the rows were queued again', async () => {
+        await start();
+        await take('a');
+        const button = () => aether.casparPlayoutService.applyComplianceForItem!(show()[0]);
+        // The page of the logo is lost: the rows that wait load it themselves.
+        engine.fail = [/^UPDATE 30/, /^ADD 30/];
+        await button();
+        settings.updateCgAdvisoryFromDeployedPreset({ accentColor: '#444444' });
+        aether.forkGraphicsChanged();
+        await pass();
+        expect(engine.lines.get('b')!.some((action) => action.kind === 'cgAdd' && action.layer === 30)).toBe(true);
+        // Then the other one is lost too, and the station has chosen a template of its own.
+        engine.fail = [/^ADD 30/, /^UPDATE 32/, /^ADD 32/];
+        await button();
+        await pass(5000);
+        settings.updateSettings({ cgExplanationTemplate: 'station/rating' });
+        let tell = () => {};
+        engine.hook = { at: /^QUEUE CLEAR/, run: () => { ({ tell } = cut()); } };
+        await button();
+        await pass(10);
+        expect(screen().logos, 'the lines of the old mode').toBe(2);
+        tell();
+        await pass();
+        expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
+        expect(on(30)).toEqual([null]);
+    });
 });
 
 describe('one page for everything', () => {
@@ -587,7 +788,7 @@ describe('one page for everything', () => {
         await stop();
         await pass(2000);
         // The logo stays, now also with older files.
-        expect(sent()).toEqual(['QUEUE CLEAR', 'CLEAR 31', 'CLEAR 34', 'UPDATE 32 none with logo none', 'CLEAR 33', 'CLEAR 1-10', 'CLEAR 1-20']);
+        expect(sent()).toEqual(['QUEUE CLEAR', 'CLEAR 33', 'CLEAR 1-10', 'CLEAR 1-20', 'CLEAR 31', 'CLEAR 34', 'UPDATE 32 none with logo none']);
         expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
         expect(on(30)).toEqual(['picture']);
     });
@@ -602,7 +803,7 @@ describe('one page for everything', () => {
         clean();
         await stop();
         await pass(2000);
-        expect(sent()).toEqual(['QUEUE CLEAR', 'CLEAR 31', 'CLEAR 32', 'CLEAR 34', 'CLEAR 33', 'CLEAR 1-10', 'CLEAR 1-20']);
+        expect(sent()).toEqual(['QUEUE CLEAR', 'CLEAR 32', 'CLEAR 33', 'CLEAR 1-10', 'CLEAR 1-20', 'CLEAR 31', 'CLEAR 32', 'CLEAR 34']);
         expect(on(30, 32)).toEqual([null, null]);
     });
 
@@ -662,9 +863,10 @@ describe('after an upgrade', () => {
         const log = sent();
         expect(log.filter((line) => !/^CLEAR (33|1-)/.test(line))).toEqual([
             'QUEUE CLEAR', 'CLEAR 31', 'CLEAR 34', 'UPDATE 32 none with logo none', 'ADD 30 none', 'CLEAR 32',
+            'CLEAR 31', 'CLEAR 34', 'UPDATE 30 none', 'CLEAR 32', 'ADD 32 none',
         ]);
         expect(log).toEqual(expect.arrayContaining(['CLEAR 33', 'CLEAR 1-10', 'CLEAR 1-20']));
-        expect(on(30, 32)).toEqual(['playout/logo', null]);
+        expect(on(30, 32)).toEqual(['playout/logo', 'playout/advisory']);
         expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
         // At no moment without a logo.
         expect(logos()).not.toContain(0);
@@ -682,9 +884,18 @@ describe('after an upgrade', () => {
         clean();
         await stop();
         await pass(after);
+        const won = engine.log.length;
+        engine.screens = [];
         await take('b');
         await pass(3000);
         expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
+        // The badge of the row that won stays all the time, and so does a logo.
+        const cuts = engine.log.slice(won);
+        const drawn = cuts.findIndex((line) => /^(ADD|UPDATE) 32 12/.test(line));
+        expect(drawn).toBeGreaterThan(0);
+        expect(cuts.slice(drawn)).not.toContain('CLEAR 32');
+        expect(logos()).not.toContain(0);
+        expect(engine.missed).toEqual([]);
         clean();
         cut().tell();
         await pass();
@@ -692,7 +903,98 @@ describe('after an upgrade', () => {
         await stop();
         await pass(3000);
         expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
-        expect(on(30, 32)).toEqual(['playout/logo', null]);
+        expect(on(30, 32)).toEqual(['playout/logo', 'playout/advisory']);
+    });
+
+    it('a take that begins at the last moment of the overlap keeps its badge', async () => {
+        legacy();
+        await start();
+        await stop();
+        // The loop has looked for the last time, and the take is there right behind it.
+        let playing: Promise<unknown> = Promise.resolve();
+        await pass(0);
+        for (let i = 0; i < 40 && !engine.log.includes('ADD 30 none'); i += 1) await pass(1);
+        setTimeout(() => { playing = aether.casparPlayoutService.play(show(), 1); }, 700);
+        await pass(700);
+        clean();
+        await pass(50);
+        await playing;
+        event('onair', engine.foreground, 'take');
+        await pass(3000);
+        expect(on(32)).toEqual(['playout/advisory']);
+        expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
+        expect(engine.screens.filter((s) => s.rating === '12').length).toBe(engine.screens.length);
+        expect(logos()).toEqual([1]);
+    });
+
+    it.each(['of Aether', 'of the session'])('an end %s at any moment of the overlap leaves one logo at the next start', async (what) => {
+        for (const after of [0, 50, 300, 650, 699, 700, 750]) {
+            vi.clearAllTimers();
+            Object.assign(engine, { layers: new Map(), waiting: [], lines: new Map(), down: false });
+            legacy();
+            await start();
+            await stop();
+            await pass(after);
+            engine.down = true;
+            if (what === 'of Aether') vi.clearAllTimers();
+            else {
+                aether.isCasparConnected.value = false;
+                await pass(1000);
+            }
+            engine.down = false;
+            if (what === 'of Aether') await start();
+            else {
+                const connected = aether.casparPlayoutService.connect();
+                await pass(500);
+                await connected;
+                await pass(3000);
+            }
+            expect(on(30, 32), `${after} ms`).toEqual(after === 0 && !engine.layers.has(30) ? [null, 'playout/advisory'] : ['playout/logo', 'playout/advisory']);
+            expect(screen(), `${after} ms`).toEqual({ logos: 1, tag: '', rating: '' });
+            await take('b');
+            expect(screen(), `${after} ms`).toEqual({ logos: 1, tag: 'news', rating: '12' });
+            cut().tell();
+            await pass();
+            expect(screen(), `${after} ms`).toEqual({ logos: 1, tag: 'kids', rating: '' });
+        }
+    });
+
+    it.each([1, 2])('a CLEAR 32 that fails at the end of the conversion (%i times)', async (times) => {
+        legacy();
+        await start();
+        await stop();
+        engine.fail = Array.from({ length: times }, () => /^CLEAR 32/);
+        await pass(3000);
+        expect(engine.fail).toEqual([]);
+        expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
+        await take('b');
+        expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
+    });
+
+    it('a CLEAR 30 that fails when a take wins: the next row clears it', async () => {
+        legacy();
+        await start();
+        await stop();
+        await pass(300);
+        engine.fail = [/^CLEAR 30/, /^CLEAR 30/];
+        await take('b');
+        await pass(1000);
+        cut().tell();
+        await pass();
+        expect(screen()).toEqual({ logos: 1, tag: 'kids', rating: '' });
+    });
+
+    it('a CLEAR 30 that fails when another order wins: the next row clears it', async () => {
+        legacy();
+        await start();
+        await stop();
+        await pass(300);
+        engine.fail = [/^CLEAR 30/, /^CLEAR 30/];
+        await aether.casparPlayoutService.applyComplianceForItem!({ ...show()[2], content_type: 'none', id: 'x' } as any);
+        await pass(1000);
+        expect(engine.fail).toEqual([]);
+        await take('b');
+        expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
     });
 
     it.each(['ask', 'load'])('a second STOP while the first still changes over (%s)', async (when) => {
@@ -702,7 +1004,7 @@ describe('after an upgrade', () => {
         if (when === 'load') await pass(200);
         await stop();
         await pass(3000);
-        expect(on(30, 32)).toEqual(['playout/logo', null]);
+        expect(on(30, 32)).toEqual(['playout/logo', 'playout/advisory']);
         expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
     });
 
@@ -741,12 +1043,12 @@ describe('after an upgrade', () => {
         listeners.get('caspar://template-deployed')!({ payload: null });
         engine.screens = [];
         await pass(3000);
-        expect(on(30, 32)).toEqual(['playout/logo', null]);
+        expect(on(30, 32)).toEqual(['playout/logo', 'playout/advisory']);
         expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
         expect(logos()).not.toContain(0);
         await deploy();
         await pass(2000);
-        expect(on(30, 32)).toEqual(['playout/logo', null]);
+        expect(on(30, 32)).toEqual(['playout/logo', 'playout/advisory']);
     });
 });
 
@@ -789,15 +1091,27 @@ describe('a restart', () => {
         expect(sent().filter((line) => line.startsWith('ADD'))).toEqual(['ADD 32 16']);
     });
 
-    it('of Aether after a STOP: the logo is there and nothing is sent', async () => {
+    it('of Aether after a STOP: the logo stays, and the page of 32 is loaded again', async () => {
         await start();
         await take('a');
         await stop();
         engine.bootInfo = { previousHandled: false, previousCheckpoint: { onAir: null, graphics: engine.checkpoint.graphics } };
         clean();
         await start();
-        expect(sent()).toEqual([]);
+        expect(sent()).toEqual(['CLEAR 31', 'CLEAR 34', 'UPDATE 30 none', 'CLEAR 32', 'ADD 32 none']);
         expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
+        expect(logos()).toEqual([1]);
+    });
+
+    it('of Aether during a live row: the pages are left alone', async () => {
+        await start();
+        await take('a');
+        engine.foreground = '';
+        engine.layers.set(20, { template: 'live', data: {}, old: false });
+        clean();
+        await start();
+        expect(sent()).toEqual([]);
+        expect(screen()).toEqual({ logos: 1, tag: 'movie', rating: '16' });
     });
 
     it('of Aether, with a picture of the station on 30: it is not taken for our page', async () => {
@@ -831,14 +1145,25 @@ describe('a restart', () => {
         expect(Math.max(...logos())).toBe(1);
     });
 
+    it('of the engine while nothing plays: both pages come back', async () => {
+        await start();
+        await take('a');
+        await stop();
+        await restartEngine();
+        expect(on(30, 32)).toEqual(['playout/logo', 'playout/advisory']);
+        expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
+    });
+
     it.each([
         ['4.0', { advisoryOnAir: false, logoOnAir: true }],
         ['3.x', { advisoryOnAir: true }],
-    ])('of both while the logo stood alone, with a checkpoint of %s: only the logo comes back', async (_version, graphics) => {
+    ])('of both while the logo stood alone, with a checkpoint of %s: only the logo shows, and both pages are there', async (_version, graphics) => {
         engine.bootInfo = { previousHandled: false, previousCheckpoint: { onAir: null, graphics: { crawlActive: false, crawlText: '', ...graphics } } };
         await start();
-        expect(sent()).toEqual(['CLEAR 31', 'CLEAR 34', 'CLEAR 30', 'ADD 30 none']);
+        expect(sent()).toEqual(['CLEAR 31', 'CLEAR 34', 'CLEAR 30', 'CLEAR 32', 'ADD 30 none', 'ADD 32 none']);
         expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
+        await take('a');
+        expect(engine.log.slice(3, 7)).toEqual(['CLEAR 31', 'CLEAR 34', 'UPDATE 30 movie', 'UPDATE 32 16 row a']);
     });
 
     it('of both with older files: one page brings the logo back', async () => {
@@ -861,7 +1186,7 @@ describe('stock CasparCG', () => {
         clean();
         await stop();
         await pass(2000);
-        expect(sent()).toEqual(['CLEAR 32', 'CLEAR 31', 'CLEAR 34', 'UPDATE 30 none', 'CLEAR 33', 'CLEAR 1-10', 'CLEAR 1-20']);
+        expect(sent()).toEqual(STOP_SPLIT);
         expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
         await take('b');
         expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
