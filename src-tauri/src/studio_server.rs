@@ -567,6 +567,18 @@ Connection: close\r\n\r\n";
                 }
             }
         }
+        // The Studio's own presets, copied to the graphics bank.
+        ("POST", "/api/bank/import-presets") => {
+            let (status, answer) = crate::graphics::import_presets(&app, &body).await;
+            send_json_response(&mut stream, status, &answer).await;
+        }
+        ("POST", "/api/bank/save-preset") => {
+            let (status, answer) = match parse_preset_body(&body) {
+                Ok(preset) => crate::graphics::save_preset(&app, preset).await,
+                Err(err) => (400, serde_json::json!({ "success": false, "error": err })),
+            };
+            send_json_response(&mut stream, status, &answer).await;
+        }
         _ => {
             send_json_response(&mut stream, 404, &serde_json::json!({ "error": "Not Found" })).await;
         }
@@ -777,6 +789,10 @@ pub struct PresetSaved {
 }
 
 impl PresetSaved {
+    pub fn deploy_error(self) -> Option<String> {
+        self.deploy_error
+    }
+
     /// For a caller that asked for the graphics to reach CasparCG.
     fn deployed(self) -> Result<String, String> {
         match self.deploy_error {
@@ -788,10 +804,28 @@ impl PresetSaved {
     }
 }
 
+/// Saves the look on air, deploys it, and adds it to the history in the graphics bank.
 pub async fn save_default_preset_and_sync<R: Runtime>(
     app: &AppHandle<R>,
     preset: &serde_json::Value,
 ) -> Result<PresetSaved, String> {
+    let previous = std::fs::read_to_string(get_preset_storage_path(app)).ok();
+    write_preset_file(app, preset)?;
+    // Not waited for: the bank must not hold up what goes on air.
+    crate::graphics::look_saved(app, previous, preset.clone());
+    Ok(deploy_preset(app, preset).await)
+}
+
+/// The same without a new version in the bank, for a version that comes from there.
+pub async fn put_preset_on_air<R: Runtime>(
+    app: &AppHandle<R>,
+    preset: &serde_json::Value,
+) -> Result<PresetSaved, String> {
+    write_preset_file(app, preset)?;
+    Ok(deploy_preset(app, preset).await)
+}
+
+fn write_preset_file<R: Runtime>(app: &AppHandle<R>, preset: &serde_json::Value) -> Result<(), String> {
     let preset_json = serde_json::to_string_pretty(preset).map_err(|e| e.to_string())?;
 
     // 1. Save to App Data Directory
@@ -821,6 +855,10 @@ pub async fn save_default_preset_and_sync<R: Runtime>(
         }
     }
 
+    Ok(())
+}
+
+async fn deploy_preset<R: Runtime>(app: &AppHandle<R>, preset: &serde_json::Value) -> PresetSaved {
     // 3. Bake preset directly into source template files so dev server and git stay in sync
     bake_preset_into_template_files(preset);
 
@@ -832,7 +870,7 @@ pub async fn save_default_preset_and_sync<R: Runtime>(
         log::error!("the default preset was saved but not deployed: {why}");
     }
 
-    Ok(PresetSaved { deploy_error })
+    PresetSaved { deploy_error }
 }
 
 #[tauri::command]

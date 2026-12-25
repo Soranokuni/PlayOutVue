@@ -85,6 +85,7 @@
         // the pill tracks divergence from it.
         markDeployedState();
         probeBridge();
+        importPresetsToBank();
         if (carried) {
           showStudioToast(
             carried === 1

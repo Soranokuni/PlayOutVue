@@ -206,6 +206,7 @@ AMCP verbs; `KILL`, `RESTART` and similar are blocked.
 | Application log | `%LOCALAPPDATA%\com.playout.client\logs\` (50 MiB, 10 kept) |
 | Crash reports | `%APPDATA%\com.playout.client\crash-reports\panic-<ms>.txt` |
 | Recovery checkpoint, as-run, sessions | `%APPDATA%\com.playout.client\recovery\` |
+| Graphics bank: designs with their versions, pictures | `%APPDATA%\com.playout.client\graphics\` |
 | Audio waveform cache | `%LOCALAPPDATA%\com.playout.client\audio-peaks\` |
 | Playlist files | `.plx`, wherever saved; the previous version is kept as `<name>.bak` |
 | Written into the media root | `__sota_caspar\` (aliases for non-ASCII paths), `.playout_media_index.json`, `playout\emergency.png` |

@@ -135,6 +135,7 @@ export const TARGETS = {
             'studio/history.js',
             'studio/boot.js',
             'studio/presets.js',
+            'studio/bank.js',
             'studio/tags.js',
             'studio/saveAs.js',
         ],

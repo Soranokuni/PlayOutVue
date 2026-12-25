@@ -31,6 +31,8 @@ try {
     Write-Utf8 "$root\roaming\runtime_config.json" ('{ "ingestorApiToken": "OLD-tok\"en", "aiApiKey": "sk-OLD", "casparcgExecutablePath": "' + "$root\cg\casparcg.exe".Replace('\', '\\') + '", "casparcgConfigFilename": "casparcg.config" }')
     Write-Utf8 "$root\roaming\recovery\checkpoint.json" '{"a":1}'
     Write-Utf8 "$root\roaming\caspar-playout.log" 'log sk-OLD'
+    Write-Utf8 "$root\roaming\graphics\bank.db" 'old bank'; Write-Utf8 "$root\roaming\graphics\bank.db-wal" 'old bank wal'
+    Write-Utf8 "$root\roaming\graphics\assets\ab\abcd" 'old picture'
     Write-Utf8 "$root\cg\casparcg.config" '<configuration><paths><template-path>template/</template-path></paths></configuration>'
     Write-Utf8 "$root\cg\template\playout\advisory.html" 'old template'
     Write-Utf8 "$root\tc\config.toml" ("[paths]`ntarget_folder = '$root\media'`n[server]`nweb_port = 4353`napi_token = `"OLD-server-token`"`n")
@@ -48,6 +50,8 @@ try {
     Write-Storage (New-Settings 'light' 'NEW-token$1' 'sk-NEW') '{"playlists":[]}'
     Write-Utf8 "$root\roaming\runtime_config.json" ((Read-Utf8 "$root\roaming\runtime_config.json").Replace('OLD-tok\"en', 'NEW-token$1').Replace('sk-OLD', 'sk-NEW'))
     Write-Utf8 "$root\roaming\new-in-4.db" 'x'
+    Write-Utf8 "$root\roaming\graphics\bank.db" 'new bank'; Write-Utf8 "$root\roaming\graphics\bank.db-wal" 'new bank wal'
+    Remove-Item -LiteralPath "$root\roaming\graphics\assets" -Recurse
     Write-Utf8 "$root\cg\template\playout\advisory.html" 'new template'
     Write-Utf8 "$root\tc\config.toml" ((Read-Utf8 "$root\tc\config.toml").Replace('OLD-server-token', 'NEW-server$1').Replace('4353', '9999'))
     Write-Utf8 "$root\tc\media_assets.db" 'new db'; Write-Utf8 "$root\tc\media_assets.db-wal" 'new wal'
@@ -96,6 +100,8 @@ try {
     Test-That 'settings are back with the keys of this PC' ($now['settings'] -ceq (New-Settings 'dark' 'NEW-token$1' 'sk-NEW'))
     $rc = Read-Utf8 "$root\roaming\runtime_config.json"
     Test-That 'runtime_config.json has the keys of this PC' ($rc.Contains('NEW-token$1') -and $rc.Contains('sk-NEW') -and ($rc | ConvertFrom-Json).casparcgConfigFilename -eq 'casparcg.config')
+    $bank = "$root\roaming\graphics"
+    Test-That 'graphics bank is back with its own journal and pictures' ((Read-Utf8 "$bank\bank.db") -eq 'old bank' -and (Read-Utf8 "$bank\bank.db-wal") -eq 'old bank wal' -and (Read-Utf8 "$bank\assets\ab\abcd") -eq 'old picture')
     Test-That 'files of the newer version are out of the way' (-not (Test-Path -LiteralPath "$root\roaming\new-in-4.db"))
     Test-That 'template is back, where the restored config looks for it' ((Read-Utf8 "$root\cg\template\playout\advisory.html") -eq 'old template' -and (Read-Utf8 "$root\cg\template-new\playout\advisory.html") -eq 'newest template')
     Test-That 'the engine config goes where the restored Aether looks' ((Read-Utf8 "$root\cg\casparcg.config").Contains('>template/<') -and (Read-Utf8 "$root\cg2\casparcg.config") -eq '<configuration/>')
