@@ -22,11 +22,12 @@ const SUB = [1000, 4000]
 
 const result = { startedAt: new Date().toISOString(), videoMode, checks: [], rows: [] }
 /**
- * `known` names a fault that is already written down: it is shown, and does not fail the run.
+ * `known` names a fault that is already written down: it is shown, and does not fail the run, as
+ * long as it is that very fault (`same`). Anything else that is wrong there still fails.
  * When it comes right the run says so, and the mark has to go.
  */
-function check(name, ok, detail = '', known = '') {
-  const status = known ? (ok ? 'mended' : 'known') : ok ? 'ok' : 'FAIL'
+function check(name, ok, detail = '', known = '', same = false) {
+  const status = ok ? (known ? 'mended' : 'ok') : known && same ? 'known' : 'FAIL'
   result.checks.push({ name, status, detail, known: known || undefined })
   const text = { mended: `mended, remove the mark "${known}"`, known: `KNOWN, ${known}` }[status]
   console.log(`${status === 'FAIL' ? 'FAIL ' : status === 'ok' ? 'ok   ' : '~    '} ${name}${detail ? `: ${detail}` : ''}${text ? `  (${text})` : ''}`)
@@ -103,9 +104,9 @@ try {
     const about = `${Math.round((100 * (whole.fps_num ?? 25)) / (whole.fps_den ?? 1)) / 100} fps in the library`
     console.log(`      ${clip}: ${about}, ${whole.duration_ms} ms`)
     plan.push(
-      { name: `${clip}, whole`, uuid: whole.uuid, in: 0, out: whole.duration_ms, exact },
-      { name: `${clip}, trimmed`, uuid: cut.uuid, in: TRIM[0], out: TRIM[1], exact },
-      { name: `${clip}, sub-clip`, uuid: sub.uuid, in: SUB[0], out: SUB[1], exact },
+      { name: `${clip}, whole`, uuid: whole.uuid, in: 0, out: whole.duration_ms, file: whole.duration_ms, exact },
+      { name: `${clip}, trimmed`, uuid: cut.uuid, in: TRIM[0], out: TRIM[1], file: cut.duration_ms, exact },
+      { name: `${clip}, sub-clip`, uuid: sub.uuid, in: SUB[0], out: SUB[1], file: whole.duration_ms, exact },
     )
   }
   const refresh = async () => {
@@ -139,7 +140,7 @@ try {
       const row = { ...item, ...{ id: now[landed].id }, way }
       const got = now[landed]
       const cut = item.in > 0
-      check(`${way}, ${item.name}: enters with the right trim`, got.in === item.in && got.out === item.out, `${got.in}-${got.out} ms, right is ${item.in}-${item.out}`, way === 'drag' && cut ? WAITS_DRAG : '')
+      check(`${way}, ${item.name}: enters with the right trim`, got.in === item.in && got.out === item.out, `${got.in}-${got.out} ms, right is ${item.in}-${item.out}`, way === 'drag' && cut ? WAITS_DRAG : '', got.in === item.in && got.out === item.file - item.out)
       rows.push(row)
     }
   }
@@ -156,7 +157,7 @@ try {
     check(`${label}: trim after the library is read`, got.in === row.in && got.out === row.out, `${got.in}-${got.out} ms`)
     const whole = row.in === 0
     const want = whole ? 'FULL' : `${clock(row.in)}→${clock(row.out)}`
-    check(`${label}: TRIM column`, whole ? ['FULL', `0:00→END`, `0:00→${clock(row.out)}`].includes(got.trim) : got.trim === want, `"${got.trim}", right is "${want}"`, WAITS_TRIM)
+    check(`${label}: TRIM column`, whole ? ['FULL', `0:00→END`, `0:00→${clock(row.out)}`].includes(got.trim) : got.trim === want, `"${got.trim}", right is "${want}"`, WAITS_TRIM, got.trim === `${clock(row.in)}→${clock(row.file - row.out)}`)
     check(`${label}: length in the row`, seconds(got.total) === Math.floor((row.out - row.in) / 1000), `${got.total}, right is ${(row.out - row.in) / 1000} s`)
   })
   const sum = rows.reduce((ms, r) => ms + r.out - r.in, 0)
@@ -200,7 +201,7 @@ try {
   // Every clip here is good and plays, so any "will fail" on a row is a false alarm.
   const warned = (sub) => rows.filter((r) => r.name.endsWith('sub-clip') === sub && warnings.has(r.id)).map((r) => `${r.name}: ${warnings.get(r.id)}`)
   check('no "will fail" on whole and trimmed clips', !warned(false).length, warned(false)[0])
-  check('no "will fail" on sub-clips', !warned(true).length, warned(true).length ? `${warned(true).length} rows, first ${warned(true)[0]}` : '', WAITS_SUB)
+  check('no "will fail" on sub-clips', !warned(true).length, warned(true).length ? `${warned(true).length} rows, first ${warned(true)[0]}` : '', WAITS_SUB, warned(true).every((w) => w.includes('the file belongs to asset')))
 
   rows.slice(0, -1).forEach((row, n) => {
     const label = `row ${n + 1}, ${row.name} (${row.way})`
@@ -209,8 +210,8 @@ try {
     if (!start || !end) return check(`${label}: frames on air`, false, 'not seen on air')
     const frames = end.frame - start.frame
     const want = ((row.out - row.in) * fps) / 1000
-    // A trim in ms falls between two frames of a 29.97 clip: one frame either way is the best there is.
-    check(`${label}: frames on air`, Math.abs(frames - want) <= (row.exact ? 0.001 : 1), `${frames}, right is ${Math.round(want * 100) / 100}`)
+    // When the length falls between two frames, one frame either way is the best there is.
+    check(`${label}: frames on air`, Math.abs(frames - want) <= (row.exact && Number.isInteger(want) ? 0.001 : 1), `${frames}, right is ${Math.round(want * 100) / 100}`)
     result.rows.push({ ...row, frames, want })
 
     // Half a second is left out at each cut, where the window is allowed to catch up.
@@ -219,8 +220,9 @@ try {
     const wrong = own.filter((s) => {
       if (s.id !== row.id || !s.countdown || !s.elapsed) return true
       const played = (s.at - start.time) / 1000
-      return Math.abs(seconds(s.elapsed) - played) > 1.3 || Math.abs(seconds(s.counter.split(/[:;.]/).slice(0, 3).join(':')) - seconds(s.elapsed)) > 1
-        || Math.abs(seconds(s.countdown) + seconds(s.elapsed) - length) > 1.01 || Math.abs(seconds(s.whole) - length) > 1
+      const [elapsed, counter, left, whole] = [s.elapsed, s.counter.split(/[:;.]/).slice(0, 3).join(':'), s.countdown, s.whole].map(seconds)
+      // Said as what is right, so that a text that is no number is wrong.
+      return !(Math.abs(elapsed - played) <= 1.3 && Math.abs(counter - elapsed) <= 1 && Math.abs(left + elapsed - length) <= 1.01 && Math.abs(whole - length) <= 1)
     })
     check(`${label}: counter, countdown and length in the window`, own.length > 5 && !wrong.length, wrong.length ? `${wrong.length} of ${own.length} readings, first ${JSON.stringify(wrong[0])}` : `${own.length} readings`)
   })

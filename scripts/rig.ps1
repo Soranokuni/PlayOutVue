@@ -123,6 +123,8 @@ function Wait-Until([string]$What, [int]$Seconds, [scriptblock]$Probe) {
     while ((Get-Date) -lt $end) { try { $r = & $Probe; if ($r) { return $r } } catch { }; Start-Sleep -Milliseconds 300 }
     throw "Gave up after $Seconds s waiting for $What. Logs: $(Join-Path $Root 'logs')"
 }
+# Also right for an object with nothing in it, which strict mode stumbles on.
+function Test-Has($Object, [string]$Name) { return @($Object.PSObject.Properties | ForEach-Object { $_.Name }) -contains $Name }
 function Test-Port([int]$Port) { return [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) }
 
 $engineExe = Join-Path $Engine 'casparcg.exe'
@@ -198,20 +200,23 @@ try {
         $known = @{}
         foreach ($file in @(Get-ChildItem -LiteralPath $Media -File | Where-Object { $_.Extension -match '^\.(y4m|mp4|mov|mxf|mkv|ts|avi)$' } | Sort-Object Name)) {
             $probe = & ffprobe -v quiet -select_streams v:0 -show_entries 'stream=width,height,r_frame_rate,field_order:format=duration' -of json $file.FullName | Out-String | ConvertFrom-Json
-            if (-not $probe -or -not ($probe.PSObject.Properties.Name -contains 'streams') -or -not @($probe.streams).Count) { continue }
+            if (-not $probe -or -not (Test-Has $probe 'streams') -or -not @($probe.streams).Count) { continue }
             $v = @($probe.streams)[0]
-            $length = if ($probe.format.PSObject.Properties.Name -contains 'duration') { [double]::Parse($probe.format.duration, [Globalization.CultureInfo]::InvariantCulture) } else { 0 }
-            $order = if ($v.PSObject.Properties.Name -contains 'field_order') { $v.field_order } else { '' }
+            $length = if ((Test-Has $probe 'format') -and (Test-Has $probe.format 'duration')) { [double]::Parse($probe.format.duration, [Globalization.CultureInfo]::InvariantCulture) } else { 0 }
+            if (-not (Test-Has $v 'height') -or -not (Test-Has $v 'r_frame_rate')) { continue }
+            $order = if (Test-Has $v 'field_order') { $v.field_order } else { '' }
             $format = "$($v.height) $($v.r_frame_rate) $(if ($order -match '^(tt|bb|tb|bt)$') { 'i' } else { 'p' })"
             if ($length -lt 9.9 -or $known.ContainsKey($format)) { continue }
             $known[$format] = $file.Name
-            $name = 'rig-media-' + ($file.BaseName -replace '[^A-Za-z0-9]+', '-')
+            # The mark of the file itself is in the name: another film with the same name is another clip.
+            $mark = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes("$($file.FullName)|$($file.Length)|$($file.LastWriteTimeUtc.Ticks)"))).Replace('-', '').Substring(0, 6).ToLowerInvariant()
+            $name = "rig-real-$mark-" + ($file.BaseName -replace '[^A-Za-z0-9]+', '-')
             $formats += $name
-            # Raw pictures are packed first; anything already packed is copied as it is.
-            $raw = $file.Extension -eq '.y4m'
-            $how = if ($raw) { @('-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '14', '-pix_fmt', 'yuv420p') } else { @('-map', '0:v:0', '-map', '0:a?', '-c', 'copy') }
+            # Packed anew, never copied: a copied piece starts and ends at its own key frames, not at 10 s.
+            $fields = if ($format -like '* i') { @('-flags', '+ildct+ilme', '-x264-params', $(if ($order -match '^b') { 'bff=1' } else { 'tff=1' })) } else { @() }
+            $how = @('-map', '0:v:0', '-map', '0:a:0?', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '14', '-pix_fmt', 'yuv420p') + $fields + @('-c:a', 'aac', '-ac', '2')
             foreach ($kind in 'whole', 'trim') {
-                [void]$wanted.Add(@{ Name = "$name-$kind"; Ext = $(if ($raw) { '.mp4' } else { $file.Extension }); Args = @('-i', "`"$($file.FullName)`"", '-t', '10') + $how + @('-metadata', "title=$kind") })
+                [void]$wanted.Add(@{ Name = "$name-$kind"; Ext = '.mp4'; Args = @('-i', "`"$($file.FullName)`"", '-t', '10') + $how + @('-metadata', "title=$kind") })
             }
         }
         if (-not $formats.Count) { throw "No video of 10 s or more in $Media." }
@@ -255,11 +260,11 @@ poll_secs = 2
 
     Write-Host 'Starting'
     $transcoderExe = (Resolve-Path -LiteralPath $Transcoder).Path
-    [void](Start-Part 'transcoder' $transcoderExe @('--data-dir', (Join-Path $Root 'transcoder'), 'run') (Split-Path -Parent $transcoderExe))
+    [void](Start-Part 'transcoder' $transcoderExe @('--data-dir', "`"$(Join-Path $Root 'transcoder')`"", 'run') (Split-Path -Parent $transcoderExe))
     $api = "http://127.0.0.1:$TranscoderPort"
     $health = Wait-Until 'the transcoder' 30 { Invoke-RestMethod "$api/api/health" -TimeoutSec 2 }
     # Without ffmpeg it answers, but takes in nothing: say so now, not after a long wait.
-    if ($health.PSObject.Properties.Name -contains 'toolchain_ready' -and -not $health.toolchain_ready) { throw "This transcoder has no ffmpeg (folder Requirements beside it): $transcoderExe" }
+    if ((Test-Has $health 'toolchain_ready') -and -not $health.toolchain_ready) { throw "This transcoder has no ffmpeg (folder Requirements beside it): $transcoderExe" }
     $assets = Wait-Until 'the sample clips to be ready' $(if ($Durations) { 600 } else { 240 }) {
         $a = @(Invoke-RestMethod "$api/api/v2/assets" -TimeoutSec 3 | ForEach-Object { $_ })
         $done = @($a | Where-Object { $_.status -ne 'processing' } | ForEach-Object { $_.display_name })
