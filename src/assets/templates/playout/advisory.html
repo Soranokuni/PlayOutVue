@@ -341,6 +341,8 @@
       flex-shrink: 0;
     }
 
+    .studio-mode-note { padding: 6px 14px 0; }
+
     .studio-mode-btn {
       flex: 1;
       padding: 6px 4px;
@@ -2778,6 +2780,7 @@
         <button class="studio-mode-btn" id="mode-btn-logo" onclick="setStudioDisplayMode('logo')"><i class="cg-i" data-icon="monitor"></i> Station ID Only</button>
         <button class="studio-mode-btn active" id="mode-btn-combo" onclick="setStudioDisplayMode('combo')"><i class="cg-i" data-icon="star"></i> Combo (Both)</button>
       </div>
+      <div class="studio-group-note studio-mode-note">Preview only. On air, each rundown row decides what shows.</div>
 
       <!-- Navigation Tabs -->
       <!-- Basic shows the dozen things that get touched daily; Advanced adds
@@ -2854,6 +2857,7 @@
                 <span>Custom Greek Advisory Banner Text</span>
               </div>
               <input type="text" id="txt-custom-advisory" class="studio-select" placeholder="e.g. ΚΑΤΑΛΛΗΛΟ ΑΝΩ ΤΩΝ 16 ΕΤΩΝ" style="margin-top: 4px;" oninput="onCustomTextTyped()">
+              <div class="studio-group-note">Preview only. On air, the text follows the rating of each rundown row.</div>
             </div>
           </div>
 
@@ -4172,7 +4176,7 @@
     // Parse SVG markup and strip anything executable: <script>, <foreignObject>,
     // embedded documents, external <use>/<image> references, on* handlers and
     // javascript:/data:text URLs. Returns a detached <svg> element or null.
-    function sanitizeSvgMarkup(markup) {
+    function sanitizeSvgMarkup(markup, retried) {
       if (typeof markup !== 'string' || markup.length > 2 * 1024 * 1024) return null;
       let doc;
       try {
@@ -4181,6 +4185,11 @@
         return null;
       }
       const root = doc.documentElement;
+      // Without its namespace the browser takes it for unknown XML and draws nothing.
+      if (root && root.localName === 'svg' && !root.namespaceURI) {
+        if (retried) return null;
+        return sanitizeSvgMarkup(markup.replace(/<svg(?=[\s/>])/, '<svg xmlns="http://www.w3.org/2000/svg"'), true);
+      }
       if (!root || root.localName !== 'svg' || doc.getElementsByTagName('parsererror').length) return null;
       const FORBIDDEN = new Set(['script', 'foreignobject', 'iframe', 'object', 'embed', 'audio', 'video', 'animate', 'set', 'animatetransform', 'animatemotion']);
       const walker = [root];
@@ -4564,7 +4573,7 @@
       badge: {
         viewBox: [0, 0, 52, 52],
         prefix: 'badge-',
-        requires: ['#badge-stencil-mask', '#stencil-text']
+        requires: ['#badge-stencil-mask', 'text#stencil-text']
       },
       glyph: { viewBox: [0, 0, 32, 32], prefix: 'glyph-' },
       tagIcon: { viewBox: [0, 0, 22, 22], prefix: 'tag-' }
@@ -4686,21 +4695,29 @@
       return { ok: reasons.length === 0, node: reasons.length === 0 ? node : null, reasons: reasons };
     }
 
-    /** Points every url(#old) and href="#old" at the renamed element. */
+    /**
+     * Points every url(#old) and href="#old" at the renamed element, also in
+     * the <style> of a drawing that was exported with its own CSS.
+     */
     function rewriteAssetReferences(node, renamed) {
+      const inUrl = function (text) {
+        return text.replace(/url\(\s*(['"]?)#([^'")]+)\1\s*\)/g, function (whole, quote, id) {
+          return renamed[id] ? 'url(' + quote + '#' + renamed[id] + quote + ')' : whole;
+        });
+      };
+      node.querySelectorAll('style').forEach(function (style) {
+        // `#id` as a selector. The colours are inside the braces.
+        style.textContent = inUrl(style.textContent).replace(/#([\w-]+)(?=[^{}]*\{)/g, function (whole, id) {
+          return renamed[id] ? '#' + renamed[id] : whole;
+        });
+      });
       const all = node.querySelectorAll('*');
       const els = [node].concat(Array.prototype.slice.call(all));
       els.forEach(function (el) {
         Array.prototype.slice.call(el.attributes).forEach(function (attr) {
-          let value = attr.value;
-          let changed = false;
-          Object.keys(renamed).forEach(function (oldId) {
-            const from = 'url(#' + oldId + ')';
-            const to = 'url(#' + renamed[oldId] + ')';
-            if (value.indexOf(from) !== -1) { value = value.split(from).join(to); changed = true; }
-            if (value === '#' + oldId) { value = '#' + renamed[oldId]; changed = true; }
-          });
-          if (changed) el.setAttribute(attr.name, value);
+          const id = attr.value.charAt(0) === '#' ? renamed[attr.value.slice(1)] : null;
+          const value = id ? '#' + id : inUrl(attr.value);
+          if (value !== attr.value) el.setAttribute(attr.name, value);
         });
       });
     }
@@ -4885,8 +4902,84 @@
       applyAssetSvg(
         document.getElementById('rating-badge-container'),
         currentPresetAssets.badgeSvg,
-        'badge-svg'
+        'badge-svg',
+        prepareBadgeAsset
       );
+      writeBadgeAssetRating(normalizeRating(String(currentConfig.rating || '16')));
+    }
+
+    /**
+     * Makes a preset's badge show the row's rating instead of the numeral it
+     * was drawn with. Its ids are the built-in's too, so they are renamed: the
+     * mask would otherwise resolve to the hidden built-in. Artwork without a
+     * numeral to write into is refused, and the built-in shows.
+     */
+    function prepareBadgeAsset(svg) {
+      const numeral = svg.querySelector('text#stencil-text');
+      if (!numeral) return false;
+      makeDrawingItsOwn(svg, 'preset-');
+      const known = ['K', '8', '12', '16', '18'].map(normalizeRating);
+      svg.querySelectorAll('text').forEach(function (text) {
+        const written = normalizeRating(text.textContent.replace(/[\s+]/g, ''));
+        if (text === numeral || known.indexOf(written) !== -1) numeralHolder(text).setAttribute('data-rating-numeral', '');
+      });
+      return true;
+    }
+
+    /**
+     * For a drawing that is about to go into the page. An id that the page has
+     * already (those of the built-in badge) is renamed: `url(#id)` finds the
+     * first one. The rest of the drawing stays as it was made. The marks that
+     * the badges on show carry go too, in case it was copied out of a page.
+     */
+    function makeDrawingItsOwn(svg, prefix) {
+      const renamed = {};
+      [svg].concat(Array.prototype.slice.call(svg.querySelectorAll('*'))).forEach(function (el) {
+        ['data-custom-rating-svg', 'data-preset-asset', 'data-rating-numeral'].forEach(function (mark) { el.removeAttribute(mark); });
+        const id = el.getAttribute('id');
+        if (!id || !document.getElementById(id)) return;
+        renamed[id] = prefix + id;
+        el.setAttribute('id', renamed[id]);
+      });
+      rewriteAssetReferences(svg, renamed);
+    }
+
+    /**
+     * Empties the <text> (or <tspan>) of a numeral and returns what to write the rating in:
+     * the <tspan> that had the numeral, for its position and size, or the
+     * <text> itself when the numeral was written straight into it.
+     */
+    function numeralHolder(text) {
+      const inside = Array.prototype.slice.call(text.childNodes).filter(function (node) {
+        return (node.nodeType === 1 || node.nodeType === 3) && /[0-9KΚ]/i.test(node.textContent);
+      })[0];
+      text.textContent = '';
+      if (!inside || inside.localName !== 'tspan') return text;
+      text.appendChild(inside);
+      return numeralHolder(inside);
+    }
+
+    /**
+     * One badge at a time: the station's own drawing for this rating, else the
+     * preset's, else the built-in. Three places put them there, so this is
+     * the only one that shows and hides them.
+     */
+    function showOneBadge() {
+      const host = document.getElementById('rating-badge-container');
+      if (!host) return;
+      const badges = ['[data-custom-rating-svg]', '[data-preset-asset]', '#badge-svg']
+        .map(function (selector) { return host.querySelector(selector); })
+        .filter(Boolean);
+      badges.forEach(function (badge, i) {
+        if (i === 0) badge.style.removeProperty('display');
+        else badge.style.setProperty('display', 'none');
+      });
+    }
+
+    function writeBadgeAssetRating(displayRating) {
+      document.querySelectorAll('#rating-badge-container [data-rating-numeral]').forEach(function (text) {
+        text.textContent = displayRating;
+      });
     }
 
     /**
@@ -4897,14 +4990,18 @@
      * rebuilding it from scratch to undo an asset would be a second renderer
      * to keep in step with the first.
      */
-    function applyAssetSvg(host, markup, builtInId) {
+    function applyAssetSvg(host, markup, builtInId, prepare) {
       if (!host) return;
       const builtIn = host.querySelector('#' + builtInId);
       const existing = host.querySelector('[data-preset-asset]');
 
-      if (!markup) {
+      function showBuiltIn() {
         if (existing) existing.remove();
         if (builtIn) builtIn.style.removeProperty('display');
+      }
+
+      if (!markup) {
+        showBuiltIn();
         return;
       }
       if (existing && existing.getAttribute('data-preset-asset') === hashAssetMarkup(markup)) {
@@ -4912,8 +5009,9 @@
       }
 
       const safe = sanitizeSvgMarkup(markup);
-      if (!safe) {
-        console.warn('[advisory] preset asset for ' + builtInId + ' rejected by the sanitiser');
+      if (!safe || (prepare && !prepare(safe))) {
+        console.warn('[advisory] preset asset for ' + builtInId + ' rejected');
+        showBuiltIn();
         return;
       }
       if (existing) existing.remove();
@@ -5303,7 +5401,13 @@
       },
       'layout.displayMode': {
         read: function () { return currentStudioDisplayMode; },
-        write: function (v) { if (v && v !== currentStudioDisplayMode) setStudioDisplayMode(v); }
+        write: function (v) {
+          if (!v || v === currentStudioDisplayMode) return;
+          // A view of the studio. On air the row decides what shows: this used
+          // to hide a rating the row asked for.
+          if (isOnAir()) currentStudioDisplayMode = v;
+          else setStudioDisplayMode(v);
+        }
       },
       'look.theme': {
         read: function () { return currentConfig.theme; },
@@ -5356,10 +5460,15 @@
         write: function (v) {
           const el = document.getElementById('txt-custom-advisory');
           if (el) el.value = v || '';
-          currentConfig.custom_text = v || null;
+          // On air the words follow the rating of the row. A fixed text here
+          // wrote "16" beside the badge of a 12.
+          currentConfig.custom_text = isOnAir() ? null : (v || null);
         }
       }
     };
+
+    /** Set by mode.js in the engine, and by every update(). */
+    function isOnAir() { return document.documentElement.classList.contains('on-air'); }
 
     /** The live state. Every schema key, always present, always coerced. */
     const cgState = {};
@@ -5502,9 +5611,8 @@
       // A preset may carry its own artwork (§5.6). It is not a schema key —
       // there is nothing to clamp — but it does have to reach the canvas, and
       // it is re-sanitised there because a preset is a file anyone can edit.
-      if (preset.assets !== undefined) {
-        setPresetAssets(preset.assets);
-      }
+      // A preset without artwork takes the previous one's away.
+      setPresetAssets(preset.assets);
 
       return changed;
     }
@@ -6417,6 +6525,8 @@
       if (stencilText) stencilText.textContent = displayRating;
       if (stencilOutline) stencilOutline.textContent = displayRating;
       fitRatingStencilText();
+      writeBadgeAssetRating(displayRating);
+      showOneBadge();
 
       if (currentConfig.tp) {
         tpBadge.classList.add('visible');
@@ -6888,11 +6998,14 @@
 
       const key = String(rating === undefined || rating === null ? '' : rating).toUpperCase();
       const markup = currentConfig.customLogos && currentConfig.customLogos[key];
-      const wanted = markup ? key : '';
+      const safeSvg = markup ? sanitizeSvgMarkup(markup) : null;
+      if (markup && !safeSvg) console.warn('[advisory] customLogos[' + key + '] rejected by sanitizer');
+      const wanted = safeSvg ? key : '';
       if (host.getAttribute('data-custom-rating') === wanted) return;
 
-      if (!markup) {
-        // Back to the built-in stencil. setRatingShape rebuilds the mask and
+      if (!safeSvg) {
+        // Back to the built-in stencil, also when this row's artwork is refused:
+        // the previous row's must not stay. setRatingShape rebuilds the mask and
         // the main shape from scratch, which is what the badge markup is.
         if (host.getAttribute('data-custom-rating')) {
           host.removeAttribute('data-custom-rating');
@@ -6904,14 +7017,9 @@
         return;
       }
 
-      const safeSvg = sanitizeSvgMarkup(markup);
-      if (!safeSvg) {
-        console.warn('[advisory] customLogos[' + key + '] rejected by sanitizer');
-        return;
-      }
-
       const previous = host.querySelector('[data-custom-rating-svg]');
       if (previous) previous.remove();
+      makeDrawingItsOwn(safeSvg, 'station-');
       safeSvg.setAttribute('data-custom-rating-svg', '');
       safeSvg.classList.add('badge-svg');
       const builtIn = host.querySelector('#badge-svg');

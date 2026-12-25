@@ -38,7 +38,13 @@
       },
       'layout.displayMode': {
         read: function () { return currentStudioDisplayMode; },
-        write: function (v) { if (v && v !== currentStudioDisplayMode) setStudioDisplayMode(v); }
+        write: function (v) {
+          if (!v || v === currentStudioDisplayMode) return;
+          // A view of the studio. On air the row decides what shows: this used
+          // to hide a rating the row asked for.
+          if (isOnAir()) currentStudioDisplayMode = v;
+          else setStudioDisplayMode(v);
+        }
       },
       'look.theme': {
         read: function () { return currentConfig.theme; },
@@ -91,10 +97,15 @@
         write: function (v) {
           const el = document.getElementById('txt-custom-advisory');
           if (el) el.value = v || '';
-          currentConfig.custom_text = v || null;
+          // On air the words follow the rating of the row. A fixed text here
+          // wrote "16" beside the badge of a 12.
+          currentConfig.custom_text = isOnAir() ? null : (v || null);
         }
       }
     };
+
+    /** Set by mode.js in the engine, and by every update(). */
+    function isOnAir() { return document.documentElement.classList.contains('on-air'); }
 
     /** The live state. Every schema key, always present, always coerced. */
     const cgState = {};
@@ -237,9 +248,8 @@
       // A preset may carry its own artwork (§5.6). It is not a schema key —
       // there is nothing to clamp — but it does have to reach the canvas, and
       // it is re-sanitised there because a preset is a file anyone can edit.
-      if (preset.assets !== undefined) {
-        setPresetAssets(preset.assets);
-      }
+      // A preset without artwork takes the previous one's away.
+      setPresetAssets(preset.assets);
 
       return changed;
     }
