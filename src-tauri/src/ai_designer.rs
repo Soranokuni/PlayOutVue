@@ -655,23 +655,54 @@ where
     Ok(())
 }
 
-/// US dollars per million tokens, input and output, at the published rates.
-/// A model this build does not know is priced as Opus: the cap may then stop
-/// a little early, never late.
-fn rates_per_mtok(model: &str) -> (f64, f64) {
-    if model.contains("sonnet") {
-        (2.0, 10.0)
-    } else {
-        (5.0, 25.0)
-    }
+/// US dollars per million tokens: input, output and reading the cache, as
+/// published on 2026-12-25. The dearest comes first.
+const RATES_PER_MTOK: &[(&str, f64, f64, f64)] = &[
+    ("claude-opus-4-1", 15.0, 75.0, 1.5),
+    ("claude-opus-4", 15.0, 75.0, 1.5),
+    ("claude-fable-5", 10.0, 50.0, 1.0),
+    ("claude-mythos-5", 10.0, 50.0, 1.0),
+    ("claude-fable-5-1", 10.0, 50.0, 0.25),
+    ("claude-mythos-5-1", 10.0, 50.0, 0.25),
+    ("claude-fable-5-2", 8.0, 40.0, 0.2),
+    ("claude-mythos-5-2", 8.0, 40.0, 0.2),
+    ("claude-opus-5", 5.0, 25.0, 0.5),
+    ("claude-opus-4-8", 5.0, 25.0, 0.5),
+    ("claude-opus-4-7", 5.0, 25.0, 0.5),
+    ("claude-opus-4-6", 5.0, 25.0, 0.5),
+    ("claude-opus-4-5", 5.0, 25.0, 0.5),
+    ("claude-opus-5-6", 4.0, 20.0, 0.2),
+    ("claude-opus-5-5", 4.0, 20.0, 0.2),
+    ("claude-sonnet-4-6", 3.0, 15.0, 0.3),
+    ("claude-sonnet-4-5", 3.0, 15.0, 0.3),
+    ("claude-sonnet-4", 3.0, 15.0, 0.3),
+    ("claude-sonnet-5", 2.0, 10.0, 0.2),
+    ("claude-sonnet-5-6", 2.0, 10.0, 0.1),
+    ("claude-sonnet-5-5", 2.0, 10.0, 0.1),
+    ("claude-haiku-4-5", 1.0, 5.0, 0.1),
+    // Its price for prompts over 100,000 tokens; shorter ones cost a fifth.
+    ("claude-haiku-5-5", 0.5, 2.5, 0.05),
+];
+
+/// A model this build does not know gets the dearest rate: the cap may then
+/// stop early, never late.
+fn rates_per_mtok(model: &str) -> (f64, f64, f64) {
+    let (_, input, output, cache_read) = RATES_PER_MTOK
+        .iter()
+        .find(|(name, ..)| {
+            // The name alone, or with its date: `claude-opus-4-5-20251101`.
+            model.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with("-20"))
+        })
+        .unwrap_or(&RATES_PER_MTOK[0]);
+    (*input, *output, *cache_read)
 }
 
-/// What one generation cost. Reading the cache costs a tenth of plain input,
-/// writing it a quarter more.
+/// What one generation cost. Writing the cache costs a quarter more than
+/// plain input.
 pub fn cost_usd(model: &str, input: u64, output: u64, cache_read: u64, cache_write: u64) -> f64 {
-    let (rate_in, rate_out) = rates_per_mtok(model);
+    let (rate_in, rate_out, rate_cache_read) = rates_per_mtok(model);
     (input as f64 * rate_in
-        + cache_read as f64 * rate_in * 0.1
+        + cache_read as f64 * rate_cache_read
         + cache_write as f64 * rate_in * 1.25
         + output as f64 * rate_out)
         / 1e6
@@ -928,7 +959,22 @@ mod tests {
         let m = 1_000_000;
         assert!((cost_usd("claude-opus-5", m, m, m, m) - (5.0 + 25.0 + 0.5 + 6.25)).abs() < 1e-9);
         assert!((cost_usd("claude-sonnet-5", m, m, m, m) - (2.0 + 10.0 + 0.2 + 2.5)).abs() < 1e-9);
+        assert!((cost_usd("claude-opus-5-6", m, m, m, m) - (4.0 + 20.0 + 0.2 + 5.0)).abs() < 1e-9);
+        assert!((cost_usd("claude-fable-5-1", m, m, m, m) - (10.0 + 50.0 + 0.25 + 12.5)).abs() < 1e-9);
         assert_eq!(cost_usd("claude-opus-5", 0, 0, 0, 0), 0.0);
+        // A dated name is the same model, and a longer version is another one.
+        assert_eq!(rates_per_mtok("claude-opus-4-5-20251101"), (5.0, 25.0, 0.5));
+        assert_eq!(rates_per_mtok("claude-opus-4-20250514"), (15.0, 75.0, 1.5));
+    }
+
+    #[test]
+    fn an_unknown_model_gets_the_dearest_rate() {
+        for model in ["claude-sonnet-9", "claude-opus-5-9", "something-else", ""] {
+            let (input, output, cache_read) = rates_per_mtok(model);
+            for (name, i, o, c) in RATES_PER_MTOK {
+                assert!(input >= *i && output >= *o && cache_read >= *c, "{model} is cheaper than {name}");
+            }
+        }
     }
 
     #[test]
