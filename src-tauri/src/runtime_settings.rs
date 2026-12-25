@@ -469,7 +469,7 @@ fn read_settings(path: &Path) -> Result<Option<RuntimeSettings>, String> {
 /// Notepad may put a byte order mark in front, and `>` in Windows PowerShell writes UTF-16.
 fn as_utf8(bytes: Vec<u8>) -> Vec<u8> {
     let wide = |of: fn([u8; 2]) -> u16| {
-        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|pair| of([pair[0], pair[1]])).collect();
+        let units: Vec<u16> = bytes[2..].as_chunks::<2>().0.iter().map(|pair| of(*pair)).collect();
         String::from_utf16_lossy(&units).into_bytes()
     };
     match bytes.as_slice() {
