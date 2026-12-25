@@ -49,6 +49,7 @@ const engine = {
     hangFile: '',
     /** How long each call takes. */
     delay: 0,
+    slowCall: {} as Record<string, number>,
     /** Commands that the engine refuses for as long as this is set. */
     refuse: null as null | RegExp,
     bootInfo: null as any,
@@ -266,6 +267,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (cmd: string, args?
     if (cmd === 'read_svg_file') await engine.disk;
     if (cmd === 'prepare_caspar_media_path' && engine.hangFile === args.path) await new Promise(() => {});
     if (engine.delay) await new Promise((done) => setTimeout(done, engine.delay));
+    if (cmd in engine.slowCall) await new Promise((done) => setTimeout(done, engine.slowCall[cmd]));
     if (cmd === 'graphics_logo_image') await engine.picture;
     const answer = fakeInvoke(cmd, args);
     if (cmd === 'read_svg_file' && engine.slowRead[args.path]) await new Promise((done) => setTimeout(done, engine.slowRead[args.path]));
@@ -335,7 +337,7 @@ beforeEach(async () => {
     setActivePinia(createPinia());
     vi.spyOn(console, 'info').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    Object.assign(engine, { refuse: null, noPicture: false, noSvg: false, slowRead: {}, failRead: '', hangFile: '', delay: 0,
+    Object.assign(engine, { refuse: null, noPicture: false, noSvg: false, slowRead: {}, failRead: '', hangFile: '', delay: 0, slowCall: {},
         mode: 'fork', files: 'new', layers: new Map(), foreground: '', waiting: [], lines: new Map(), log: [], screens: [], fail: [], slow: false, missed: [], down: false, hang: null, disk: null, picture: null, late: null, hook: null, bootInfo: null, checkpoint: null,
     });
 });
@@ -2070,6 +2072,26 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         void aether.casparPlayoutService.refreshQueue!(store.playlists[0].items);
         await pass(5000);
         expect(engine.waiting.map((tag) => tag.split(':')[0])).toEqual(['c', 'd']);
+    });
+
+    it.each([
+        ['the preparation', 'prepare_caspar_media_path', [2800, 2900, 2940, 2950, 2960, 2970, 2980, 2990, 3000, 3020, 3100]],
+        ['the LOADBG', 'caspar_fork_item', [2500, 3500, 8000]],
+    ])('a slow take of the row on air goes out after an edit, also when %s takes about as long as the hold', async (_, call, times) => {
+        for (const ms of times) {
+            await onAir('new', 'path');
+            engine.delay = 8;
+            engine.slowCall = { [call]: ms };
+            void aether.casparPlayoutService.play(store.playlists[0].items, 0);
+            await pass(500);
+            aether.forkGraphicsChanged();
+            await pass(ms + 100);
+            engine.slowCall = {};
+            await pass(3000);
+            expect(engine.foreground, `${ms}`).toMatch(/^a:t/);
+            aether.isCasparConnected.value = false;
+            Object.assign(engine, { delay: 0, foreground: '', waiting: [] });
+        }
     });
 
     it('a take that hangs does not hold back the queue of the row that came by itself', async () => {
