@@ -1692,6 +1692,22 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         expect(drawnLogo()).toBe('<svg>first.svg</svg>');
     });
 
+    it.each([['fork', 'idle'], ['stock', 'idle'], ['stock', 'on air']] as const)('a disk that does, one page for both, and the first order to a new Aether is STOP: the logo stays all along (%s, %s)', async (mode, state) => {
+        engine.mode = mode;
+        await onAir('old', 'path');
+        if (state === 'idle') await timedStop(2000);
+        aether.isCasparConnected.value = false;
+        await start({ connect: false });
+        logo('first.svg');
+        void aether.casparPlayoutService.connect();
+        await pass(500);
+        clean();
+        await timedStop(2000);
+        expect(logos()).toEqual([1]);
+        expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
+        expect(drawnLogo()).toBe('<svg id="first.svg"/>');
+    });
+
     it.each(['new', 'old'] as const)('a take right behind the STOP: its clip is not cleared (%s files)', async (files) => {
         const again = await onAir(files, 'path');
         engine.disk = never;
