@@ -69,13 +69,112 @@
     function makeDrawingItsOwn(svg, prefix) {
       const renamed = {};
       [svg].concat(Array.prototype.slice.call(svg.querySelectorAll('*'))).forEach(function (el) {
-        ['data-custom-rating-svg', 'data-preset-asset', 'data-rating-numeral'].forEach(function (mark) { el.removeAttribute(mark); });
+        ['data-custom-rating-svg', 'data-preset-asset', 'data-rating-numeral', 'data-station-logo'].forEach(function (mark) { el.removeAttribute(mark); });
         const id = el.getAttribute('id');
         if (!id || !document.getElementById(id)) return;
         renamed[id] = prefix + id;
         el.setAttribute('id', renamed[id]);
       });
       rewriteAssetReferences(svg, renamed);
+    }
+
+    /** The selectors of a list. A comma in brackets or quotes does not end one. */
+    function splitSelectors(list) {
+      const parts = [''];
+      let depth = 0;
+      let quote = '';
+      for (let i = 0; i < list.length; i++) {
+        let c = list[i];
+        if (c === '\\') c += list[++i] || '';
+        else if (quote) quote = c === quote ? '' : quote;
+        else if (c === '"' || c === "'") quote = c;
+        else if (c === '(' || c === '[') depth++;
+        else if (c === ')' || c === ']') depth--;
+        else if (c === ',' && depth === 0) {
+          parts.push('');
+          continue;
+        }
+        parts[parts.length - 1] += c;
+      }
+      return parts;
+    }
+
+    /**
+     * The rules in the <style> of a drawing are rules of the whole page. Each one is
+     * held to what is inside the drawing, whose root will carry the attribute `mark`, at
+     * the weight it had. What cannot be held is left out.
+     */
+    function keepStylesInside(svg, mark) {
+      const root = '[' + mark + ']';
+      const inside = ':where(' + root + ', ' + root + ' *)';
+      const HARMLESS = ['CSSMediaRule', 'CSSSupportsRule', 'CSSLayerBlockRule', 'CSSContainerRule', 'CSSNestedDeclarations'];
+      const plainName = function (family) { return family.replace(/["']/g, '').trim().toLowerCase(); };
+      // The names of animations are shared with the page too.
+      const animations = Object.create(null);
+
+      function holdSelector(rule) {
+        // A drawing alone in its file is the root of its document.
+        const held = splitSelectors(rule.selectorText).map(function (one) {
+          return one.trim().replace(/:root(?![\w-])/g, root) + inside;
+        }).join(', ');
+        // The browser leaves the selector as it is when it cannot take the new one.
+        rule.selectorText = ':not(*)';
+        const nothing = rule.selectorText;
+        rule.selectorText = held;
+        return rule.selectorText !== nothing;
+      }
+
+      function hold(owner) {
+        for (let i = owner.cssRules.length - 1; i >= 0; i--) {
+          const rule = owner.cssRules[i];
+          const kind = rule.constructor.name;
+          let isHeld = HARMLESS.indexOf(kind) !== -1;
+          if (kind === 'CSSKeyframesRule') {
+            animations[rule.name] = 'station-' + rule.name;
+            rule.name = animations[rule.name];
+            continue;
+          }
+          if (kind === 'CSSStyleRule') isHeld = holdSelector(rule);
+          if (kind === 'CSSFontFaceRule') {
+            const family = plainName(rule.style.getPropertyValue('font-family'));
+            isHeld = !Array.from(document.fonts).some(function (font) { return plainName(font.family) === family; });
+          }
+          if (!isHeld) owner.deleteRule(i);
+          else if (rule.cssRules) hold(rule);
+        }
+      }
+
+      function renameIn(style) {
+        if (!style || !style.animationName) return;
+        const renamed = style.animationName.split(',').map(function (name) { return animations[name.trim()] || name; }).join(',');
+        style.setProperty('animation-name', renamed, style.getPropertyPriority('animation-name'));
+      }
+
+      function renameRules(rules) {
+        Array.from(rules).forEach(function (rule) {
+          if (rule.constructor.name === 'CSSKeyframesRule') return;
+          renameIn(rule.style);
+          if (rule.cssRules) renameRules(rule.cssRules);
+        });
+      }
+
+      const sheets = Array.from(svg.querySelectorAll('style')).map(function (element) {
+        let rules = [];
+        try {
+          const sheet = new window.CSSStyleSheet();
+          sheet.replaceSync(element.textContent);
+          hold(sheet);
+          rules = sheet.cssRules;
+        } catch (e) {
+          console.warn('[advisory] the styles of a drawing were left out: ' + e);
+        }
+        return { element: element, rules: rules };
+      });
+      sheets.forEach(function (sheet) {
+        renameRules(sheet.rules);
+        sheet.element.textContent = Array.from(sheet.rules).map(function (rule) { return rule.cssText; }).join('\n');
+      });
+      [svg].concat(Array.from(svg.querySelectorAll('*'))).forEach(function (el) { renameIn(el.style); });
     }
 
     /**

@@ -167,6 +167,9 @@ export interface AssetRefusal {
   detail: string;
 }
 
+/** Rust says it when the station logo was chosen, with a `StationLogo`. */
+export const STATION_LOGO_EVENT = 'graphics://station-logo';
+
 /** At most one is not empty. Both empty: the logo of the look. */
 export interface StationLogo {
   customLogoSvgPath: string;

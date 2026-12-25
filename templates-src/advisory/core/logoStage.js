@@ -32,6 +32,8 @@
     // An SVG as markup, or the name of a picture that a deploy put next to this
     // page. It stands in the box of the preset's logo, which stays in the page,
     // hidden and up to date, and comes back when an update names no logo.
+    // `customLogoKeep` is not "no logo": PlayOut cannot read the file now, and
+    // whatever is there stays.
     // =========================================================================
     const LOGO_IMAGE = /^assets\/[0-9a-f]{64}\.(?:png|webp)$/;
 
@@ -42,11 +44,14 @@
     const FIRST_LOGO_WAIT_SEC = 1;
     let isFirstLogo = true;
 
-    function setStationLogo(svgMarkup, image) {
+    function setStationLogo(data) {
+      const svgMarkup = data.customLogoSvg;
+      const image = data.customLogoImage;
       const host = document.getElementById('station-logo-container');
       if (!host) return;
       const wasFirst = isFirstLogo;
       isFirstLogo = false;
+      if (data.customLogoKeep && !svgMarkup && !image) return;
       if (svgMarkup || !image) host.style.removeProperty('visibility');
 
       if (svgMarkup) {
@@ -101,6 +106,7 @@
       awaitedLogoImage = null;
       const previous = stationLogoIn(host);
       if (previous) previous.remove();
+      host.style.removeProperty('clip-path');
       showOneLogo();
     }
 
@@ -117,8 +123,16 @@
     function putStationLogo(host, logo, mark) {
       const previous = stationLogoIn(host);
       if (previous) previous.remove();
-      if (logo.localName === 'svg') makeDrawingItsOwn(logo, 'station-');
+      const isDrawing = logo.localName === 'svg';
+      if (isDrawing) {
+        makeDrawingItsOwn(logo, 'station-');
+        keepStylesInside(logo, 'data-station-logo');
+      }
       logo.setAttribute('data-station-logo', mark);
+      // A drawing can also ask to be placed anywhere, at any size. It gets the space of
+      // its box on every side, for a glow, and never reaches the badge.
+      if (isDrawing) host.style.setProperty('clip-path', 'inset(-100%)');
+      else host.style.removeProperty('clip-path');
       host.appendChild(logo);
       showOneLogo();
       host.style.removeProperty('visibility');

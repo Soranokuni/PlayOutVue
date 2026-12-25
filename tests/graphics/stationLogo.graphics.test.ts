@@ -128,6 +128,78 @@ describe('an SVG of the station', () => {
   })
 })
 
+describe('what an SVG says stays inside the logo', () => {
+  const badgeOf = 'svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20"'
+  const logo = (css: string, inside = '<path class="cls-1 st0" d="M0 0h40v20H0z"/>', root = '') => `<${badgeOf} ${root}><style>${css.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</style>${inside}</svg>`
+  const plain = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20"><path style="fill:#fa0" d="M0 0h40v20H0z"/></svg>'
+  const shot = async (customLogoSvg: string, r = row({ tag: 'live' })) => {
+    await send({ customLogoSvg }, r)
+    await at(5)
+    return shoot(page, 'candidate')
+  }
+  const reach: Record<string, string> = {
+    'hides the badge': logo('.cls-1{fill:#fa0} #badge-svg,#rating-badge-container,#advisory-stage{display:none!important}'),
+    'recolours everything': logo('path{fill:#fa0} rect,circle,text,div,span{fill:red;color:red;background:red!important}'),
+    'speaks to the page': logo(':root{--cg-logo-size:200px;--c:#fa0;font-size:40px} html,body,*{opacity:1;visibility:visible} body{display:none} .cls-1{fill:var(--c)}'),
+    'in a list, in a group, in another rule': logo('.st0,#badge-svg{fill:#fa0} @media all{#badge-svg{display:none} @supports (fill:red){body{display:none}}} .cls-1{fill:#fa0;#badge-svg:not(&),body:has(&){display:none!important}}'),
+    'takes the name of an animation': logo('.cls-1{fill:#fa0} @keyframes livePulse{0%,100%{opacity:0}}'),
+    'takes the name of a font or a variable': logo('.cls-1{fill:#fa0} @font-face{font-family:"Inter";src:local("Courier New")} @property --cg-logo-size{syntax:"<length>";inherits:false;initial-value:9px}'),
+    'with a comma in brackets and quotes': logo(':is(.cls-1,#badge-svg):not([title="a,b"],.x){fill:#fa0} :is(#badge-svg,body){display:none}'),
+  }
+  it.each(Object.entries(reach))('%s', async (_name, svg) => {
+    const wanted = await shot(plain)
+    await same(await shot(svg), wanted)
+    // It is this one that shows: the page did not refuse it.
+    expect(await warnings()).toEqual([])
+    expect(await page.run(() => sides.candidate.layers[0].win.document.querySelectorAll('[data-station-logo] style').length)).toBe(1)
+  })
+
+  it('and not even its size or place covers the badge', async () => {
+    const wanted = await shot(plain)
+    const rows = '<rect x="-4000" y="-4000" width="9000" height="9000" fill="#fa0"/>'
+    for (const svg of [
+      logo('svg{position:fixed!important;inset:0;min-width:1920px;min-height:1080px;z-index:99999}', rows),
+      `<${badgeOf} overflow="visible" style="position:fixed;overflow:visible;transform:scale(50)">${rows}</svg>`,
+    ]) {
+      const got = await shot(svg)
+      differs(got, wanted)
+      // What is far from the logo is as it was.
+      const covered = await page.run(() => {
+        const layer = sides.candidate.layers.at(-1)
+        const { right, top, bottom, left } = layer.win.document.getElementById('rating-badge-container').getBoundingClientRect()
+        return sides.candidate.layers.some(({ win }: any) => {
+          const hit = win.document.elementFromPoint((left + right) / 2, (top + bottom) / 2)
+          return !!hit?.closest('[data-station-logo]')
+        })
+      })
+      expect(covered).toBe(false)
+    }
+  })
+
+  it('and it looks as it was drawn: its own classes, animation, variables and weights', async () => {
+    const styled = logo('.cls-1{fill:#00f} .cls-1.st0{fill:#fa0} path{fill:red} @keyframes grow{from{opacity:.5}to{opacity:.5}} .cls-1{animation:grow 9s infinite}')
+    await same(await shot(styled), await shot(plain.replace('<path', '<path opacity=".5"')))
+  })
+
+  it('and the badge and its texts go on when only the logo was chosen', async () => {
+    const texts = () => page.run(() => {
+      const { win } = sides.candidate.layers.at(-1)
+      const text = win.document.getElementById('advisory-stage')
+      return [...text.querySelectorAll('*')].map((el: any) => { const b = el.getBoundingClientRect(); return [b.left, b.top, b.width, b.height, win.getComputedStyle(el).opacity].join() }).join('|')
+    })
+    await send({ customLogoSvg: plain })
+    await at(12)
+    const before = await texts()
+    const data = forLayers({ customLogoSvg: logo('.cls-1{fill:#0a0}'), logo_only: true })
+    // The page of the badge hears nothing, when there are two.
+    await page.run((d: any) => { sides.candidate.layers[0].win.update(JSON.stringify(d)); return null }, data[0])
+    expect(await texts()).toBe(before)
+    await at(12)
+    expect(await texts()).toBe(before)
+    expect(await page.run(() => sides.candidate.layers[0].win.document.querySelector('[data-station-logo] style').textContent)).toContain('.cls-1')
+  })
+})
+
 describe('a picture as the logo', () => {
   it('stands where an SVG of the same shape stands, with the same tag beside it', async () => {
     const image = picture(200, 100, [200, 30, 60])

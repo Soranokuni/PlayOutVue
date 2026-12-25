@@ -2,7 +2,7 @@
 import { describe, it, expect } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
-import { buildAdvisoryCgData, NO_ADVISORY_SVGS } from '../advisoryPayload';
+import { buildAdvisoryCgData, NO_ADVISORY_SVGS, splitGraphicsData } from '../advisoryPayload';
 
 /**
  * Who draws the logo, and what an update repeats. The pages run here with the
@@ -124,6 +124,47 @@ describe('who draws the logo', () => {
         }
     });
 
+    it('changes alone when only the logo was chosen: no badge, no text and no tag begins again', () => {
+        const own = (colour: string) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9"><rect fill="${colour}"/></svg>`;
+        for (const file of ['logo.html', 'advisory.html']) {
+            const page = open(file);
+            const shown = () => el('station-logo-container').lastElementChild!.innerHTML;
+            page.update(payload({ customLogoSvg: own('red') }));
+            page.play();
+            page.pass(5);
+            const { builds, renders } = { builds: page.builds(), renders: (window as any).__cgDebug.subtitleRenders };
+            // The row may have changed meanwhile, so nothing else of it is read.
+            page.update(payload({ customLogoSvg: own('blue'), logo_only: true, rating: '18', show_tag: 'news', content_type: 'news' }, { logoSize: 300 }));
+            expect(shown()).toContain('blue');
+            expect(page.builds()).toBe(builds);
+            expect((window as any).__cgDebug.subtitleRenders).toBe(renders);
+            expect(tag()).toBe('MOVIE TIME');
+            if (file === 'advisory.html') expect(el('stencil-text').textContent).toBe('16');
+        }
+        // A page that has shown nothing yet takes the whole row.
+        const page = open('advisory.html', { engine: true });
+        page.update(payload({ customLogoSvg: own('blue'), logo_only: true }));
+        expect(waits()).toBe(false);
+        expect(el('stencil-text').textContent).toBe('16');
+    });
+
+    it('is the one that is there when the payload says that the file cannot be read now', () => {
+        const own = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9"><rect fill="red"/></svg>';
+        for (const file of ['logo.html', 'advisory.html']) {
+            const page = open(file);
+            const count = () => el('station-logo-container').querySelectorAll('[data-station-logo]').length;
+            // Nothing to keep: the logo of the preset, never none.
+            page.update(payload({ customLogoKeep: true }));
+            expect(count()).toBe(0);
+            expect(el('station-logo-svg').style.display).toBe('');
+            page.update(payload({ customLogoSvg: own }));
+            page.update(payload({ customLogoKeep: true }));
+            expect(count()).toBe(1);
+            page.update(payload());
+            expect(count()).toBe(0);
+        }
+    });
+
     it('leaves nothing at all on layer 32 while the channel is idle, and the next row brings its badge', () => {
         const idle = {
             ...buildAdvisoryCgData({ complianceRating: 'none', complianceText: '__LOGO_ONLY__', complianceDescriptors: [] } as any, { cgAdvisoryConfig: preset }, NO_ADVISORY_SVGS),
@@ -199,6 +240,20 @@ describe.each(['advisory.html', 'logo.html'])('the first paint of %s', (file) =>
     const isLogoPage = file === 'logo.html';
     const badge = () => !isLogoPage && el('advisory-stage').style.display !== 'none';
 
+    it('comes with the data that Aether really sends to it, at once', () => {
+        const page = open(file, { engine: true });
+        const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9"><rect id="ours" width="9" height="9"/></svg>';
+        const { logo, badge } = splitGraphicsData(payload({ customLogoSvg: svg }) as any);
+        page.update(isLogoPage ? logo : badge);
+        page.play();
+        expect(waits()).toBe(false);
+        page.pass(3);
+        expect(el('station-logo-stage').style.display).toBe(isLogoPage ? 'flex' : 'none');
+        expect(tag()).toBe(isLogoPage ? 'MOVIE TIME' : '');
+        expect(!!el('station-logo-container').querySelector('[id$="ours"]')).toBe(isLogoPage);
+        if (!isLogoPage) expect(el('stencil-text').textContent).toBe('16');
+    });
+
     it('waits in the engine for the data of the row, however long it takes', () => {
         const page = open(file, { engine: true });
         page.pass(60);
@@ -267,6 +322,17 @@ describe.each(['advisory.html', 'logo.html'])('the first paint of %s', (file) =>
     it('comes at once in a browser', () => {
         open(file);
         expect(waits()).toBe(false);
+    });
+
+    it('keeps what is on air when a later update cannot be read', () => {
+        const page = open(file, { engine: true });
+        const { logo, badge } = splitGraphicsData(payload() as any);
+        page.update(isLogoPage ? logo : badge);
+        page.pass(3);
+        const before = document.body.innerHTML;
+        for (const broken of ['{"rating":"12","logo_layer":30,', '', 'x']) page.update(broken);
+        page.pass(0.5);
+        expect(document.body.innerHTML).toBe(before);
     });
 
     it.runIf(!isLogoPage)('brings no second logo when broken data says that layer 30 has it', () => {
@@ -365,6 +431,8 @@ describe('an update that repeats the one before', () => {
         page.pass(26.5);
         expect(el('slot-primary').style.opacity).toBe('0');
 
+        // Only the logo is another one, which the settings say on this page too.
+        expect(builds({ ...row, styling: { ...preset, customLogoSvgPath: 'C:/a.svg', customLogoImage: 'assets/a.png' } })).toBe(0);
         expect(builds({ ...row, row: 'b' })).toBe(1);
         expect(builds({ ...row, row: 'b', warnings: ['sex'] })).toBe(1);
         expect(builds({ ...row, row: 'b', warnings: ['sex'], styling: { ...preset, badgeSizePx: 60 } })).toBe(1);

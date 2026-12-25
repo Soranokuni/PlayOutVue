@@ -5,13 +5,14 @@
 
 use super::assets::{sha256, Asset, AssetMeta};
 use super::bank::{Bank, BankError};
+use super::svg_draws::{Attributes, Drawing, TooMuch};
 use base64::Engine;
 use image::codecs::{png::PngDecoder, webp::WebPDecoder};
 use image::{DynamicImage, ImageDecoder, ImageError, Limits};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::{Namespace, NamespaceResolver, ResolveResult};
 use quick_xml::{NsReader, XmlVersion};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::io::{Cursor, Read};
 use std::path::Path;
 
@@ -64,7 +65,7 @@ pub struct Imported {
 }
 
 /// The two settings that name the station logo. At most one is not empty.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StationLogo {
     pub custom_logo_svg_path: String,
@@ -133,11 +134,22 @@ pub fn place(bank: &Bank, pages: &Path, image: &str) -> Result<()> {
     if is_there() {
         return Ok(());
     }
-    let asset = known(bank, sha)?;
-    if image_name(&asset).as_deref() != Some(image) {
+    let bytes = match bank.picture_file(sha) {
+        Some(bytes) => bytes,
+        // The bank says why not.
+        None => {
+            known(bank, sha)?;
+            bank.read_asset(sha)?
+        }
+    };
+    let extension = match kind_of(&bytes) {
+        Some(Kind::Png) => ".png",
+        Some(Kind::Webp) => ".webp",
+        _ => "",
+    };
+    if extension.is_empty() || !image.ends_with(extension) {
         return refuse("asset_unknown", format!("The picture {sha} is of another type than {image}"));
     }
-    let bytes = bank.read_asset(sha)?;
     match crate::caspar_config::write_and_verify(&file, &bytes) {
         // Another call may have put it there at the same moment.
         Err(why) if !is_there() => refuse("deploy_failed", why),
@@ -302,6 +314,7 @@ fn check_raster(mime: &'static str, mut decoder: impl ImageDecoder, animated: bo
 // --- SVG ------------------------------------------------------------------------
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
+const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 
 /// What drawing programs write for themselves. A browser does nothing with it.
 const EDITOR_NS: &[&str] = &[
@@ -343,6 +356,9 @@ fn check_svg(text: &str) -> Result<SvgSize> {
     let mut size = None;
     let mut open = 0;
     let mut elements = 0;
+    let mut drawing = Drawing::default();
+    // The elements that are open, by their number in the drawing.
+    let mut parents: Vec<usize> = Vec::new();
     // The text of the <style> that is open. A comment inside it does not end a word.
     let mut style: Option<String> = None;
     let mut first = true;
@@ -360,12 +376,14 @@ fn check_svg(text: &str) -> Result<SvgSize> {
                 if style.is_some() {
                     return refuse("svg_css", "The SVG has elements inside <style>.");
                 }
-                let name = check_element(element, reader.resolver(), outside)?;
+                let (name, attributes) = check_element(element, reader.resolver(), outside)?;
+                let number = drawing.add(name.unwrap_or_default(), parents.last().copied(), &attributes);
                 if outside {
                     size = Some(svg_size(element)?);
                 }
                 if matches!(event, Event::Start(_)) {
                     open += 1;
+                    parents.push(number);
                     if name == Some("style") {
                         style = Some(String::new());
                     }
@@ -373,8 +391,10 @@ fn check_svg(text: &str) -> Result<SvgSize> {
             }
             Event::End(_) => {
                 open -= 1;
+                parents.pop();
                 if let Some(css) = style.take() {
                     check_value(&css).map_err(|why| refusal("svg_css", format!("The SVG has {why} in <style>.")))?;
+                    drawing.add_css(&without_css_escapes(&css));
                 }
             }
             Event::Text(part) => {
@@ -384,18 +404,25 @@ fn check_svg(text: &str) -> Result<SvgSize> {
                 }
                 if let Some(css) = &mut style {
                     css.push_str(&part);
+                } else if let Some(parent) = parents.last() {
+                    drawing.add_text(*parent, part.trim());
                 }
             }
             Event::CData(_) | Event::GeneralRef(_) if outside => return Err(broken_svg("it has text outside its root")),
             Event::CData(part) => {
+                let part = part.into_inner();
                 if let Some(css) = &mut style {
-                    css.push_str(&part.into_inner());
+                    css.push_str(&part);
+                } else if let Some(parent) = parents.last() {
+                    drawing.add_text(*parent, &part);
                 }
             }
             Event::GeneralRef(name) => {
                 let unescaped = quick_xml::escape::unescape(&format!("&{};", &*name)).map_err(broken_svg)?.into_owned();
                 if let Some(css) = &mut style {
                     css.push_str(&unescaped);
+                } else if let Some(parent) = parents.last() {
+                    drawing.add_text(*parent, &unescaped);
                 }
             }
             Event::Comment(_) => {}
@@ -417,6 +444,17 @@ fn check_svg(text: &str) -> Result<SvgSize> {
     if open > 0 {
         return Err(broken_svg("it ends too early"));
     }
+    match drawing.count() {
+        Ok(drawn) if drawn <= MAX_SVG_ELEMENTS as u64 => {}
+        Ok(_) => {
+            return refuse("svg_too_complex", format!("The SVG draws more than {MAX_SVG_ELEMENTS} elements, once all that it repeats is counted."));
+        }
+        Err(TooMuch::Cycle) => return refuse("svg_too_complex", "The SVG has a part that draws itself."),
+        Err(TooMuch::Levels) => return refuse("svg_too_complex", "The SVG has references inside references for too many levels."),
+    }
+    if size.as_ref().and_then(Option::as_ref).is_some_and(|size| drawing.has_dust(size.width, size.height)) {
+        return refuse("svg_too_complex", "The SVG has lines of dashes that are too short to see.");
+    }
     match size {
         // The same first look as `read_svg_file`, which reads the logo for the page.
         Some(size) if crate::caspar_config::looks_like_svg(text) => size.ok_or_else(|| {
@@ -430,8 +468,9 @@ fn is_editor(namespace: &ResolveResult) -> bool {
     matches!(namespace, ResolveResult::Bound(Namespace(ns)) if EDITOR_NS.iter().any(|editor| ns.starts_with(editor)))
 }
 
-/// The name of an allowed SVG element, or `None` for data of an editor.
-fn check_element(element: &BytesStart, names: &NamespaceResolver, is_root: bool) -> Result<Option<&'static str>> {
+/// The name of an allowed SVG element, or `None` for data of an editor, and its attributes.
+fn check_element(element: &BytesStart, names: &NamespaceResolver, is_root: bool) -> Result<(Option<&'static str>, Attributes)> {
+    let mut attributes = Attributes::new();
     let (namespace, local) = names.resolve_element(element.name());
     let local = local.into_inner();
     let name = match &namespace {
@@ -473,8 +512,17 @@ fn check_element(element: &BytesStart, names: &NamespaceResolver, is_root: bool)
             return refuse("svg_link", format!("The SVG points outside itself, with {key} on <{local}>."));
         }
         check_value(&value).map_err(|why| refusal("svg_link", format!("The SVG has {why}, in {key} on <{local}>.")))?;
+        // In a style or a colour an escape is undone; in an id it is only a character.
+        let value = if key == "id" || key == "class" { value.into_owned() } else { without_css_escapes(&value) };
+        // `xml:id` is no id and `other:href` no reference: a browser does not follow them, and the
+        // count must not either, or one of them hides the real one.
+        match namespace {
+            ResolveResult::Unbound => attributes.push((key.to_string(), value)),
+            ResolveResult::Bound(Namespace(XLINK_NS)) if key == "href" => attributes.push(("xlink:href".into(), value)),
+            _ => {}
+        }
     }
-    Ok(name)
+    Ok((name, attributes))
 }
 
 fn is_own_id(reference: &str) -> bool {
@@ -488,6 +536,8 @@ fn is_own_id(reference: &str) -> bool {
 fn check_value(value: &str) -> std::result::Result<(), String> {
     const FORBIDDEN: &[&str] = &[
         "javascript:", "vbscript:", "data:", "http:", "https:", "file:", "@import", "@font-face", "expression(", "image-set(", "src(",
+        // These let a small file ask a browser for endless work.
+        ":has(", "@function",
     ];
     for text in [plain(value), plain(&without_css_escapes(value))] {
         if let Some(found) = FORBIDDEN.iter().find(|forbidden| text.contains(**forbidden)) {
@@ -496,6 +546,10 @@ fn check_value(value: &str) -> std::result::Result<(), String> {
         if text.split("url(").skip(1).any(|rest| !is_local_url(rest)) {
             return Err("a url() that is not #id".into());
         }
+    }
+    // Where a rule ends must be the same for the browser and for `Drawing`.
+    if hides_a_sign(value) && plain(&without_css_escapes(value)).contains("url(") {
+        return Err("a sign behind a CSS escape".into());
     }
     Ok(())
 }
@@ -533,6 +587,16 @@ fn without_css_escapes(css: &str) -> String {
         }
     }
     out
+}
+
+fn hides_a_sign(css: &str) -> bool {
+    let is_sign = |c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | ' ');
+    css.match_indices('\\').any(|(at, _)| {
+        let after = &css[at + 1..];
+        let code: String = after.chars().take(6).take_while(char::is_ascii_hexdigit).collect();
+        let hidden = if code.is_empty() { after.chars().next() } else { u32::from_str_radix(&code, 16).ok().and_then(char::from_u32) };
+        hidden.is_some_and(is_sign)
+    })
 }
 
 struct SvgSize {
