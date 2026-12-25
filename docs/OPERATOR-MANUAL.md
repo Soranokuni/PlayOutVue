@@ -172,8 +172,8 @@ the end of the current one. There is no separate TAKE/NEXT button. To jump, use 
 
 ### Graphics on air
 
-On every take Aether applies the row's rating, warnings and TP to the advisory graphic (layer 32): the station
-logo stays up, the rating and warnings show for 30 s by default. When nothing is playing, the logo-only station ID is shown.
+On every take Aether applies the row's rating, warnings and TP to the advisory graphic (layer 32); the station
+logo (layer 30) stays up, the rating and warnings show for 30 s by default. When nothing is playing, the logo-only station ID is shown.
 
 - **Ticker** (rundown header) opens the news crawl drawer. Type the text and press **START CRAWL**.
   Edits while **CRAWL ON AIR** update the crawl live. Press again to take it off.

@@ -140,8 +140,8 @@ The fork's as-run log is written to `recovery\asrun-YYYY-MM-DD.jsonl` (UTC days)
 
 ## 5. Graphics and CG Studio
 
-- Templates: `playout/advisory` (layer 32: logo, rating, warnings, TP) and `playout/crawl` (layer 33). Both
-  names are configurable in **Settings › Graphics (CG)**.
+- Templates: `playout/logo` (layer 30: logo and show tag), `playout/advisory` (layer 32: rating, warnings, TP) and
+  `playout/crawl` (layer 33). The names of the last two are configurable in **Settings › Graphics (CG)**.
 - **Deploy templates** writes the templates, fonts, presets and `<media>\playout\emergency.png`. Re-run it after
   changing the CG Studio default preset or upgrading Aether.
 - **Keep the station ID bug on air** (default on) keeps the logo through STOP.
@@ -168,7 +168,7 @@ to `https://api.anthropic.com`; the key never reaches CasparCG or the browser.
 
 | Event | Behaviour |
 |---|---|
-| CasparCG crash | Relaunch with backoff, restore layer 32 and the crawl, resume the clip |
+| CasparCG crash | Relaunch with backoff, restore the logo (layer 30), layer 32 and the crawl, resume the clip |
 | Aether crash | Release builds restart automatically (`--recovered`), unless 3+ unclean exits in 10 min (crash loop) |
 | Aether UI hang | Watchdog reloads the UI after 12 s; relaunches Aether if still dead 25 s later; at most 3 reloads per 10 min |
 | After a restart | **PlayOut restarted** dialog proposes a plan |

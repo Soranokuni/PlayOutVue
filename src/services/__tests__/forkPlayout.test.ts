@@ -646,7 +646,9 @@ describe('fork mode playout', () => {
         expect(cleared).not.toContain(30);
         expect(cleared).not.toContain(32);
         const drawn = calls.filter(([cmd]) => /cg_(add|update)/.test(cmd));
-        expect(drawn).toHaveLength(1);
+        // At once, and again when nothing of the row can run any more.
+        expect(drawn).toHaveLength(2);
+        expect(drawn[1][1]).toEqual(drawn[0][1]);
         expect(drawn[0][1]).toMatchObject({ layer: 32, data: { rating: 'none', show_tag: 'none', show_station_logo: true } });
     });
 
