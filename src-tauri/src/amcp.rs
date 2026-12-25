@@ -120,7 +120,9 @@ pub fn validate_amcp_command(cmd: &str) -> Result<(), String> {
             ch as u32
         ));
     }
-    Ok(())
+    // The one place every command to the engine passes: typed commands, the
+    // raw passthrough, and what an `ONAIR` line attaches.
+    crate::caspar_layers::check_cg_layer(body)
 }
 
 /// Verbs the frontend may issue through the untyped `caspar_send_command`
@@ -152,11 +154,14 @@ fn verb_in(verb: &str, list: &[&str]) -> bool {
 /// verb that follows the id. An `ONAIR` line is also checked on the command
 /// it attaches.
 pub fn is_allowed_passthrough_command(cmd: &str) -> bool {
-    let mut tokens = cmd.split_whitespace();
+    // As the engine splits: on the space only.
+    let mut tokens = cmd.split(' ').filter(|token| !token.is_empty());
     let Some(first) = tokens.next() else { return false };
     let verb = if first.eq_ignore_ascii_case("REQ") {
         // `REQ <id> <VERB>`
-        tokens.next();
+        if !tokens.next().is_some_and(is_valid_tag) {
+            return false;
+        }
         match tokens.next() {
             Some(v) => v,
             None => return false,
@@ -1428,6 +1433,33 @@ mod tests {
         assert!(validate_amcp_command("CG 1-33 UPDATE 1 \"{\\\"t\\\":\\\"Καλησπέρα\\\"}\"").is_ok());
     }
 
+    /// Nothing listens on the port: a refused command must fail on the check,
+    /// before the client even looks for a connection.
+    #[test]
+    fn a_template_never_reaches_the_programme_layer() {
+        let error = validate_amcp_command(&cg_add_cmd(1, 10, 1, "playout/advisory", true, "{}")).unwrap_err();
+        assert!(error.contains("30 to 38"), "{error}");
+        assert!(validate_amcp_command("ONAIR 1-10 row-1 CG 1-20 CLEAR").is_err());
+        assert!(validate_amcp_command(&cg_add_cmd(1, 32, 1, "playout/advisory", true, "{}")).is_ok());
+    }
+
+    /// The engine reads each of these as `CG 1-10 ADD …`.
+    #[test]
+    fn a_request_id_cannot_hide_a_template_command() {
+        let add = "CG 1-10 ADD 1 \"playout/advisory\" 1";
+        for id in ["\"a PLAY b\"", "(a PLAY b)", "a\u{a0}PLAY"] {
+            let cmd = format!("REQ {id} {add}");
+            assert!(!is_allowed_passthrough_command(&cmd), "passthrough let {cmd} by");
+            assert!(validate_amcp_command(&cmd).is_err(), "the check let {cmd} by");
+            assert!(validate_amcp_command(&format!("ONAIR 1-10 {id} {add}")).is_err());
+        }
+        let hidden_by_the_target = format!("ONAIR \"1-10-a b PLAY c\" row-1 {add}");
+        assert!(validate_amcp_command(&hidden_by_the_target).is_err());
+        assert!(validate_amcp_command("ONAIR 1-10 row-1 CLEAR 1-31").is_ok());
+        assert!(validate_amcp_command("REQ r1 PLAY 1-10 \"my clip\"").is_ok());
+        assert!(is_allowed_passthrough_command("REQ r1 PLAY 1-10 \"my clip\""));
+    }
+
     #[test]
     fn passthrough_allow_list() {
         for ok in ["PLAY 1-10 \"x\"", "loadbg 1-10 x AUTO", "CLEAR 1-20", "INFO 1-10", "CLS \"dir\"",
@@ -1610,6 +1642,7 @@ mod tests {
         assert!(is_allowed_passthrough_command(&onair));
         assert!(onair_cmd(1, 10, ROW, "KILL").is_err());
         assert!(onair_cmd(1, 10, ROW, "QUEUE 1-10 CLEAR").is_err());
+        assert!(onair_cmd(1, 10, ROW, &cg_update_cmd(1, 10, 1, "{}")).is_err());
         assert!(onair_cmd(1, 10, ROW, "CLEAR 1-31\r\nKILL").is_err());
         assert!(onair_cmd(1, 10, "bad tag", "CLEAR 1-31").is_err());
     }

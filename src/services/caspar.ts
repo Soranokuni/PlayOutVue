@@ -26,6 +26,7 @@ import {
     type ForkQueueInfo,
     type ForkReply
 } from '../lib/forkQueue';
+import casparLayers from '../lib/casparLayers.json';
 import { advisoryTemplateName, buildAdvisoryCgData, createAdvisorySvgCache } from '../lib/advisoryPayload';
 import { registerAssetReleaseHandler } from '../lib/assetRelease';
 import { initEndGuard, registerPlayStart, activeGuard, stopEndGuard } from '../lib/endGuard';
@@ -134,26 +135,9 @@ async function dispatchPlayWithRetry(
     throw lastError;
 }
 
-// --- Layer registry (TS mirror of src-tauri/src/caspar_layers.rs) ---
-// Single source of truth for layer numbers on the program channel. Keep in
-// sync with the Rust enum — see plan §1.1.
-//
-// CROSS-REFERENCE: src-tauri/src/caspar_layers.rs defines the Rust-side
-// `CasparLayer` enum with identical numeric values. Any layer added here MUST
-// also be added there, and vice-versa. The Rust `from_layer()` + `layer()`
-// methods must map the same numbers. Run `cargo test` in src-tauri after
-// changing either side to ensure the layer_numbers_match_registry_table test
-// still passes.
-export const CASPAR_LAYERS = {
-    video: 10,
-    live: 20,
-    stationLogo: 30,
-    rating: 31,
-    explanation: 32,
-    crawl: 33,
-    tp: 34,
-    stationId: 35,
-} as const;
+// Layer numbers on the program channel. A Rust test keeps `caspar_layers.rs`
+// equal to this file.
+export const CASPAR_LAYERS = casparLayers;
 
 const jitter = () => Math.floor(Math.random() * 201) - 100;
 

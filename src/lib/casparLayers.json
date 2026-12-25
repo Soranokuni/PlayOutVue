@@ -1,0 +1,10 @@
+{
+  "video": 10,
+  "live": 20,
+  "stationLogo": 30,
+  "rating": 31,
+  "explanation": 32,
+  "crawl": 33,
+  "tp": 34,
+  "stationId": 35
+}

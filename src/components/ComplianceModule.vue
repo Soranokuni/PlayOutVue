@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import { invoke } from '@tauri-apps/api/core';
 import { activePlayoutCapabilities, getActivePlayoutService } from '../services/playout';
 import { useRundownStore, type ComplianceRating } from '../stores/rundown';
 import { useSettingsStore } from '../stores/settings';
@@ -8,12 +7,8 @@ import {
   GREEK_CONTENT_DESCRIPTORS,
   GREEK_COMPLIANCE_PRESETS,
   buildGreekAdvisoryText,
-  formatCompliancePayload,
   type ContentDescriptorId,
-  type GreekCompliancePreset,
-  type GreekRating,
-  type GreekWarningType,
-  type GreekComplianceConfig
+  type GreekCompliancePreset
 } from '../lib/greekCompliance';
 import AppIcon from './ui/AppIcon.vue';
 import type { IconName } from './ui/icons';
@@ -116,6 +111,21 @@ const persistCompliance = () => {
 
 watch([selectedRating, advisoryText, tpFlag], persistCompliance);
 
+const pushSelectedCompliance = async (currentItem: NonNullable<typeof item.value>) => {
+  if (!activePlayoutCapabilities.value.compliance) {
+    isOverlayActive.value = false;
+    return;
+  }
+  await getActivePlayoutService().applyComplianceForItem?.({
+    ...currentItem,
+    complianceRating: selectedRating.value,
+    complianceDescriptors: [...selectedDescriptors.value],
+    complianceText: advisoryText.value.trim(),
+    tp_flag: tpFlag.value
+  });
+  isOverlayActive.value = true;
+};
+
 const triggerAdvisory = async () => {
   const currentItem = item.value;
   if (!currentItem || selectedRating.value === 'none') return;
@@ -123,42 +133,9 @@ const triggerAdvisory = async () => {
 
   isAdvisoryTriggering.value = true;
   try {
-    const rawRating = selectedRating.value === 'k' ? 'K' : selectedRating.value;
-    const mappedWarnings: GreekWarningType[] = selectedDescriptors.value.map(d => {
-      if (d === 'substances') return 'drugs';
-      return d as GreekWarningType;
-    });
-
-    const config: GreekComplianceConfig = {
-      rating: rawRating as GreekRating,
-      warnings: mappedWarnings,
-      customText: advisoryText.value.trim() || undefined,
-      holdTime: 4,
-      warningHoldTime: 3
-    };
-
-    const payloadJson = formatCompliancePayload(config);
-    const dataObj = JSON.parse(payloadJson);
-    dataObj.tp = tpFlag.value;
-
-    await invoke('caspar_cg_add', {
-      channel: 1,
-      layer: 32, // standard explanation / advisory layer
-      template: 'playout/advisory',
-      play: true,
-      data: dataObj
-    }).catch(async (err) => {
-      console.warn('[ComplianceModule] Direct caspar_cg_add failed, falling back to service:', err);
-      await getActivePlayoutService().applyComplianceForItem?.({
-        ...currentItem,
-        complianceRating: selectedRating.value,
-        complianceDescriptors: [...selectedDescriptors.value],
-        complianceText: advisoryText.value.trim(),
-        tp_flag: tpFlag.value
-      });
-    });
-
-    isOverlayActive.value = true;
+    // Only the service talks to the engine: it knows whether the template is
+    // already on air and updates it, instead of loading it again.
+    await pushSelectedCompliance(currentItem);
   } catch (e) {
     console.error('Failed to trigger advisory graphics:', e);
   } finally {
@@ -172,23 +149,12 @@ const applyComplianceOverlay = async () => {
   const currentItem = item.value;
   if (!currentItem) return;
   persistCompliance();
-  if (!activePlayoutCapabilities.value.compliance) {
-    isOverlayActive.value = false;
-    return;
-  }
   if (selectedRating.value === 'none') {
     await clearComplianceOverlay();
     return;
   }
   try {
-    await getActivePlayoutService().applyComplianceForItem?.({
-      ...currentItem,
-      complianceRating: selectedRating.value,
-      complianceDescriptors: [...selectedDescriptors.value],
-      complianceText: advisoryText.value.trim(),
-      tp_flag: tpFlag.value
-    });
-    isOverlayActive.value = true;
+    await pushSelectedCompliance(currentItem);
   } catch (e) {
     console.error('Failed to push compliance graphics:', e);
   }
