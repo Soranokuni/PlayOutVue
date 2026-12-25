@@ -22,7 +22,7 @@ import { getActivePlayoutService, isPlayoutPlaying } from '../services/playout';
 import { useMediaRootSettings } from '../composables/useMediaRootSettings';
 import { afterTemplatesDeployed, fallbackSettingsChanged } from '../services/fallbackMonitor';
 import { isAbsoluteClipPath } from '../lib/fallbackHealth';
-import { applyForkFallbackSettings, engineMode } from '../services/caspar';
+import { applyForkFallbackSettings, engineMode, forkGraphicsChanged } from '../services/caspar';
 import { describeError, describeErrorMessage } from '../lib/describeError';
 import { showToast } from '../lib/toasts';
 import BaseModal from './ui/BaseModal.vue';
@@ -313,7 +313,6 @@ const localState = ref({
     // CG Templates & Crawl
     cgCrawlTemplate: 'playout/crawl',
     cgCrawlText: '',
-    cgCrawlActive: false,
     cgExplanationTemplate: 'playout/advisory',
     cgAdvisoryConfig: { ...DEFAULT_CG_ADVISORY_CONFIG } as CgAdvisoryTemplateConfig
 });
@@ -440,7 +439,6 @@ const mapLocalState = () => {
         // CG Templates & Crawl
         cgCrawlTemplate: settings.cgCrawlTemplate || 'playout/crawl',
         cgCrawlText: settings.cgCrawlText || '',
-        cgCrawlActive: settings.cgCrawlActive || false,
         cgExplanationTemplate: (settings.cgExplanationTemplate && settings.cgExplanationTemplate !== 'testdada' && settings.cgExplanationTemplate !== 'playout/explanation')
             ? settings.cgExplanationTemplate
             : 'playout/advisory',
@@ -518,7 +516,8 @@ const handleStopServerFromSettings = async () => {
     if (!confirmed) return;
     try {
         await getActivePlayoutService().disconnect().catch(() => {});
-        await stopCasparServer(true);
+        // Not forced: EXIT first, so the outputs close cleanly.
+        await stopCasparServer(false);
     } catch (e) {
         await message(describeErrorMessage(e, 'Could not stop the CasparCG server.'), {
             title: 'CasparCG Server Error',
@@ -556,6 +555,7 @@ const refreshStudioPresetState = async () => {
                 ...DEFAULT_CG_ADVISORY_CONFIG,
                 ...(settings.cgAdvisoryConfig || {}),
             };
+            forkGraphicsChanged();
         }
     } catch (err) {
         console.warn('[Settings] Failed to fetch studio default preset:', err);
@@ -813,6 +813,7 @@ const saveSettings = async () => {
     } catch {}
     // Fork engine only; a no-op on a stock engine or while disconnected.
     await applyForkFallbackSettings().catch(() => {});
+    forkGraphicsChanged();
     fallbackSettingsChanged();
 
     // UI F-07: Save used to close the dialog silently, so there was no way to
