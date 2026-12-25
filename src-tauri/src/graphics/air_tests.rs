@@ -44,6 +44,12 @@ struct State {
     look: Option<Value>,
     log: Vec<(String, String, String)>,
     kept: Vec<Shown>,
+    /// How many times the checkpoint was given something.
+    keeps: usize,
+    /// How far the clock of the PC is ahead of the real one, in milliseconds.
+    clock: i64,
+    /// The number of the connection.
+    connection: u64,
     told: Vec<Vec<AirGraphic>>,
 }
 
@@ -70,7 +76,7 @@ impl Fake {
         let fake = Self(Arc::new(World {
             bank: home.bank(),
             home,
-            state: parking_lot::Mutex::new(State::default()),
+            state: parking_lot::Mutex::new(State { connection: 1, ..State::default() }),
             held: Notify::new(),
             release: Notify::new(),
         }));
@@ -118,9 +124,14 @@ impl Fake {
         let state = self.state();
         state.layers.range(36..).map(|(layer, (_, data))| (*layer, data["title"].as_str().unwrap_or("").to_string())).collect()
     }
-    /// The engine starts again: nothing is on any layer.
+    /// The engine starts again: nothing is on any layer, and the connection is a new one.
     fn restart(&self) {
-        self.state().layers.clear();
+        let mut state = self.state();
+        state.layers.clear();
+        state.connection += 1;
+    }
+    fn pass(&self, time: i64) {
+        self.state().clock += time;
     }
 
     fn run(&self, cmd: &str) -> Result<AmcpResponse, String> {
@@ -224,10 +235,19 @@ impl Station for Fake {
         self.0.bank.log_onair(&entry).unwrap_or(());
         self.state().log.push((entry.action, entry.graphic_id, entry.requested_by));
     }
-    fn changed(&self, kept: Vec<Shown>, on_air: Vec<AirGraphic>) {
+    fn keep(&self, kept: Vec<Shown>) {
         let mut state = self.state();
         state.kept = kept;
-        state.told.push(on_air);
+        state.keeps += 1;
+    }
+    fn changed(&self, on_air: Vec<AirGraphic>) {
+        self.state().told.push(on_air);
+    }
+    fn connection(&self) -> u64 {
+        self.state().connection
+    }
+    fn now(&self) -> i64 {
+        super::bank::now_ms() + self.state().clock
     }
     async fn wait(&self, time: Duration) {
         let is_held = {
@@ -242,6 +262,9 @@ impl Station for Fake {
     }
 }
 
+const SECOND: i64 = 1000;
+const MINUTE: i64 = 60 * SECOND;
+const HOUR: i64 = 60 * MINUTE;
 const LEFT: Duration = Duration::from_millis(900);
 /// Nothing here takes this long: a test that waits for something that never comes fails.
 const LIMIT: Duration = Duration::from_secs(10);
@@ -258,6 +281,12 @@ fn titles(air: &Air) -> Vec<(u16, String)> {
 }
 fn one(layer: u16, title: &str) -> Vec<(u16, String)> {
     vec![(layer, title.to_string())]
+}
+/// A heartbeat that the engine answered, and whether it started a check.
+async fn seen(air: &Air, fake: &Fake) -> bool {
+    let before = fake.state().questions;
+    air.seen(fake).await;
+    fake.state().questions != before
 }
 /// Aether starts again with the checkpoint it left, read from its JSON.
 fn relaunched(fake: &Fake) -> Air {
@@ -450,8 +479,6 @@ async fn an_engine_that_is_away_changes_nothing_but_stop_is_remembered() {
     let kept = fake.state().kept.clone();
     fake.state().is_away = true;
     assert!(take(&air, &fake, &fake.save("breaking", "b")).await.is_err());
-    assert!(air.down(&fake, 38).await.is_err());
-    assert!(air.all_down(&fake, false).await.is_err());
     air.reconcile(&fake).await;
     // It stays in the record, but nobody can say that it is on air.
     assert_eq!((titles(&air), fake.state().kept.clone()), (vec![], kept));
@@ -461,6 +488,154 @@ async fn an_engine_that_is_away_changes_nothing_but_stop_is_remembered() {
     fake.state().is_away = false;
     air.reconcile(&fake).await;
     assert!(fake.picture().is_empty(), "the graphic of before the STOP goes at the reconnect");
+}
+
+#[tokio::test]
+async fn a_down_without_a_reply_is_done_by_the_next_heartbeat_and_nothing_comes_back() {
+    // The order ran, it did not, or the engine went away and started again.
+    for case in ["ran", "did not run", "restart"] {
+        for all in [false, true] {
+            let (fake, air) = (Fake::new(), Air::default());
+            take(&air, &fake, &fake.save("breaking", "a")).await.unwrap();
+            fake.orders();
+            fake.state().lose = Some(("STOP", case == "ran"));
+            let is_down = if all { air.all_down(&fake, false).await.is_ok() } else { air.down(&fake, 37).await.is_ok() };
+            assert!(!is_down, "{case}: the operator hears that it is not known");
+            assert_eq!(titles(&air), one(37, "a"), "{case}");
+            assert!(fake.state().kept.is_empty(), "{case}: nor does an Aether that starts again bring it back");
+            if case == "restart" {
+                fake.restart();
+            } else {
+                fake.state().connection += 1;
+            }
+            assert!(seen(&air, &fake).await);
+            assert!(titles(&air).is_empty(), "{case}");
+            assert!(!fake.orders().iter().any(|order| order.starts_with("ADD")), "{case}");
+            tokio::time::sleep(LEFT).await;
+            assert!(fake.picture().is_empty(), "{case}");
+            // It can go up again, and then it stays.
+            take(&air, &fake, &fake.save("breaking", "b")).await.unwrap();
+            fake.restart();
+            seen(&air, &fake).await;
+            assert_eq!((titles(&air), fake.picture()), (one(37, "b"), one(37, "b")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_graphic_that_is_taken_after_a_down_without_a_reply_stays() {
+    let (fake, air) = (Fake::new(), Air::default());
+    let id = fake.save("clock", "c");
+    take(&air, &fake, &id).await.unwrap();
+    fake.state().lose = Some(("STOP", false));
+    assert!(air.down(&fake, 38).await.is_err());
+    take(&air, &fake, &id).await.unwrap();
+    assert_eq!(fake.state().kept.len(), 1);
+    fake.state().connection += 1;
+    seen(&air, &fake).await;
+    assert_eq!((titles(&air), fake.picture()), (one(38, "c"), one(38, "c")));
+}
+
+#[tokio::test]
+async fn a_layer_that_was_not_told_about_is_asked_again_by_a_later_heartbeat() {
+    let (fake, air) = (Fake::new(), Air::default());
+    take(&air, &fake, &fake.save("clock", "c")).await.unwrap();
+    fake.state().connection += 1;
+    fake.state().odd_answers = vec![Some("INFO OK\r\n<channel><stage>"); 12];
+    assert!(seen(&air, &fake).await);
+    assert!(titles(&air).is_empty());
+    fake.orders();
+    fake.pass(5 * SECOND);
+    assert!(!seen(&air, &fake).await, "not each time");
+    fake.pass(30 * SECOND);
+    assert!(seen(&air, &fake).await);
+    assert_eq!(titles(&air), one(38, "c"));
+    assert!(fake.orders().is_empty());
+    fake.pass(HOUR);
+    assert!(!seen(&air, &fake).await);
+}
+
+#[tokio::test]
+async fn a_second_reply_that_is_lost_does_not_leave_a_graphic_that_nobody_sees() {
+    async fn later(air: &Air, fake: &Fake) {
+        for _ in 0..8 {
+            fake.pass(5 * SECOND);
+            air.seen(fake).await;
+        }
+        tokio::time::sleep(LEFT).await;
+        assert_eq!(titles(air), fake.picture(), "the bar and the picture agree");
+        fake.orders();
+        fake.pass(HOUR);
+        assert!(!seen(air, fake).await, "and then nobody asks any more");
+        assert!(fake.orders().is_empty());
+    }
+    // The down is lost while a check waits for an answer about the layer.
+    let (fake, air) = (Fake::new(), Air::default());
+    take(&air, &fake, &fake.save("clock", "c")).await.unwrap();
+    {
+        let mut state = fake.state();
+        state.connection += 1;
+        state.odd_answers = vec![Some("INFO OK\r\n<channel><stage>"); 3];
+        state.hold_pause = true;
+        state.lose = Some(("STOP", false));
+    }
+    let meanwhile = async {
+        fake.0.held.notified().await;
+        assert!(air.down(&fake, 38).await.is_err());
+        fake.0.release.notify_one();
+    };
+    in_time(async { tokio::join!(air.seen(&fake), meanwhile) }).await;
+    later(&air, &fake).await;
+    assert!(fake.picture().is_empty());
+
+    // The engine started again, and the reply to the page that comes back is lost.
+    for did_run in [false, true] {
+        let (fake, air) = (Fake::new(), Air::default());
+        take(&air, &fake, &fake.save("clock", "c")).await.unwrap();
+        fake.restart();
+        fake.state().lose = Some(("ADD", did_run));
+        air.seen(&fake).await;
+        later(&air, &fake).await;
+        assert_eq!(fake.picture(), one(38, "c"), "{did_run}");
+    }
+
+    // STOP, and the clear that follows it.
+    let (fake, air) = (Fake::new(), Air::default());
+    take(&air, &fake, &fake.save("breaking", "b")).await.unwrap();
+    fake.state().lose = Some(("STOP", false));
+    air.all_down(&fake, true).await.unwrap();
+    fake.state().lose = Some(("CLEAR", false));
+    tokio::time::sleep(LEFT).await;
+    later(&air, &fake).await;
+    assert!(fake.picture().is_empty());
+
+    // Aether starts again after a down without a reply, and its clear is lost.
+    let (fake, air) = (Fake::new(), Air::default());
+    take(&air, &fake, &fake.save("breaking", "b")).await.unwrap();
+    fake.state().lose = Some(("STOP", false));
+    assert!(air.down(&fake, 37).await.is_err());
+    let air = relaunched(&fake);
+    fake.state().lose = Some(("CLEAR", false));
+    air.reconcile(&fake).await;
+    assert_eq!(fake.picture(), one(37, "b"));
+    later(&air, &fake).await;
+    assert!(fake.picture().is_empty());
+}
+
+#[tokio::test]
+async fn a_down_that_is_never_answered_is_not_sent_with_each_heartbeat() {
+    let (fake, air) = (Fake::new(), Air::default());
+    take(&air, &fake, &fake.save("breaking", "b")).await.unwrap();
+    fake.state().lose = Some(("STOP", false));
+    assert!(air.down(&fake, 37).await.is_err());
+    fake.state().connection += 1;
+    fake.orders();
+    for _ in 0..60 {
+        fake.state().lose = Some(("STOP", false));
+        fake.pass(5 * SECOND);
+        air.seen(&fake).await;
+    }
+    assert_eq!(fake.orders(), vec!["STOP 37"; 10], "every 30 s, for 5 minutes");
 }
 
 #[tokio::test]
@@ -728,17 +903,21 @@ async fn a_restart_puts_back_only_the_one_that_was_taken_last() {
             for is_aether_new in [true, false] {
                 let (fake, air) = (Fake::new(), Air::default());
                 take(&air, &fake, &fake.save(kind, "a")).await.unwrap();
-                // Both stay in the record.
+                // Both are up. Only the one that should be is kept for an Aether that starts again.
                 fake.state().lose = Some(("STOP", false));
                 take(&air, &fake, &fake.save(next_kind, "b")).await.unwrap();
-                assert_eq!(fake.state().kept.len(), 2);
+                assert_eq!((titles(&air).len(), fake.state().kept.len()), (2, 1));
                 if is_engine_new {
                     fake.restart();
                 }
                 let air = if is_aether_new { relaunched(&fake) } else { air };
                 fake.orders();
                 air.reconcile(&fake).await;
-                let order = if is_engine_new { format!("ADD {next_layer}") } else { format!("STOP {layer}") };
+                let order = match (is_engine_new, is_aether_new) {
+                    (true, _) => format!("ADD {next_layer}"),
+                    (false, false) => format!("STOP {layer}"),
+                    (false, true) => format!("CLEAR {layer}"),
+                };
                 assert_eq!(fake.orders(), [order]);
                 assert_eq!((titles(&air), fake.state().kept.len()), (one(next_layer, "b"), 1));
                 tokio::time::sleep(LEFT).await;
@@ -957,4 +1136,216 @@ async fn what_is_still_up_is_told_also_when_nobody_knows_what_it_is() {
     fake.state().lose = Some(("STOP", false));
     let taken = take(&air, &fake, &fake.save("breaking", "b")).await.unwrap();
     assert_eq!(serde_json::to_value(&taken).unwrap()["stillUp"], json!({ "layer": 36, "graphic": null }));
+}
+
+#[tokio::test]
+async fn an_empty_layer_gets_its_graphic_back_only_within_ten_minutes() {
+    for is_aether_new in [false, true] {
+        for (minutes, comes_back) in [(9, true), (11, false)] {
+            for kind in ["lower_third", "breaking", "clock"] {
+                let (fake, air) = (Fake::new(), Air::default());
+                let up = take(&air, &fake, &fake.save(kind, "a")).await.unwrap().graphic;
+                let air = if is_aether_new { relaunched(&fake) } else { air };
+                fake.restart();
+                fake.pass(minutes * MINUTE);
+                fake.orders();
+                air.reconcile(&fake).await;
+                let case = format!("{kind}, {minutes} minutes, Aether is new: {is_aether_new}");
+                let left = if comes_back { vec![up.clone()] } else { vec![] };
+                let orders = if comes_back { vec![format!("ADD {}", up.layer)] } else { vec![] };
+                assert_eq!(fake.orders(), orders, "{case}");
+                assert_eq!(air.on_air(), left, "{case}");
+                assert_eq!(*fake.state().told.last().unwrap(), left, "what the screens heard last: {case}");
+                assert_eq!(fake.state().kept.len(), left.len(), "{case}");
+                // Also not later.
+                air.reconcile(&fake).await;
+                assert!(fake.orders().is_empty(), "{case}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_the_engine_still_has_stays_however_old_it_is() {
+    let (fake, air) = (Fake::new(), Air::default());
+    let up = take(&air, &fake, &fake.save("breaking", "a")).await.unwrap().graphic;
+    fake.orders();
+    let air = relaunched(&fake);
+    fake.pass(3 * HOUR);
+    air.reconcile(&fake).await;
+    assert!(fake.orders().is_empty());
+    assert_eq!(air.on_air(), std::slice::from_ref(&up));
+    // The check saw it, so it comes back when the engine goes a little later.
+    let air = relaunched(&fake);
+    fake.pass(MINUTE);
+    fake.restart();
+    air.reconcile(&fake).await;
+    assert_eq!((fake.orders(), air.on_air()), (vec!["ADD 37".to_string()], vec![up]));
+
+    // The reply to a command was lost: the page is loaded again, as ever.
+    fake.state().lose = Some(("UPDATE", false));
+    take(&air, &fake, &fake.save("breaking", "b")).await.unwrap_err();
+    fake.pass(3 * HOUR);
+    fake.orders();
+    air.reconcile(&fake).await;
+    assert_eq!((fake.orders(), titles(&air)), (vec!["ADD 37".to_string()], one(37, "a")));
+}
+
+#[tokio::test]
+async fn a_corner_of_hours_ago_comes_back_when_the_heartbeats_saw_it_until_now() {
+    for hours in [2, 5] {
+        for is_aether_new in [false, true] {
+            let (fake, air) = (Fake::new(), Air::default());
+            let up = take(&air, &fake, &fake.save("clock", "c")).await.unwrap().graphic;
+            for _ in 0..hours * HOUR / (5 * SECOND) {
+                fake.pass(5 * SECOND);
+                assert!(!seen(&air, &fake).await);
+            }
+            fake.pass(20 * SECOND);
+            fake.restart();
+            fake.orders();
+            let air = if is_aether_new { relaunched(&fake) } else { air };
+            air.reconcile(&fake).await;
+            assert_eq!((fake.orders(), air.on_air()), (vec!["ADD 38".to_string()], vec![up]));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refused_restore_is_not_tried_again_when_it_is_old() {
+    for (minutes, comes_back) in [(9, true), (11, false)] {
+        let (fake, air) = (Fake::new(), Air::default());
+        take(&air, &fake, &fake.save("breaking", "a")).await.unwrap();
+        fake.restart();
+        fake.state().refuse = Some(("ADD", 404));
+        air.reconcile(&fake).await;
+        assert_eq!(fake.state().kept.len(), 1);
+        fake.state().refuse = None;
+        // The heartbeats go on. They say nothing about a graphic that is not there.
+        for _ in 0..minutes {
+            fake.pass(MINUTE);
+            assert!(!seen(&air, &fake).await);
+        }
+        fake.orders();
+        air.reconcile(&fake).await;
+        let left = usize::from(comes_back);
+        assert_eq!((fake.orders().len(), air.on_air().len(), fake.state().kept.len()), (left, left, left), "{minutes}");
+    }
+}
+
+#[tokio::test]
+async fn a_checkpoint_without_the_time_and_a_clock_that_went_back() {
+    // How the clock moves after the take, whether the checkpoint has the time, and what happens.
+    for (clock, has_time, comes_back) in [(9 * MINUTE, false, true), (11 * MINUTE, false, false), (-3 * HOUR, false, true), (-3 * HOUR, true, true)] {
+        let (fake, air) = (Fake::new(), Air::default());
+        take(&air, &fake, &fake.save("lower_third", "a")).await.unwrap();
+        let mut kept = serde_json::to_value(&fake.state().kept).unwrap();
+        assert!(kept[0]["seenAt"].is_i64());
+        if !has_time {
+            kept[0].as_object_mut().unwrap().remove("seenAt");
+        }
+        let air = Air::new(serde_json::from_value(kept).unwrap());
+        fake.restart();
+        fake.pass(clock);
+        air.reconcile(&fake).await;
+        assert_eq!(fake.picture(), if comes_back { one(36, "a") } else { vec![] }, "{clock} {has_time}");
+    }
+}
+
+#[tokio::test]
+async fn an_answer_of_a_new_engine_does_not_make_an_old_graphic_young() {
+    let (fake, air) = (Fake::new(), Air::default());
+    take(&air, &fake, &fake.save("breaking", "a")).await.unwrap();
+    // Away for 11 minutes. The record still says that it is on air when the new engine answers.
+    fake.restart();
+    fake.pass(11 * MINUTE);
+    assert_eq!(titles(&air), one(37, "a"));
+    fake.orders();
+    assert!(seen(&air, &fake).await, "the new engine has to be checked");
+    assert!(fake.orders().is_empty() && air.on_air().is_empty() && fake.state().kept.is_empty());
+
+    // After the check of the new engine the time moves on again.
+    take(&air, &fake, &fake.save("breaking", "b")).await.unwrap();
+    fake.restart();
+    air.reconcile(&fake).await;
+    fake.pass(HOUR);
+    assert!(!seen(&air, &fake).await);
+    fake.restart();
+    air.reconcile(&fake).await;
+    assert_eq!((titles(&air), fake.picture()), (one(37, "b"), one(37, "b")));
+}
+
+#[tokio::test]
+async fn a_connection_that_was_made_again_unseen_does_not_stop_the_time() {
+    let (fake, air) = (Fake::new(), Air::default());
+    take(&air, &fake, &fake.save("clock", "c")).await.unwrap();
+    fake.orders();
+    // The same engine, and nobody else heard of it.
+    fake.state().connection += 1;
+    assert!(seen(&air, &fake).await);
+    assert!(fake.orders().is_empty());
+    fake.pass(HOUR);
+    assert!(!seen(&air, &fake).await);
+    fake.restart();
+    air.reconcile(&fake).await;
+    assert_eq!((titles(&air), fake.picture()), (one(38, "c"), one(38, "c")));
+}
+
+fn written_and_told(fake: &Fake) -> (usize, usize) {
+    let state = fake.state();
+    (state.keeps, state.told.len())
+}
+
+#[tokio::test]
+async fn seen_tells_no_screen_waits_for_no_take_and_seldom_writes() {
+    let (fake, air) = (Fake::new(), Air::default());
+    // Nothing is up.
+    for _ in 0..20 {
+        fake.pass(5 * SECOND);
+        assert!(!seen(&air, &fake).await);
+    }
+    assert_eq!(fake.state().keeps, 0);
+    take(&air, &fake, &fake.save("clock", "c")).await.unwrap();
+    assert_eq!(written_and_told(&fake), (1, 1));
+    // Five minutes of heartbeats.
+    for _ in 0..60 {
+        fake.pass(5 * SECOND);
+        assert!(!seen(&air, &fake).await);
+    }
+    assert_eq!(written_and_told(&fake), (11, 1));
+    // The time in the checkpoint is never much behind.
+    let seen_at = fake.state().kept[0].seen_at;
+    assert!(fake.now() - seen_at < 31 * SECOND);
+    // A check that finds everything as it was says nothing to the screens either.
+    air.reconcile(&fake).await;
+    assert_eq!(fake.state().told.len(), 1);
+
+    let title = fake.save("lower_third", "a");
+    fake.state().hold = Some("ADD 36");
+    let meanwhile = async {
+        fake.0.held.notified().await;
+        fake.pass(MINUTE);
+        assert!(!seen(&air, &fake).await);
+        let seen_at = fake.state().kept[0].seen_at;
+        assert!(fake.now() - seen_at < SECOND, "in the middle of a take");
+        fake.0.release.notify_one();
+    };
+    in_time(async { tokio::join!(take(&air, &fake, &title), meanwhile) }).await.0.unwrap();
+}
+
+#[tokio::test]
+async fn a_layer_that_the_engine_does_not_tell_about_keeps_an_old_graphic() {
+    let (fake, air) = (Fake::new(), Air::default());
+    take(&air, &fake, &fake.save("breaking", "a")).await.unwrap();
+    fake.orders();
+    fake.pass(HOUR);
+    fake.state().odd_answers = vec![CUT_OFF; 100];
+    air.reconcile(&fake).await;
+    assert!(fake.orders().is_empty() && air.on_air().is_empty());
+    assert_eq!(fake.state().kept.len(), 1);
+    // It was there all the time.
+    fake.state().odd_answers.clear();
+    air.reconcile(&fake).await;
+    assert!(fake.orders().is_empty());
+    assert_eq!(titles(&air), one(37, "a"));
 }

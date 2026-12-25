@@ -492,6 +492,28 @@ describe('the graphics bar', () => {
       }
     });
 
+    it('does not go there either after a click on an empty place, but does when only the window lost the focus', async () => {
+      for (const hasFocus of [true, false]) {
+        await open();
+        const host = mount(ToastHost, { attachTo: document.body });
+        await take(2);
+        vi.spyOn(document, 'hasFocus').mockReturnValue(hasFocus);
+        const before = card(1).element as HTMLElement;
+        before.focus();
+        toastButton('dismiss').focus();
+        focused().blur();
+        toastButton('dismiss').focus();
+        toastButton('dismiss').click();
+        await settle();
+        expect(focused(), String(hasFocus)).toBe(hasFocus ? header() : before);
+        vi.restoreAllMocks();
+        clearToasts();
+        host.unmount();
+        await key('Digit0');
+        await wait();
+      }
+    });
+
     it('does not go to a place from an earlier visit to the messages', async () => {
       await open();
       mount(ToastHost, { attachTo: document.body });
