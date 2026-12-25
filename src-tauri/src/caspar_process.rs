@@ -662,6 +662,45 @@ pub fn get_process_exit_code(_pid: u32) -> Option<i32> {
     None
 }
 
+/// A killed process has its exit code at once, but keeps its port and its files until its last
+/// thread has gone, which can take seconds.
+#[cfg(windows)]
+fn has_gone(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return true;
+        }
+        let waited = WaitForSingleObject(handle, 0);
+        CloseHandle(handle);
+        waited != WAIT_TIMEOUT
+    }
+}
+
+#[cfg(not(windows))]
+fn has_gone(_pid: u32) -> bool {
+    true
+}
+
+/// An engine that starts while the last one still holds the CEF cache runs without any graphics.
+async fn wait_until_gone(pid: u32, limit: Duration, has_gone: impl Fn(u32) -> bool) -> bool {
+    let since = Instant::now();
+    while !has_gone(pid) {
+        if since.elapsed() >= limit {
+            crate::diagnostics::push_caspar_process_log(
+                "WARN",
+                &format!("CasparCG (PID {pid}) ended, but Windows still holds it after {limit:?}. The next one may start without graphics."),
+            );
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    true
+}
+
 // ---------------------------------------------------------------------------
 // Path & CWD Resolution
 // ---------------------------------------------------------------------------
@@ -773,6 +812,8 @@ const ADOPT_BOOT_GRACE: Duration = Duration::from_secs(8);
 /// Launcher, a service wrapper) this long to bring it back before PlayOut
 /// relaunches it itself, so the two never race to start a second engine.
 const EXTERNAL_RELAUNCH_GRACE: Duration = Duration::from_millis(1_500);
+/// How long the next engine waits for one that ended to let go of its port and its files.
+const LEAVE_LIMIT: Duration = Duration::from_secs(10);
 
 pub fn relaunch_backoff(attempt: usize) -> Duration {
     let index = attempt.clamp(1, RELAUNCH_BACKOFF_MS.len()) - 1;
@@ -1273,12 +1314,8 @@ impl CasparProcessSupervisor {
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
 
-        // Wait up to 3 seconds for process to actually exit if PID is known
         if let Some(pid) = pid_to_terminate {
-            let start_wait_proc = Instant::now();
-            while is_process_alive_by_pid(pid) && start_wait_proc.elapsed() < Duration::from_secs(3) {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
+            wait_until_gone(pid, LEAVE_LIMIT, has_gone).await;
         }
 
         {
@@ -1385,6 +1422,8 @@ async fn run_adopted_process_watchdog<R: Runtime>(
             emit_state_change(&app, &supervisor, &live_settings).await;
             if let Some(dead) = pid {
                 terminate_orphaned_helpers(dead);
+                // Until it has gone its port can still answer, and would pass for a new engine.
+                wait_until_gone(dead, LEAVE_LIMIT, has_gone).await;
             }
 
             let grace_started = Instant::now();
@@ -2002,6 +2041,30 @@ mod tests {
         // Nothing configured, or a path Windows does not give us: as before.
         assert_eq!(select_engine_pid(&from_our_install(other, None, image_of)), Some(100));
         assert_eq!(select_engine_pid(&from_our_install(vec![entry(300, 4)], Some(ours), image_of)), Some(300));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_process_has_gone_only_after_its_end() {
+        let mut child = std::process::Command::new(crate::proc_util::windows_system_tool("ping.exe"))
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(!has_gone(child.id()));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // The handle that `child` still holds keeps the process in the list.
+        assert!(has_gone(child.id()));
+    }
+
+    #[tokio::test]
+    async fn the_next_engine_waits_for_the_last_one_but_not_for_ever() {
+        let asked = std::cell::Cell::new(0);
+        let leaves_late = |_| asked.replace(asked.get() + 1) == 3;
+        assert!(wait_until_gone(7, Duration::from_secs(5), leaves_late).await);
+        assert_eq!(asked.get(), 4);
+        assert!(!wait_until_gone(7, Duration::from_millis(150), |_| false).await);
     }
 
     #[test]
