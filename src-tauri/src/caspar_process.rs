@@ -846,6 +846,8 @@ struct SupervisorInner {
     /// `stop()` writes `EXIT` here, then closes it.
     stdin: Option<tokio::process::ChildStdin>,
     pid: Option<u32>,
+    /// The last engine that Aether watched without being its parent, until Windows lets go of it.
+    leaving: Option<u32>,
     exit_code: Option<i32>,
     last_error: Option<String>,
     expected_stop: bool,
@@ -875,6 +877,7 @@ impl CasparProcessSupervisor {
                 child: None,
                 stdin: None,
                 pid: None,
+                leaving: None,
                 exit_code: None,
                 last_error: None,
                 expected_stop: false,
@@ -1036,10 +1039,21 @@ impl CasparProcessSupervisor {
         }
 
         // Reset manual stop and circuit breaker on explicit start
-        {
+        let leaving = {
             let mut inner = self.inner.lock().await;
             inner.expected_stop = false;
             inner.circuit_breaker_tripped = false;
+            inner.leaving
+        };
+        if let Some(pid) = leaving {
+            // One that runs is another program that got the same id since.
+            wait_until_gone(pid, LEAVE_LIMIT, |pid| has_gone(pid) || is_process_alive_by_pid(pid)).await;
+            let mut inner = self.inner.lock().await;
+            inner.leaving = None;
+            // An operator Stop during the wait wins.
+            if inner.expected_stop {
+                return Ok(());
+            }
         }
 
         let port = self.amcp_port;
@@ -1314,14 +1328,11 @@ impl CasparProcessSupervisor {
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
 
-        if let Some(pid) = pid_to_terminate {
-            wait_until_gone(pid, LEAVE_LIMIT, has_gone).await;
-        }
-
         {
             let mut inner = self.inner.lock().await;
             inner.state = CasparProcessState::Stopped;
             inner.pid = None;
+            inner.leaving = pid_to_terminate.or(inner.leaving);
             inner.exit_code = None;
             inner.last_error = None;
             inner.job_guard = None;
@@ -1409,6 +1420,7 @@ async fn run_adopted_process_watchdog<R: Runtime>(
             {
                 let mut inner = supervisor.inner.lock().await;
                 inner.pid = None;
+                inner.leaving = pid;
                 inner.exit_code = Some(exit_code);
                 inner.state = CasparProcessState::Starting;
                 inner.last_error = Some(format!(
@@ -1472,6 +1484,7 @@ async fn run_adopted_process_watchdog<R: Runtime>(
         {
             let mut inner = supervisor.inner.lock().await;
             inner.pid = None;
+            inner.leaving = pid;
             inner.exit_code = Some(exit_code);
             inner.adopted_watchdog = None;
             inner.state = if inner.expected_stop {
@@ -2045,17 +2058,29 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_process_has_gone_only_after_its_end() {
+    fn a_killed_process_has_an_exit_code_before_it_has_gone() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn DebugActiveProcess(pid: u32) -> i32;
+            fn DebugActiveProcessStop(pid: u32) -> i32;
+        }
         let mut child = std::process::Command::new(crate::proc_util::windows_system_tool("ping.exe"))
             .args(["-n", "30", "127.0.0.1"])
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        assert!(!has_gone(child.id()));
+        let pid = child.id();
+        assert!(!has_gone(pid));
+        // A debugger that does not answer keeps its last thread, as a slow driver does.
+        assert_ne!(unsafe { DebugActiveProcess(pid) }, 0, "{}", std::io::Error::last_os_error());
         child.kill().unwrap();
+        assert!(!is_process_alive_by_pid(pid));
+        assert!(!has_gone(pid));
+
+        assert_ne!(unsafe { DebugActiveProcessStop(pid) }, 0);
         child.wait().unwrap();
         // The handle that `child` still holds keeps the process in the list.
-        assert!(has_gone(child.id()));
+        assert!(has_gone(pid));
     }
 
     #[tokio::test]
