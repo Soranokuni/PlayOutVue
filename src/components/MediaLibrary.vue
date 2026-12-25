@@ -1137,7 +1137,7 @@ function commitInlineRenameFolder() {
     const newName = inlineRenameFolderValue.value.trim();
     inlineEditingFolderPath.value = null;
     if (!oldPath || !newName) return;
-    mediaLibrary.renameTransientFolder(oldPath, newName);
+    void mediaLibrary.renameTransientFolder(oldPath, newName);
 }
 
 function cancelInlineRenameFolder() {

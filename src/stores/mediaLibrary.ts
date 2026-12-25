@@ -599,7 +599,9 @@ export const useMediaLibraryStore = defineStore('mediaLibrary',
             return normalized;
         }
 
-        async function moveAssetToFolder(uuid: string, folderPath: string) {
+        /** False when the transcoder did not take it. `quiet`: the caller says so itself. */
+        async function moveAssetToFolder(uuid: string, folderPath: string, quiet = false): Promise<boolean> {
+            let saved = true;
             const normalized = normalizeVirtualFolder(folderPath);
             updateAsset(uuid, { virtual_folder: normalized });
 
@@ -619,10 +621,13 @@ export const useMediaLibraryStore = defineStore('mediaLibrary',
                     });
                 } catch (e) {
                     console.warn('[LibraryStore] Failed to update backend virtual_folder:', e);
+                    saved = false;
+                    if (!quiet) showToast(describeErrorMessage(e, 'The folder was not saved to the Ingestor.'), 'error');
                 }
             }
 
             ensureExpanded(normalized);
+            return saved;
         }
 
         /// Move an entire virtual folder (and all descendant folders and assets) under `targetParentFolder`
@@ -754,7 +759,7 @@ export const useMediaLibraryStore = defineStore('mediaLibrary',
             }
         }
 
-        function renameTransientFolder(oldPath: string, newName: string) {
+        async function renameTransientFolder(oldPath: string, newName: string) {
             const trimmed = newName.trim();
             if (!trimmed || trimmed.includes('/')) {
                 void message('Invalid folder name.', {
@@ -768,7 +773,9 @@ export const useMediaLibraryStore = defineStore('mediaLibrary',
             parts[parts.length - 1] = trimmed;
             const newPath = parts.join('/');
 
-            if (transientFolders.value[newPath]) {
+            if (newPath === oldPath) return;
+            const inside = (folder: string, vf: string) => vf === folder || vf.startsWith(folder + '/');
+            if (transientFolders.value[newPath] || assets.value.some((a) => inside(newPath, normalizeVirtualFolder(a.virtual_folder)))) {
                 void message('A folder with that name already exists.', {
                     title: 'Folder Exists',
                     kind: 'warning'
@@ -794,6 +801,9 @@ export const useMediaLibraryStore = defineStore('mediaLibrary',
                 }
             }
 
+            const moved = assets.value
+                .filter((a) => inside(oldPath, normalizeVirtualFolder(a.virtual_folder)))
+                .map((a) => ({ uuid: a.uuid, folder: newPath + normalizeVirtualFolder(a.virtual_folder).slice(oldPath.length) }));
             const nextAssets = [...assets.value];
             let assetsUpdated = false;
             for (let i = 0; i < nextAssets.length; i++) {
@@ -822,6 +832,16 @@ export const useMediaLibraryStore = defineStore('mediaLibrary',
             if (selectedNodeId.value === `folder:${oldPath}`) {
                 selectedNodeId.value = `folder:${newPath}`;
             }
+
+            folderColors.value = Object.fromEntries(Object.entries(folderColors.value).map(
+                ([folder, color]) => [inside(oldPath, folder) ? newPath + folder.slice(oldPath.length) : folder, color],
+            ));
+
+            // The transcoder keeps the folder of each asset, not a list of folders.
+            // Without this the next poll brought the old name back.
+            let failed = 0;
+            for (const { uuid, folder } of moved) if (!(await moveAssetToFolder(uuid, folder, true))) failed++;
+            if (failed) showToast(`The new folder name was not saved to the Ingestor for ${failed} of ${moved.length} clips.`, 'error');
         }
 
         function getNodeDefaultCompliance(node: TreeNode): ComplianceRating {
