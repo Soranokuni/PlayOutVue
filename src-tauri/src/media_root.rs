@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Runtime, State};
+use tauri::{AppHandle, Manager, Runtime, State};
 
 use crate::ingestor_api::{fetch_media_root, ingestor_is_loopback, MediaRootAdvert, MediaRootFetch, MEDIA_ROOT_MARKER_FILE};
 
@@ -120,6 +120,48 @@ pub fn strip_root(path: &str, root: &str) -> Option<String> {
         return None;
     }
     Some(relative.to_string())
+}
+
+/// The transcoder's own media folder, as it last said. Kept for when it is offline.
+static LAST_ADVERTISED: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+
+/// The folders whose files may be shown in a preview: *Local media path*,
+/// CasparCG's `<media-path>`, and the transcoder's folder when it runs on this
+/// PC (elsewhere, its path names a folder of another machine). Reads the disk.
+pub fn playback_roots<R: Runtime>(app: &AppHandle<R>) -> Vec<String> {
+    let local = app
+        .try_state::<crate::runtime_settings::RuntimeSettingsState>()
+        .map(|state| state.snapshot().local_media_path);
+    let engine = crate::caspar_config::engine_config_path(app)
+        .ok()
+        .and_then(|path| std::fs::read_to_string(&path).ok().and_then(|xml| caspar_media_dir(&path, &xml)));
+    let transcoder = if ingestor_is_loopback(app) { LAST_ADVERTISED.lock().clone() } else { None };
+    distinct_folders([local, engine, transcoder])
+}
+
+/// Where a file of the transcoder is for this PC: under *Local media path*,
+/// as for playback. `None` when it is not in the transcoder's folder.
+pub fn path_on_this_pc<R: Runtime>(app: &AppHandle<R>, path: &str) -> Option<String> {
+    let local = app.try_state::<crate::runtime_settings::RuntimeSettingsState>()?.snapshot().local_media_path;
+    let advertised = LAST_ADVERTISED.lock().clone()?;
+    move_to_root(path, &advertised, &local)
+}
+
+fn move_to_root(path: &str, from: &str, to: &str) -> Option<String> {
+    let relative = strip_root(path, from)?;
+    let to = to.trim();
+    (!to.is_empty()).then(|| Path::new(to).join(relative).to_string_lossy().into_owned())
+}
+
+fn distinct_folders(folders: [Option<String>; 3]) -> Vec<String> {
+    let mut roots: Vec<String> = Vec::new();
+    for folder in folders.into_iter().flatten() {
+        let folder = folder.trim();
+        if !folder.is_empty() && !roots.iter().any(|known| normalize_root(known) == normalize_root(folder)) {
+            roots.push(folder.to_string());
+        }
+    }
+    roots
 }
 
 /// Read the registry marker in `root`. `Ok(None)` when there is none;
@@ -322,7 +364,10 @@ pub async fn media_root_status<R: Runtime>(
     known_registry_id: Option<String>,
 ) -> Result<MediaRootStatus, String> {
     let (advertised, transcoder_error) = match fetch_media_root(&app).await {
-        MediaRootFetch::Advertised(advert) => (Some(advert), None),
+        MediaRootFetch::Advertised(advert) => {
+            *LAST_ADVERTISED.lock() = Some(advert.target_folder.clone());
+            (Some(advert), None)
+        }
         MediaRootFetch::Unavailable(error) => (None, Some(error)),
     };
     let transcoder_local = ingestor_is_loopback(&app);
@@ -446,6 +491,22 @@ pub async fn fix_caspar_media_path<R: Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_folders_are_listed_once_and_never_empty() {
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(distinct_folders([some(" D:/Media "), some("d:\\media\\"), some("E:/Mezz")]), ["D:/Media", "E:/Mezz"]);
+        assert!(distinct_folders([some(""), None, some("  ")]).is_empty());
+    }
+
+    #[test]
+    fn a_file_of_the_transcoder_is_found_under_the_local_path() {
+        let moved = move_to_root(r"\\nas\media\news\a.mp4", r"\\NAS\media", r"\\192.168.1.5\media").unwrap();
+        assert_eq!(moved.replace('\\', "/"), "//192.168.1.5/media/news/a.mp4");
+        assert_eq!(move_to_root(r"\\nas\media\a.mp4", r"\\nas\media", " "), None);
+        assert_eq!(move_to_root(r"C:\Local\a.mp4", r"\\nas\media", r"Z:\"), None);
+        assert_eq!(move_to_root(r"\\nas\media\..\a.mp4", r"\\nas\media", r"Z:\"), None);
+    }
 
     fn advert(id: &str) -> MediaRootAdvert {
         crate::ingestor_api::parse_media_root_v2(&format!(r#"{{"registry_id":"{}","target_folder":"D:/Mezz"}}"#, id)).unwrap()
