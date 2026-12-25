@@ -367,13 +367,12 @@
      * numeral to write into is refused, and the built-in shows.
      */
     function prepareBadgeAsset(svg) {
-      const numeral = svg.querySelector('#stencil-text');
+      const numeral = svg.querySelector('text#stencil-text');
       if (!numeral) return false;
-      const known = Object.keys(DEFAULT_RATING_TEXTS).map(normalizeRating);
+      const known = ['K', '8', '12', '16', '18'].map(normalizeRating);
       svg.querySelectorAll('text').forEach(function (text) {
-        if (text === numeral || known.indexOf(normalizeRating(text.textContent.trim())) !== -1) {
-          text.setAttribute('data-rating-numeral', '');
-        }
+        const written = normalizeRating(text.textContent.replace('+', ''));
+        if (text === numeral || known.indexOf(written) !== -1) numeralHolder(text).setAttribute('data-rating-numeral', '');
       });
       const renamed = {};
       svg.querySelectorAll('[id]').forEach(function (el) {
@@ -383,6 +382,34 @@
       });
       rewriteAssetReferences(svg, renamed);
       return true;
+    }
+
+    /** The element that carries the position and size of the numeral: a <tspan>, or the <text> itself. */
+    function numeralHolder(text) {
+      let holder = null;
+      Array.prototype.slice.call(text.querySelectorAll('tspan')).forEach(function (span) {
+        if (span.querySelector('tspan')) return;
+        if (!holder && span.textContent.trim()) holder = span;
+        else span.textContent = '';
+      });
+      return holder || text;
+    }
+
+    /**
+     * One badge at a time: the station's own drawing for this rating, else the
+     * preset's, else the built-in. Three places put them there, so this is
+     * the only one that shows and hides them.
+     */
+    function showOneBadge() {
+      const host = document.getElementById('rating-badge-container');
+      if (!host) return;
+      const badges = ['[data-custom-rating-svg]', '[data-preset-asset]', '#badge-svg']
+        .map(function (selector) { return host.querySelector(selector); })
+        .filter(Boolean);
+      badges.forEach(function (badge, i) {
+        if (i === 0) badge.style.removeProperty('display');
+        else badge.style.setProperty('display', 'none');
+      });
     }
 
     function writeBadgeAssetRating(displayRating) {

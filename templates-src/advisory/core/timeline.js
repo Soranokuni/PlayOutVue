@@ -22,6 +22,7 @@
       if (stencilOutline) stencilOutline.textContent = displayRating;
       fitRatingStencilText();
       writeBadgeAssetRating(displayRating);
+      showOneBadge();
 
       if (currentConfig.tp) {
         tpBadge.classList.add('visible');

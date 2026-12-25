@@ -4172,7 +4172,7 @@
     // Parse SVG markup and strip anything executable: <script>, <foreignObject>,
     // embedded documents, external <use>/<image> references, on* handlers and
     // javascript:/data:text URLs. Returns a detached <svg> element or null.
-    function sanitizeSvgMarkup(markup) {
+    function sanitizeSvgMarkup(markup, retried) {
       if (typeof markup !== 'string' || markup.length > 2 * 1024 * 1024) return null;
       let doc;
       try {
@@ -4181,6 +4181,11 @@
         return null;
       }
       const root = doc.documentElement;
+      // Without its namespace the browser takes it for unknown XML and draws nothing.
+      if (root && root.localName === 'svg' && !root.namespaceURI) {
+        if (retried) return null;
+        return sanitizeSvgMarkup(markup.replace(/<svg(?=[\s/>])/, '<svg xmlns="http://www.w3.org/2000/svg"'), true);
+      }
       if (!root || root.localName !== 'svg' || doc.getElementsByTagName('parsererror').length) return null;
       const FORBIDDEN = new Set(['script', 'foreignobject', 'iframe', 'object', 'embed', 'audio', 'video', 'animate', 'set', 'animatetransform', 'animatemotion']);
       const walker = [root];
@@ -4898,13 +4903,12 @@
      * numeral to write into is refused, and the built-in shows.
      */
     function prepareBadgeAsset(svg) {
-      const numeral = svg.querySelector('#stencil-text');
+      const numeral = svg.querySelector('text#stencil-text');
       if (!numeral) return false;
-      const known = Object.keys(DEFAULT_RATING_TEXTS).map(normalizeRating);
+      const known = ['K', '8', '12', '16', '18'].map(normalizeRating);
       svg.querySelectorAll('text').forEach(function (text) {
-        if (text === numeral || known.indexOf(normalizeRating(text.textContent.trim())) !== -1) {
-          text.setAttribute('data-rating-numeral', '');
-        }
+        const written = normalizeRating(text.textContent.replace('+', ''));
+        if (text === numeral || known.indexOf(written) !== -1) numeralHolder(text).setAttribute('data-rating-numeral', '');
       });
       const renamed = {};
       svg.querySelectorAll('[id]').forEach(function (el) {
@@ -4914,6 +4918,34 @@
       });
       rewriteAssetReferences(svg, renamed);
       return true;
+    }
+
+    /** The element that carries the position and size of the numeral: a <tspan>, or the <text> itself. */
+    function numeralHolder(text) {
+      let holder = null;
+      Array.prototype.slice.call(text.querySelectorAll('tspan')).forEach(function (span) {
+        if (span.querySelector('tspan')) return;
+        if (!holder && span.textContent.trim()) holder = span;
+        else span.textContent = '';
+      });
+      return holder || text;
+    }
+
+    /**
+     * One badge at a time: the station's own drawing for this rating, else the
+     * preset's, else the built-in. Three places put them there, so this is
+     * the only one that shows and hides them.
+     */
+    function showOneBadge() {
+      const host = document.getElementById('rating-badge-container');
+      if (!host) return;
+      const badges = ['[data-custom-rating-svg]', '[data-preset-asset]', '#badge-svg']
+        .map(function (selector) { return host.querySelector(selector); })
+        .filter(Boolean);
+      badges.forEach(function (badge, i) {
+        if (i === 0) badge.style.removeProperty('display');
+        else badge.style.setProperty('display', 'none');
+      });
     }
 
     function writeBadgeAssetRating(displayRating) {
@@ -6466,6 +6498,7 @@
       if (stencilOutline) stencilOutline.textContent = displayRating;
       fitRatingStencilText();
       writeBadgeAssetRating(displayRating);
+      showOneBadge();
 
       if (currentConfig.tp) {
         tpBadge.classList.add('visible');

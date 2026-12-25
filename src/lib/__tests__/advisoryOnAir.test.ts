@@ -361,6 +361,39 @@ describe('CG advisory: on-air runtime', () => {
             expect(builtInShown()).toBe(true);
         });
 
+        it('refuses a number that is drawn as a shape', () => {
+            const shape = drawnFor('16').replace(/<text id="stencil-text"[^>]*>16<\/text>/, '<path id="stencil-text" d="M0 0h9v9z"/>');
+            update(row('12', { assets: { badgeSvg: shape } }));
+            expect(drawn()).toBeNull();
+            expect(builtInShown()).toBe(true);
+        });
+
+        it('keeps the place and the size of the number', () => {
+            const spans = drawnFor('16').replace('>16</text></mask>', '><tspan x="26" y="35" font-size="26">1</tspan><tspan>6</tspan></text></mask>')
+                .replace('fill="none">16<', 'fill="none">16+<') + '';
+            update(row('12', { assets: { badgeSvg: spans.replace('</svg>', '<text/></svg>') } }));
+            const texts = [...drawn()!.querySelectorAll('text')];
+            expect(texts.map((t) => t.textContent)).toEqual(['12', '12', '']);
+            expect(texts[0]!.querySelector('tspan')!.getAttribute('font-size')).toBe('26');
+        });
+
+        it('shows one badge: that of the station for the rating, else that of the preset, else the built-in', () => {
+            const customLogos = { 12: drawnFor('12') };
+            const shown = () => [...document.querySelectorAll('#rating-badge-container > svg')]
+                .filter((svg) => (svg as SVGElement).style.display !== 'none')
+                .map((svg) => (svg.hasAttribute('data-custom-rating-svg') ? 'station' : svg.hasAttribute('data-preset-asset') ? 'preset' : 'built-in'));
+            const withArt = { assets: { badgeSvg: drawnFor('16') } };
+            const steps: Array<[string, object, string]> = [
+                ['12', {}, 'station'], ['12', {}, 'station'], ['12', withArt, 'station'], ['16', withArt, 'preset'],
+                ['16', withArt, 'preset'], ['12', withArt, 'station'], ['12', {}, 'station'], ['16', {}, 'built-in'], ['16', withArt, 'preset'], ['16', {}, 'built-in'],
+            ];
+            for (const [rating, styling, want] of steps) {
+                update({ ...row(rating, styling), customLogos });
+                expect(shown(), `${rating} ${want}`).toEqual([want]);
+            }
+            update({ ...row('16', {}), customLogos: {} });
+        });
+
         it('does not keep the badge of the row before when the artwork of this one is refused', () => {
             const customLogos = { 12: drawnFor('12'), 16: '<svg><not closed' };
             update({ rating: '12', customLogos });
