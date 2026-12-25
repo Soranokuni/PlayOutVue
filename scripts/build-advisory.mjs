@@ -179,7 +179,7 @@ export function controlsUsedBy(js, markup) {
         const own = id ?? /^<[^>]*?\bid="([^"]+)"/.exec(element)?.[1];
         if (!own || !(names.has(own) || prefixes.some((p) => own.startsWith(p)))) continue;
         const bare = element
-            .replace(/<!--[\s\S]*?-->/g, '')
+            .split('<!--').map((piece, i) => (i ? piece.slice(piece.indexOf('-->') + 3) : piece)).join('')
             .replace(/<([a-z]+)((?:\s+[\w-]+(?:="[^"]*")?)*)\s*(\/?)>/g, (_tag, name, attributes) => {
                 const kept = Array.from(attributes.matchAll(/[\w-]+(?:="[^"]*")?/g), (m) => m[0])
                     .filter((a) => CONTROL_ATTRIBUTES.has(a.split('=')[0]));

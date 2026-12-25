@@ -107,6 +107,7 @@
       const parts = path.split('.');
       let cur = obj;
       for (let i = 0; i < parts.length - 1; i++) {
+        if (parts[i] === '__proto__' || parts[i] === 'constructor' || parts[i] === 'prototype') return;
         if (typeof cur[parts[i]] !== 'object' || cur[parts[i]] === null) cur[parts[i]] = {};
         cur = cur[parts[i]];
       }

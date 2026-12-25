@@ -3,6 +3,7 @@ import { describe, it, expect } from 'vitest';
 import { Linter } from 'eslint';
 import * as fs from 'fs';
 import * as path from 'path';
+import { inlineScripts, markupOnly } from './advisoryMarkup';
 
 /**
  * The pages that come out of templates-src/advisory: advisory.html and
@@ -19,8 +20,8 @@ const onAir = page('advisory.html');
 const logo = page('logo.html');
 const studio = page('advisory_studio.html');
 /** The page's own script; the first inline one only decides the mode. */
-const scripts = (html: string) => Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/g), (m) => m[1]!);
-const markup = (html: string) => new DOMParser().parseFromString(html.replace(/<(script|style)[\s\S]*?<\/\1>/g, ''), 'text/html');
+const scripts = inlineScripts;
+const markup = (html: string) => new DOMParser().parseFromString(markupOnly(html), 'text/html');
 
 const BROWSER = [
     'window', 'document', 'console', 'gsap', 'DOMParser', 'URLSearchParams', 'TextEncoder', 'TextDecoder', 'Blob', 'URL', 'FileReader',
@@ -91,7 +92,7 @@ function unguardedElements(html: string, code: string): string[] {
     const rule = {
         create(context: any) {
             const source = context.sourceCode;
-            const mentions = (node: any, name: string) => new RegExp(`(^|[^\\w.$])${name.replace('$', '\\$')}(?![\\w$])`).test(source.getText(node));
+            const mentions = (node: any, name: string) => new RegExp(`(^|[^\\w.$])${name.replace(/[$\\]/g, '\\$&')}(?![\\w$])`).test(source.getText(node));
             const leaves = (node: any): boolean => (node.type === 'BlockStatement' ? node.body.some(leaves) : ['ReturnStatement', 'ThrowStatement', 'ContinueStatement'].includes(node.type));
             /** Whether this use of the variable comes after a look at it. */
             const looked = (use: any, name: string) => {
@@ -129,6 +130,20 @@ function unguardedElements(html: string, code: string): string[] {
     };
     return lint(code, { 'page/elements': 'error' }, { page: { rules: { elements: rule } } } as any);
 }
+
+describe('a key of an imported preset', () => {
+    it('is written where it says, and never into a prototype', () => {
+        const [, main] = scripts(studio);
+        const from = main!.indexOf('function writePresetPath(');
+        // eslint-disable-next-line no-new-func -- evaluating the template under test
+        const write = new Function(`${main!.slice(from, main!.indexOf('\n    }', from) + 6)}; return writePresetPath;`)();
+        const preset: any = {};
+        write(preset, 'logo.colors.text', '#fff');
+        for (const key of ['__proto__.bad', 'constructor.prototype.bad', 'logo.__proto__.bad']) write(preset, key, 1);
+        expect(preset).toEqual({ logo: { colors: { text: '#fff' } } });
+        expect(({} as any).bad).toBeUndefined();
+    });
+});
 
 describe.each([
     { name: 'advisory.html', html: onAir, stages: ['station-logo-stage', 'advisory-stage'], limit: 267_000 },

@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useSettingsStore } from '../stores/settings';
 import { afterTemplatesDeployed } from '../services/fallbackMonitor';
+import { splitSkippedTemplates } from '../lib/templateDeploy';
 import AppIcon from './ui/AppIcon.vue';
 
 const props = defineProps<{
@@ -278,7 +279,9 @@ const deployTemplates = async (overwrite: boolean = true) => {
       overwrite,
     });
     templateDeployResult.value = res;
-    statusMessage.value = `CG Templates deployed to ${res.template_dir}: ${res.deployed.length} installed, ${res.skipped.length} existing.`;
+    const { existing, failed } = splitSkippedTemplates(res.skipped);
+    statusMessage.value = `CG Templates deployed to ${res.template_dir}: ${res.deployed.length} installed, ${existing.length} existing.`;
+    if (failed.length) errorMessage.value = `The graphics are installed. Not written: ${failed.join(', ')}`;
     // F4: the default slate exists only now; re-arm the fork's fallback.
     void afterTemplatesDeployed();
   } catch (error) {

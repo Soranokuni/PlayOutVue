@@ -61,6 +61,8 @@
           if (attrName.startsWith('on')
               || (isRef && !value.startsWith('#') && !value.startsWith('data:image/'))
               || value.startsWith('javascript:')
+              || value.startsWith('vbscript:')
+              || (value.startsWith('data:') && !value.startsWith('data:image/'))
               || value.includes('data:text/html')) {
             el.removeAttribute(attr.name);
           }

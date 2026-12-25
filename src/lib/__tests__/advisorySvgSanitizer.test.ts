@@ -111,6 +111,16 @@ describe.each(['advisory.html', 'advisory_studio.html'])('CG advisory: SVG sanit
         expect(html).not.toContain('evil.example');
     });
 
+    it('strips script and page links from every attribute, and keeps pictures and references', () => {
+        const attrs = 'xmlns="http://www.w3.org/2000/svg"';
+        const kept = (attr: string) => h.sanitizeSvgMarkup(`<svg ${attrs}><rect ${attr}/></svg>`)!.querySelector('rect')!.attributes.length;
+        for (const value of ['vbscript:x', ' VBScript:x', 'data:text/plain,x', 'data:application/xml,x', 'javascript:x']) {
+            expect(kept(`href="${value}"`), value).toBe(0);
+            expect(kept(`fill="${value}"`), value).toBe(0);
+        }
+        for (const attr of ['href="data:image/png;base64,AA=="', 'href="#shape"', 'fill="url(#gold)"', 'style="fill:#fff"']) expect(kept(attr), attr).toBe(1);
+    });
+
     it('gives a drawing its missing namespace, without which nothing is drawn', () => {
         const node = h.sanitizeSvgMarkup('<svg viewBox="0 0 52 52"><rect width="52" height="52"/></svg>')!;
         expect(node.namespaceURI).toBe('http://www.w3.org/2000/svg');
