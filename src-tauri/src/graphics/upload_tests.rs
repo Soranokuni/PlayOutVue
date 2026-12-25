@@ -321,7 +321,12 @@ fn an_svg_that_could_do_more_is_refused_in_plain_sight_and_in_disguise() {
         ("svg_link", svg(r#"<path id="0.0001" style="stroke-dasharray:a\74tr(id type(*))"/>"#)),
         ("svg_css", svg(r#"<s:style xmlns:s="http://www.w3.org/2000/svg">@import '//x.example'</s:style>"#)),
         // The document.
-        ("svg_doctype", format!("<!DOCTYPE svg>{}", svg(""))),
+        ("svg_doctype", format!("<!DOCTYPE svg []>{}", svg(""))),
+        ("svg_doctype", format!(r#"<!DOCTYPE svg SYSTEM "a>b" [<!ELEMENT g ANY>]>{}"#, svg(""))),
+        ("svg_doctype", format!(r#"<!DOCTYPE svg SYSTEM "x.example/entity.dtd">{}"#, svg(""))),
+        ("svg_doctype", format!("<!DOCTYPE svg><!DOCTYPE svg>{}", svg(""))),
+        ("svg_broken", format!("<!DOCTYPE svg {}", svg("").replace('>', " "))),
+        ("svg_broken", format!("<!-- <!DOCTYPE svg>{}", svg(""))),
         ("svg_doctype", format!(r#"<!DOCTYPE svg [<!ENTITY a "javascript:x">]>{}"#, svg(r#"<g class="&a;"/>"#))),
         ("svg_broken", svg(r#"<g class="&a;"/>"#)),
         ("svg_broken", svg("&a;")),
@@ -357,6 +362,22 @@ fn an_svg_that_could_do_more_is_refused_in_plain_sight_and_in_disguise() {
     // One less is allowed.
     assert_eq!(desk.code(deep(63).as_bytes()), "accepted");
     assert_eq!(desk.code(svg(&"<g/>".repeat(4999)).as_bytes()), "accepted");
+}
+
+#[test]
+fn a_plain_doctype_is_taken_out_and_the_rest_is_what_it_was() {
+    let desk = Desk::new();
+    let illustrator = r#"<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">"#;
+    let start = "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<!-- Generator: <!DOCTYPE [ -->\r\n";
+    let drawing = svg(r#"<rect width="4" height="4"/>"#);
+    let stored = |text: &str| desk.bank.read_asset(&desk.import(text.as_bytes()).unwrap().asset.sha256).unwrap();
+    for doctype in [illustrator, "<!DOCTYPE svg>", "<!DOCTYPE svg SYSTEM 'a>b'>"] {
+        assert_eq!(stored(&format!("{start}{doctype}\r\n{drawing}")), format!("{start}\r\n{drawing}").as_bytes(), "{doctype}");
+        assert_eq!(stored(&format!("{doctype}{drawing}")), drawing.as_bytes(), "{doctype}");
+    }
+    // Everything else is still looked at.
+    assert_eq!(desk.code(format!("{illustrator}{}", svg("<script/>")).as_bytes()), desk.code(svg("<script/>").as_bytes()));
+    assert_ne!(desk.code(svg("<script/>").as_bytes()), "accepted");
 }
 
 #[test]

@@ -146,6 +146,8 @@ export function splitGraphicsData<T extends LogoCgData>(data: T) {
 
 /** No payload waits longer than this for the artwork, all of it together. */
 const ARTWORK_WAIT_MS = 2_000;
+/** What must not wait, as a take over a row on air, gives it only this long. */
+export const ARTWORK_SOON_MS = 300;
 /** A file that failed is asked for again after this, by the next payload. */
 const ARTWORK_RETRY_MS = 10_000;
 /** That payload gives it this long: enough for a disk, and no delay worth the name while a share is down. */
@@ -158,6 +160,7 @@ interface Artwork {
     isFresh: boolean;
     hasFailed: boolean;
     pending: Promise<void> | null;
+    askedAt: number;
     waitUntil: number;
     retryAt: number;
 }
@@ -172,22 +175,30 @@ interface Artwork {
  * A failure is not an answer: it never reads as "no logo", and a later payload
  * tries again. Until then a picture is named all the same (the page keeps what it
  * shows when one does not load), and an SVG is the one that was read last from
- * that path, or `keepLogo` when it was never read.
+ * that path. When it was never read there is `keepLogo`, with the logo of before
+ * for a page that is older and does not know it.
  */
 export function createAdvisorySvgCache(readSvg: (path: string) => Promise<string>, placeImage: (image: string) => Promise<unknown>) {
     let cachedKey: string | null = null;
     const known = new Map<string, Artwork>();
+    /** The SVG that is the station logo, or was until the settings named one that is not read yet. */
+    let lastLogoSvg: string | null = null;
 
     /** Asks for the file if that is due. */
     function ask(name: string, read: () => Promise<string | undefined>): Artwork {
         let art = known.get(name);
-        if (!art) known.set(name, art = { isFresh: false, hasFailed: false, pending: null, waitUntil: 0, retryAt: 0 });
+        if (!art) known.set(name, art = { isFresh: false, hasFailed: false, pending: null, askedAt: 0, waitUntil: 0, retryAt: 0 });
         const now = Date.now();
         if (art.isFresh || art.pending || now < art.retryAt) return art;
         const file = art;
+        file.askedAt = now;
         file.waitUntil = now + (file.hasFailed ? ARTWORK_RETRY_WAIT_MS : ARTWORK_WAIT_MS);
         const pending: Promise<void> = read().then((markup) => {
-            if (file.pending !== pending) return;
+            if (file.pending !== pending) {
+                // Asked for again meanwhile. Until that is read, this is better than nothing.
+                file.markup ??= markup;
+                return;
+            }
             Object.assign(file, { markup, isFresh: true, hasFailed: false, pending: null });
         }, (err) => {
             if (file.pending !== pending) return;
@@ -196,16 +207,6 @@ export function createAdvisorySvgCache(readSvg: (path: string) => Promise<string
         });
         file.pending = pending;
         return file;
-    }
-
-    async function settle(files: Artwork[]): Promise<void> {
-        const now = Date.now();
-        await Promise.all(files.map(async ({ pending, waitUntil }) => {
-            if (!pending || waitUntil <= now) return;
-            let timer: ReturnType<typeof setTimeout> | undefined;
-            await Promise.race([pending, new Promise<void>((resolve) => { timer = setTimeout(resolve, waitUntil - now); })]);
-            clearTimeout(timer);
-        }));
     }
 
     function namesIn({ cgAdvisoryConfig: config }: AdvisorySettings) {
@@ -221,7 +222,8 @@ export function createAdvisorySvgCache(readSvg: (path: string) => Promise<string
     function now(settings: AdvisorySettings): AdvisorySvgs {
         const { logoSvgPath, logoImage, ratings } = namesIn(settings);
         const markup = logoSvgPath ? known.get(logoSvgPath)?.markup : undefined;
-        const svgs: AdvisorySvgs = { customLogoSvg: markup ?? null, customLogos: {} };
+        if (markup !== undefined || !logoSvgPath) lastLogoSvg = markup ?? null;
+        const svgs: AdvisorySvgs = { customLogoSvg: lastLogoSvg, customLogos: {} };
         if (logoSvgPath && markup === undefined) svgs.keepLogo = true;
         if (logoImage) svgs.customLogoImage = logoImage;
         for (const [rating, path] of ratings) {
@@ -231,21 +233,55 @@ export function createAdvisorySvgCache(readSvg: (path: string) => Promise<string
         return svgs;
     }
 
+    /** The files that the settings name, each asked for if that is due. */
+    function wanted(settings: AdvisorySettings): Artwork[] {
+        const { logoSvgPath, logoImage, ratings } = namesIn(settings);
+        const key = JSON.stringify([logoSvgPath, ratings, logoImage]);
+        if (key !== cachedKey) for (const art of known.values()) art.isFresh = false;
+        cachedKey = key;
+
+        const svg = (path: string) => ask(path, async () => readSvg(path));
+        const logo = logoSvgPath ? svg(logoSvgPath) : null;
+        const picture = logoImage ? ask(logoImage, async () => { await placeImage(logoImage); return undefined; }) : null;
+        const badges = ratings.map(([, path]) => svg(path));
+        return [logo, picture, ...badges].filter((art) => art !== null);
+    }
+
+    /** One limit for each read, however many ask. */
+    async function settle(files: Artwork[], atMost = Infinity): Promise<void> {
+        const now = Date.now();
+        await Promise.all(files.map(async ({ pending, askedAt, waitUntil }) => {
+            const left = Math.min(waitUntil, askedAt + atMost) - now;
+            if (!pending || left <= 0) return;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            await Promise.race([pending, new Promise<void>((resolve) => { timer = setTimeout(resolve, left); })]);
+            clearTimeout(timer);
+        }));
+    }
+
     return {
         now,
         /** The artwork that the settings name when it answers: they can change while it waits. */
         async get(settings: AdvisorySettings): Promise<AdvisorySvgs> {
-            const { logoSvgPath, logoImage, ratings } = namesIn(settings);
-            const key = JSON.stringify([logoSvgPath, ratings, logoImage]);
-            if (key !== cachedKey) for (const art of known.values()) art.isFresh = false;
-            cachedKey = key;
-
-            const svg = (path: string) => ask(path, async () => readSvg(path));
-            const logo = logoSvgPath ? svg(logoSvgPath) : null;
-            const picture = logoImage ? ask(logoImage, async () => { await placeImage(logoImage); return undefined; }) : null;
-            const badges = ratings.map(([, path]) => svg(path));
-            await settle([logo, picture, ...badges].filter((art) => art !== null));
+            await settle(wanted(settings));
             return now(settings);
+        },
+        /**
+         * `get` for what must not wait for a disk that does not answer. `isLate`: a file is still
+         * being read, `whenRead` says when it is done. `isFirst`: no SVG was read yet.
+         */
+        async getSoon(settings: AdvisorySettings): Promise<{ svgs: AdvisorySvgs; isLate: boolean; isFirst: boolean }> {
+            const files = wanted(settings);
+            await settle(files, ARTWORK_SOON_MS);
+            return {
+                svgs: now(settings),
+                isLate: files.some((art) => art.pending !== null),
+                isFirst: ![...known.values()].some((art) => art.markup !== undefined),
+            };
+        },
+        /** Waits as long as it takes, also for one that fails. */
+        async whenRead(settings: AdvisorySettings): Promise<void> {
+            await Promise.all(wanted(settings).map((art) => art.pending));
         },
         /** Everything is read again, and waited for. What was read last stays as the way out. */
         invalidate() {

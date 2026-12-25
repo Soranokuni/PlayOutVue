@@ -13,6 +13,7 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::{Namespace, NamespaceResolver, ResolveResult};
 use quick_xml::{NsReader, XmlVersion};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::io::{Cursor, Read};
 use std::path::Path;
 
@@ -93,6 +94,8 @@ pub fn import_base64(bank: &Bank, name: &str, base64: &str) -> Result<Imported> 
 }
 
 fn import(bank: &Bank, bytes: &[u8], name: &str) -> Result<Imported> {
+    // Before the check: what is stored is what was checked.
+    let bytes = &*without_plain_doctype(bytes);
     let (meta, warnings) = check_picture(bytes, name, false)?;
     Ok(Imported { asset: bank.put_asset(bytes, &meta)?, warnings })
 }
@@ -353,7 +356,46 @@ fn broken_svg(why: impl std::fmt::Display) -> Refusal {
     refusal("svg_broken", format!("The SVG file is damaged: {why}"))
 }
 
-/// Refuses an SVG that could do more than draw itself, and gives its size. Nothing is cleaned:
+/// Illustrator writes `<!DOCTYPE svg PUBLIC "…" "…">`, which says nothing a page needs. That much is
+/// taken out. One that declares something of its own stays, and `check_svg` refuses it.
+fn without_plain_doctype(bytes: &[u8]) -> Cow<'_, [u8]> {
+    let rest = |at: usize| bytes.get(at..).unwrap_or_default();
+    let find = |at: usize, what: &[u8]| rest(at).windows(what.len()).position(|w| w == what).map(|i| at + i + what.len());
+    let mut at = if bytes.starts_with(BOM) { BOM.len() } else { 0 };
+    // Only what may come before it: the XML declaration, comments and white space.
+    loop {
+        at += rest(at).len() - rest(at).trim_ascii_start().len();
+        let end = if rest(at).starts_with(b"<!--") {
+            find(at + 4, b"-->")
+        } else if rest(at).starts_with(b"<?xml ") {
+            find(at, b"?>")
+        } else {
+            break;
+        };
+        let Some(end) = end else { return bytes.into() };
+        at = end;
+    }
+    if !rest(at).starts_with(b"<!DOCTYPE") {
+        return bytes.into();
+    }
+    let mut quote = None;
+    let end = rest(at).iter().position(|b| {
+        match quote {
+            Some(open) if open == *b => quote = None,
+            None if matches!(b, b'"' | b'\'') => quote = Some(*b),
+            _ => {}
+        }
+        quote.is_none() && *b == b'>'
+    });
+    let Some(end) = end.map(|i| at + i + 1) else { return bytes.into() };
+    let doctype = bytes[at..end].to_ascii_uppercase();
+    if doctype.contains(&b'[') || doctype.windows(6).any(|w| w == b"ENTITY") {
+        return bytes.into();
+    }
+    [&bytes[..at], &bytes[end..]].concat().into()
+}
+
+/// Refuses an SVG that could do more than draw itself, and gives its size. Nothing else is cleaned:
 /// the operator gets a file that is what it was, or none.
 fn check_svg(text: &str) -> Result<SvgSize> {
     if text.chars().any(|c| (c < ' ' && !matches!(c, '\t' | '\n' | '\r')) || matches!(c, '\u{fffe}' | '\u{ffff}')) {
@@ -445,7 +487,7 @@ fn check_svg(text: &str) -> Result<SvgSize> {
                 }
             }
             Event::PI(_) => return refuse("svg_instruction", "The SVG has a processing instruction."),
-            Event::DocType(_) => return refuse("svg_doctype", "The SVG has a DOCTYPE. Export it as plain SVG."),
+            Event::DocType(_) => return refuse("svg_doctype", "The SVG has a DOCTYPE with declarations of its own. Export it as plain SVG."),
             Event::Eof => break,
         }
     }
