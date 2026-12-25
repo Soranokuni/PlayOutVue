@@ -556,6 +556,89 @@ async fn a_layer_that_was_not_told_about_is_asked_again_by_a_later_heartbeat() {
 }
 
 #[tokio::test]
+async fn a_second_reply_that_is_lost_does_not_leave_a_graphic_that_nobody_sees() {
+    async fn later(air: &Air, fake: &Fake) {
+        for _ in 0..8 {
+            fake.pass(5 * SECOND);
+            air.seen(fake).await;
+        }
+        tokio::time::sleep(LEFT).await;
+        assert_eq!(titles(air), fake.picture(), "the bar and the picture agree");
+        fake.orders();
+        fake.pass(HOUR);
+        assert!(!seen(air, fake).await, "and then nobody asks any more");
+        assert!(fake.orders().is_empty());
+    }
+    // The down is lost while a check waits for an answer about the layer.
+    let (fake, air) = (Fake::new(), Air::default());
+    take(&air, &fake, &fake.save("clock", "c")).await.unwrap();
+    {
+        let mut state = fake.state();
+        state.connection += 1;
+        state.odd_answers = vec![Some("INFO OK\r\n<channel><stage>"); 3];
+        state.hold_pause = true;
+        state.lose = Some(("STOP", false));
+    }
+    let meanwhile = async {
+        fake.0.held.notified().await;
+        assert!(air.down(&fake, 38).await.is_err());
+        fake.0.release.notify_one();
+    };
+    in_time(async { tokio::join!(air.seen(&fake), meanwhile) }).await;
+    later(&air, &fake).await;
+    assert!(fake.picture().is_empty());
+
+    // The engine started again, and the reply to the page that comes back is lost.
+    for did_run in [false, true] {
+        let (fake, air) = (Fake::new(), Air::default());
+        take(&air, &fake, &fake.save("clock", "c")).await.unwrap();
+        fake.restart();
+        fake.state().lose = Some(("ADD", did_run));
+        air.seen(&fake).await;
+        later(&air, &fake).await;
+        assert_eq!(fake.picture(), one(38, "c"), "{did_run}");
+    }
+
+    // STOP, and the clear that follows it.
+    let (fake, air) = (Fake::new(), Air::default());
+    take(&air, &fake, &fake.save("breaking", "b")).await.unwrap();
+    fake.state().lose = Some(("STOP", false));
+    air.all_down(&fake, true).await.unwrap();
+    fake.state().lose = Some(("CLEAR", false));
+    tokio::time::sleep(LEFT).await;
+    later(&air, &fake).await;
+    assert!(fake.picture().is_empty());
+
+    // Aether starts again after a down without a reply, and its clear is lost.
+    let (fake, air) = (Fake::new(), Air::default());
+    take(&air, &fake, &fake.save("breaking", "b")).await.unwrap();
+    fake.state().lose = Some(("STOP", false));
+    assert!(air.down(&fake, 37).await.is_err());
+    let air = relaunched(&fake);
+    fake.state().lose = Some(("CLEAR", false));
+    air.reconcile(&fake).await;
+    assert_eq!(fake.picture(), one(37, "b"));
+    later(&air, &fake).await;
+    assert!(fake.picture().is_empty());
+}
+
+#[tokio::test]
+async fn a_down_that_is_never_answered_is_not_sent_with_each_heartbeat() {
+    let (fake, air) = (Fake::new(), Air::default());
+    take(&air, &fake, &fake.save("breaking", "b")).await.unwrap();
+    fake.state().lose = Some(("STOP", false));
+    assert!(air.down(&fake, 37).await.is_err());
+    fake.state().connection += 1;
+    fake.orders();
+    for _ in 0..60 {
+        fake.state().lose = Some(("STOP", false));
+        fake.pass(5 * SECOND);
+        air.seen(&fake).await;
+    }
+    assert_eq!(fake.orders(), vec!["STOP 37"; 10], "every 30 s, for 5 minutes");
+}
+
+#[tokio::test]
 async fn an_engine_that_started_again_gets_what_was_up_once() {
     let (fake, air) = (Fake::new(), Air::default());
     take(&air, &fake, &fake.save("lower_third", "a")).await.unwrap();

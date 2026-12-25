@@ -11,7 +11,7 @@ use crate::caspar_layers::{CasparLayer, PROGRAM_CHANNEL};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::future::Future;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
@@ -31,6 +31,8 @@ const ASK_AGAIN: [Duration; 3] = [Duration::from_millis(500), Duration::from_sec
 const COMES_BACK_WITHIN: i64 = 10 * 60 * 1000;
 /// `Air::seen` writes the checkpoint no more often than this.
 const KEEP_SEEN_EVERY: i64 = 30 * 1000;
+/// How soon a heartbeat asks again what a layer has, when the last answer was lost.
+const ASK_EVERY: i64 = 30 * 1000;
 /// The page makes a long text fit. This only keeps the command short.
 const MAX_TEXT_CHARS: usize = 300;
 const MAX_REQUESTER_CHARS: usize = 60;
@@ -167,8 +169,10 @@ struct Inner {
     checks: AtomicU64,
     /// When the checkpoint was last given what is up.
     kept_at: AtomicI64,
-    /// When a check ended without an answer about every layer. 0: the last one had them all.
-    gave_up_at: AtomicI64,
+    /// When the last check began.
+    asked_at: AtomicI64,
+    /// It ended without an answer about every layer.
+    gave_up: AtomicBool,
 }
 
 #[derive(Clone, Default)]
@@ -217,11 +221,12 @@ impl Air {
     }
 
     /// The engine answered. A connect can happen inside a command, and nobody else hears of it: then
-    /// the check starts here. Also when the last one ended without an answer, but not each time.
+    /// the check starts here. Also when the last one ended without an answer, or a reply was lost:
+    /// somebody has to ask what is there. But not each time.
     pub async fn seen<S: Station>(&self, station: &S) {
-        let gave_up_at = self.0.gave_up_at.load(Ordering::SeqCst);
-        let is_time = gave_up_at != 0 && station.now().abs_diff(gave_up_at) >= KEEP_SEEN_EVERY.unsigned_abs();
-        if self.still_up(station) || is_time {
+        let is_open = self.0.gave_up.load(Ordering::SeqCst) || self.0.slots.lock().iter().any(|slot| slot.doubt);
+        let is_time = station.now().abs_diff(self.0.asked_at.load(Ordering::SeqCst)) >= ASK_EVERY.unsigned_abs();
+        if self.still_up(station) || (is_open && is_time) {
             self.reconcile(station).await;
         }
     }
@@ -239,7 +244,7 @@ impl Air {
                     up.seen_at = now;
                     is_any = true;
                 }
-                Some(_) => is_other = true,
+                Some(_) => is_other |= !slot.doubt,
                 None => {}
             }
         }
@@ -390,7 +395,10 @@ impl Air {
     async fn clear<S: Station>(&self, station: &S, layer: u16) {
         match order(station, clear_layer_cmd(PROGRAM_CHANNEL, layer)).await {
             Ok(()) | Err(Failure::Refused(_)) => self.set(station, layer, Slot { doubt: false, ..self.slot(layer) }),
-            Err(failure) => log::warn!("[Graphics] layer {layer} was not cleared: {}", failure.why()),
+            Err(failure) => {
+                self.set(station, layer, Slot { doubt: true, ..self.slot(layer) });
+                log::warn!("[Graphics] layer {layer} was not cleared: {}", failure.why());
+            }
         }
     }
 
@@ -401,7 +409,8 @@ impl Air {
     /// meanwhile nobody says that its graphic is on air.
     pub async fn reconcile<S: Station>(&self, station: &S) {
         let mine = self.0.checks.fetch_add(1, Ordering::SeqCst) + 1;
-        self.0.gave_up_at.store(0, Ordering::SeqCst);
+        self.0.gave_up.store(false, Ordering::SeqCst);
+        self.0.asked_at.store(station.now(), Ordering::SeqCst);
         let mut open = LAYERS.map(|layer| (layer, None)).to_vec();
         let mut pauses = ASK_AGAIN.into_iter();
         loop {
@@ -418,7 +427,7 @@ impl Air {
                 return;
             }
             let Some(pause) = pauses.next() else {
-                self.0.gave_up_at.store(station.now(), Ordering::SeqCst);
+                self.0.gave_up.store(true, Ordering::SeqCst);
                 log::warn!("[Graphics] CasparCG did not say what is on layers {:?}", open.iter().map(|(layer, _)| layer).collect::<Vec<_>>());
                 return;
             };
