@@ -25,11 +25,13 @@ import { isAbsoluteClipPath } from '../lib/fallbackHealth';
 import { applyForkFallbackSettings, engineMode, forkGraphicsChanged } from '../services/caspar';
 import { describeError, describeErrorMessage, rawErrorText } from '../lib/describeError';
 import { showToast } from '../lib/toasts';
+import { SECRET_IDS, isKey, refreshSecrets, setSecret, type SecretId } from '../services/secrets';
 import { appProfile, loadAppProfile, saveAppProfile, type AppModules, type ProfileId } from '../services/appProfile';
 import BaseModal from './ui/BaseModal.vue';
 import BaseButton from './ui/BaseButton.vue';
 import ModalFooterActions from './ui/ModalFooterActions.vue';
 import RadioCardGroup from './ui/RadioCardGroup.vue';
+import SecretField from './SecretField.vue';
 import { THEMES, DEFAULT_THEME_ID, type ThemeDefinition, type ThemeId } from '../config/themes';
 import { applyTheme, applyUiScale } from '../lib/theme';
 import AppIcon from './ui/AppIcon.vue';
@@ -253,9 +255,9 @@ async function launchBrowserStudio() {
     }
 }
 
-// The Ingestor API token is a secret: masked by default, revealed on demand.
-const showIngestorToken = ref(false);
-const showAiApiKey = ref(false);
+/** New keys typed here. They go to Rust on Save and are never part of the settings store. */
+const noKeys = (): Record<SecretId, string> => ({ ingestorApiToken: '', aiApiKey: '' });
+const keyDrafts = ref(noKeys());
 
 // Local shadow state so we don't mutate Pinia instantly on every keystroke
 const localState = ref({
@@ -294,9 +296,7 @@ const localState = ref({
     lookAheadRows: 5,
     lookAheadMinutes: 30,
     ingestorApiBaseUrl: '',
-    ingestorApiToken: '',
     aiProvider: 'anthropic' as const,
-    aiApiKey: '',
     aiModel: 'claude-opus-5',
     aiEffort: 'medium' as 'low' | 'medium' | 'high' | 'xhigh' | 'max',
     aiMonthlyCapUsd: 0,
@@ -443,9 +443,7 @@ const mapLocalState = () => {
         lookAheadRows: settings.lookAheadRows ?? 5,
         lookAheadMinutes: settings.lookAheadMinutes ?? 30,
         ingestorApiBaseUrl: settings.ingestorApiBaseUrl,
-        ingestorApiToken: settings.ingestorApiToken || '',
         aiProvider: settings.aiProvider || 'anthropic',
-        aiApiKey: settings.aiApiKey || '',
         aiModel: settings.aiModel || 'claude-opus-5',
         aiEffort: settings.aiEffort || 'medium',
         aiMonthlyCapUsd: settings.aiMonthlyCapUsd ?? 0,
@@ -601,6 +599,7 @@ watch(
         if (open) {
             mapLocalState();
             mapPerformance();
+            keyDrafts.value = noKeys();
             savedSnapshot.value = snapshotOf(localState.value);
             connectionProbe.value = { state: 'idle', message: '' };
             void refreshStudioPresetState();
@@ -611,6 +610,7 @@ watch(
 onMounted(async () => {
     mapLocalState();
     savedSnapshot.value = snapshotOf(localState.value);
+    refreshSecrets().catch((err) => console.warn('[Secrets] Could not ask for the keys:', err));
     // The settings file may have been locked when Aether opened, and read since.
     loadAppProfile().catch((err) => console.warn('[Profile] Could not read the profile:', err));
     await refreshStudioPresetState();
@@ -661,7 +661,7 @@ const savedSnapshot = ref('');
 
 const snapshotOf = (value: unknown) => JSON.stringify(value);
 
-const isDirty = computed(() => snapshotOf(localState.value) !== savedSnapshot.value || performanceChanged.value);
+const isDirty = computed(() => snapshotOf(localState.value) !== savedSnapshot.value || performanceChanged.value || SECRET_IDS.some((id) => keyDrafts.value[id]));
 
 /* --- Appearance (§5.2: the cards and their swatches come from the registry) - */
 
@@ -773,7 +773,9 @@ const pickFillerFolder = async () => {
     localState.value.forkFillerFolder = selection.replace(/\\/g, '/');
 };
 
-const validationErrors = computed(() => [apiUrlError.value, oscPortError.value, fallbackClipError.value, fillerFolderError.value].filter(Boolean));
+const keyError = computed(() => SECRET_IDS.every((id) => isKey(keyDrafts.value[id])) ? '' : 'A key is one word.');
+
+const validationErrors = computed(() => [keyError.value, apiUrlError.value, oscPortError.value, fallbackClipError.value, fillerFolderError.value].filter(Boolean));
 
 const canSave = computed(() => isDirty.value && validationErrors.value.length === 0);
 
@@ -819,14 +821,18 @@ const isSaving = ref(false);
 const saveSettings = async () => {
     if (!canSave.value || isSaving.value) return;
     isSaving.value = true;
-    if (performanceChanged.value) {
-        try {
-            await saveAppProfile(performanceDraft.value);
-        } catch (e) {
-            isSaving.value = false;
-            showToast('Nothing was saved.', 'error', describeErrorMessage(e, 'Could not save the profile.'));
-            return;
+    try {
+        // First what can fail, so that a problem stops the save with the dialog still open.
+        for (const id of SECRET_IDS) {
+            if (!keyDrafts.value[id]) continue;
+            await setSecret(id, keyDrafts.value[id]);
+            keyDrafts.value[id] = '';
         }
+        if (performanceChanged.value) await saveAppProfile(performanceDraft.value);
+    } catch (e) {
+        isSaving.value = false;
+        showToast('The settings were not saved.', 'error', describeErrorMessage(e, 'Could not write them.'));
+        return;
     }
     try {
         const latestPreset = await invoke<any>('get_studio_default_preset');
@@ -870,6 +876,7 @@ const discardAndClose = () => {
     revertAppearancePreview();
     mapLocalState();
     mapPerformance();
+    keyDrafts.value = noKeys();
     savedSnapshot.value = snapshotOf(localState.value);
     emit('close');
 };
@@ -1414,28 +1421,16 @@ const openTemplateDir = async () => {
               </p>
             </div>
 
-            <div class="field">
-              <label class="field-label" for="api-token">API token</label>
-              <div class="input-with-button">
-                <input
-                  id="api-token"
-                  v-model.trim="localState.ingestorApiToken"
-                  class="input"
-                  :type="showIngestorToken ? 'text' : 'password'"
-                  autocomplete="off"
-                  spellcheck="false"
-                  placeholder="Leave empty unless the service sets server.api_token"
-                  data-testid="ingestor-api-token"
-                />
-                <BaseButton variant="secondary" @click="showIngestorToken = !showIngestorToken">
-                  {{ showIngestorToken ? 'Hide' : 'Show' }}
-                </BaseButton>
-              </div>
-              <p class="field-hint">
-                Needed once the service has a token (<code>PlayoutTranscode gen-token</code>); without it every call but
-                the health check is refused. Sent as an <code>X-Api-Token</code> header and never written to logs.
-              </p>
-            </div>
+            <SecretField
+              v-model="keyDrafts.ingestorApiToken"
+              secret="ingestorApiToken"
+              label="API token"
+              placeholder="Leave empty unless the service sets server.api_token"
+              without-it="The transcoder refuses every call without its token, if it has one."
+            >
+              Needed once the service has a token (<code>PlayoutTranscode gen-token</code>); without it every call but
+              the health check is refused. Kept in Windows Credential Manager, never in a file.
+            </SecretField>
           </section>
 
           <section class="settings-section" data-testid="media-root-settings">
@@ -1515,29 +1510,16 @@ const openTemplateDir = async () => {
               artwork for the station ID, the rating badge, the warning glyphs and the tag icons.
             </p>
 
-            <div class="field">
-              <label class="field-label" for="ai-api-key">API key</label>
-              <div class="input-with-button">
-                <input
-                  id="ai-api-key"
-                  v-model.trim="localState.aiApiKey"
-                  class="input"
-                  :type="showAiApiKey ? 'text' : 'password'"
-                  autocomplete="off"
-                  spellcheck="false"
-                  placeholder="sk-ant-…"
-                  data-testid="ai-api-key"
-                />
-                <BaseButton variant="secondary" @click="showAiApiKey = !showAiApiKey">
-                  {{ showAiApiKey ? 'Hide' : 'Show' }}
-                </BaseButton>
-              </div>
-              <p class="field-hint">
-                Used only by PlayOut's studio bridge, which makes the call. It is never written into the advisory
-                template — that file is copied to the CasparCG machine and cached by browsers — and never into a log
-                line or an exported preset. Leave it empty to turn the AI designer off.
-              </p>
-            </div>
+            <SecretField
+              v-model="keyDrafts.aiApiKey"
+              secret="aiApiKey"
+              label="API key"
+              placeholder="sk-ant-…"
+              without-it="The AI designer in CG Studio is off without its key."
+            >
+              Used only by PlayOut's studio bridge, which makes the call. Kept in Windows Credential Manager: never in
+              a file, in the advisory template, or in an exported preset. Without it the AI designer is off.
+            </SecretField>
 
             <div class="field-row">
               <div class="field">

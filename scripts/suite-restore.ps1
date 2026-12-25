@@ -5,7 +5,8 @@
 .DESCRIPTION
   Checks every file of the copy first, then moves the present data aside as
   *.before-restore-<time> and writes the old data in its place. Nothing is deleted. If a step
-  fails, everything goes back as it was. API keys and tokens already on this PC are kept.
+  fails, everything goes back as it was. API keys and tokens already on this PC are kept. When the
+  copy is of Aether 3.x, it says which keys to type again there.
   Close Aether and CasparCG, and stop the transcoder, before you run it.
 .EXAMPLE
   .\suite-restore.ps1 -Backup C:\AetherBaseline\baseline-2026-12\data\suite-20261224-230000 -Plan
@@ -101,7 +102,16 @@ try {
         Move-Aside $paths.aetherRoaming
         Copy-Tree (Join-Path $Backup 'aether\roaming') $paths.aetherRoaming -ExcludeNames 'runtime_config.json'
         $src = Join-Path $Backup 'aether\roaming\runtime_config.json'
-        if (Test-Path -LiteralPath $src) { Write-Utf8 $rc (Restore-Secrets (Read-Utf8 $src)) }
+        $text = if (Test-Path -LiteralPath $src) { Restore-Secrets (Read-Utf8 $src) } else { '{}' }
+        # A copy of Aether 4 has no place for a key that 3.x kept in its files. Put it there: Aether 4
+        # moves it to Credential Manager at its next start.
+        foreach ($k in $SecretJsonKeys) {
+            if (-not $keep[$k] -or $text -match (Get-JsonSecretPattern $k)) { continue }
+            $comma = if ($text -match '^\s*\{\s*\}\s*$') { '' } else { ',' }
+            $at = $text.IndexOf('{') + 1
+            $text = $text.Insert($at, ' "' + $k + '": "' + $keep[$k] + '"' + $comma)
+        }
+        if ($text -ne '{}') { Write-Utf8 $rc $text }
 
         # The whole WebView folder goes aside: a newer Aether or WebView2 may have changed the rest of it.
         Move-Aside (Join-Path $paths.aetherLocal 'EBWebView')
@@ -111,7 +121,17 @@ try {
         [Aether.WebViewStorage]::Write($paths.webStorage, $AetherOrigin, $items)
         $check = [Aether.WebViewStorage]::Read($paths.webStorage, $AetherOrigin)
         foreach ($k in $items.Keys) { if ($check[$k] -cne $items[$k]) { throw "Aether's '$k' did not come back intact." } }
-        foreach ($k in $SecretJsonKeys) { if (-not $keep[$k] -and (@($manifest.removedSecrets) -match "^$k ").Count) { Write-Warning "Type this key again in Aether's Settings: $k" } }
+
+        # Credential Manager is not touched, so Aether 4 still has its keys. Aether 3.x looks only in
+        # the files, and a copy it made has no "modules" in its settings.
+        $copyIsOf3 = (Test-Path -LiteralPath $src) -and (Read-Utf8 $src) -notmatch '"modules"\s*:'
+        $retype = @()
+        foreach ($k in $SecretJsonKeys) {
+            if ($keep[$k]) { continue }
+            if (Test-SavedKey $paths.aetherIdentifier $k) { if ($copyIsOf3) { $retype += $k } }
+            elseif ((@($manifest.removedSecrets) -match "^$k ").Count) { Write-Warning "Type this key again in Aether's Settings: $k" }
+        }
+        if ($retype.Count) { Write-Warning "This copy is of Aether 3.x, which cannot read Windows Credential Manager. If you go back to 3.x, type these again in its Settings: $($retype -join ', '). Aether 4 finds them by itself." }
     }
     if ($do -contains 'caspar') {
         Move-Aside $paths.casparConfig

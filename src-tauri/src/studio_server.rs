@@ -363,7 +363,7 @@ async fn handle_connection<R: Runtime>(mut stream: tokio::net::TcpStream, app: A
         // copied to the CasparCG host and cached by browsers, so an API key
         // placed in it would be readable by anyone who can reach that machine.
         ("GET", "/api/ai/status") => {
-            let key = crate::runtime_settings::get_ai_api_key(&app);
+            let key = crate::secrets::get(&app, crate::secrets::Secret::AiApiKey);
             let (provider, model, effort, cap) = crate::runtime_settings::get_ai_config(&app);
             // AiStatus has no field for the key by construction, so this
             // cannot leak it by being extended later.
@@ -397,7 +397,7 @@ async fn handle_connection<R: Runtime>(mut stream: tokio::net::TcpStream, app: A
                 }
             };
 
-            let key = crate::runtime_settings::get_ai_api_key(&app);
+            let key = crate::secrets::get(&app, crate::secrets::Secret::AiApiKey);
             if key.is_empty() {
                 send_json_response(
                     &mut stream,

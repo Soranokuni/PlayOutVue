@@ -155,8 +155,12 @@ API key (empty = off), model, effort and a monthly cap in dollars. Once the mont
 more is generated until the cap is raised or the month changes. Calls go from the Aether backend
 to `https://api.anthropic.com`; the key never reaches CasparCG or the browser.
 
-> The API key and the PlayoutTranscode token are stored in plain text in `runtime_config.json` and in the
-> WebView storage of the Windows user. Protect the user profile accordingly.
+> The API key and the PlayoutTranscode token are kept in **Windows Credential Manager** of the Windows user
+> (`com.playout.client/aiApiKey`, `com.playout.client/ingestorApiToken`), not in Aether's files. Settings shows
+> only whether a key is saved. An upgrade from 3.x moves them at the first start. If Windows refuses, Aether says
+> so, keeps the old copy and tries again at the next start.
+> The old copy can stay readable in the WebView2 files (`EBWebView\Default\Local Storage\leveldb`) until WebView2
+> cleans them up by itself, so **change the token and the API key after the upgrade**. New ones never go to a file.
 
 ---
 
@@ -212,8 +216,11 @@ AMCP verbs; `KILL`, `RESTART` and similar are blocked.
 | Written into the media root | `__sota_caspar\` (aliases for non-ASCII paths), `.playout_media_index.json`, `playout\emergency.png` |
 | CasparCG config backups | `casparcg.<unixsecs>.config.bak`, `casparcg.config.bak-YYYYMMDD-HHMMSS` |
 
-**Backup**: save each playlist to a `.plx` file and copy `%APPDATA%\com.playout.client\` together with the
-CasparCG config. Rundowns live in WebView storage, so also export them before reinstalling Windows or changing user.
+**Backup**: close Aether and run `scripts\suite-backup.ps1 -Destination <folder>`. It copies the settings, the
+rundowns, the databases, the CasparCG config and the templates, without the API key and the token.
+`suite-restore.ps1` puts them back; with `-Plan` it only shows what it would do. Do not copy
+`%APPDATA%\com.playout.client\` by hand: the folder of a 3.x version holds the two keys in plain text.
+On another PC, or for another Windows user, type the two keys again.
 
 ---
 
@@ -259,3 +266,5 @@ After any engine, config or Aether change, run the test in
 - A file outside the media folders still plays on air, but has no preview.
 - The rating and its explanation come only from the row. A fixed text or badge in a CG Studio design is for its preview.
 - The monthly AI cap now stops new generations.
+- The two keys move to Windows Credential Manager. **Change both after the upgrade** (see section 5): the old ones can
+  stay in the WebView2 files for a while. After a return to 3.x, type them again.
