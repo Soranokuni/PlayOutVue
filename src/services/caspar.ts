@@ -1048,8 +1048,10 @@ async function attachForkOnair(tag: string, actions: OnairAction[]) {
 async function forkTake(
     item: PlayoutItem,
     resumeSeekMs: number,
-    isStale: () => boolean
+    isStale: () => boolean,
+    hold: TakeHold,
 ): Promise<ForkClipRecord | null> {
+    holdQueue(hold, TAKE_HOLDS_QUEUE_MS);
     fenceForkNaturalCuts();
     const clip = await prepareForkClip(hydratePlayoutItem(item), 'take', resumeSeekMs);
     // Before the queue is touched. When the row needs it again, it does not wait a second time.
@@ -1063,6 +1065,8 @@ async function forkTake(
     await settleGraphicsMode();
     if (isStale()) return null;
 
+    // Each command from here to `PLAY` has a time limit of its own.
+    holdQueue(hold, null);
     fenceForkNaturalCuts();
     // A take that this one replaces may never reach its first frame, and so not load its pages.
     forkPendingTakeTag = null;
@@ -1093,29 +1097,52 @@ async function forkTake(
 
 const describeForkItem = (item: PlayoutItem) => item.filename || item.id;
 
-/** The newest take that is being prepared. Until `PLAY` the queue is its own: a sync that took one
- *  of the row on air for the clip before it would put its own rows in the place of the take. One
- *  that hangs holds nothing back any more when another take comes. */
-let forkTakeInWork: object | null = null;
+/** The newest take on its way to `PLAY`, by its `playToken`. Until then the queue is its own: a
+ *  sync that took one of the row on air for the clip before it would put its own rows in the place
+ *  of the take. One whose file hangs lets the queue go after a while, until it talks to the engine. */
+interface TakeHold { token: number; isOver: boolean; timer?: ReturnType<typeof setTimeout> }
+let forkTakeInWork: TakeHold | null = null;
+/** Longer than a take waits for its artwork. */
+const TAKE_HOLDS_QUEUE_MS = 3_000;
 let isSyncHeldBack = false;
-async function whileTaking<T>(take: () => Promise<T>): Promise<T> {
-    const mine = forkTakeInWork = {};
+function holdsBackSync(): boolean {
+    if (!forkTakeInWork || forkTakeInWork.isOver || forkTakeInWork.token !== playToken) return false;
+    isSyncHeldBack = true;
+    return true;
+}
+function runHeldSync() {
+    if (!isSyncHeldBack) return;
+    isSyncHeldBack = false;
+    scheduleForkSync();
+}
+function holdQueue(hold: TakeHold, limitMs: number | null) {
+    clearTimeout(hold.timer);
+    hold.isOver = false;
+    if (limitMs === null) return;
+    hold.timer = setTimeout(() => {
+        hold.isOver = true;
+        runHeldSync();
+    }, limitMs);
+}
+async function whileTaking<T>(token: number, take: (hold: TakeHold) => Promise<T>): Promise<T> {
+    const mine: TakeHold = forkTakeInWork = { token, isOver: false };
     try {
-        return await take();
+        return await take(mine);
     } finally {
+        clearTimeout(mine.timer);
         if (forkTakeInWork === mine) {
             forkTakeInWork = null;
-            if (isSyncHeldBack) scheduleForkSync();
+            runHeldSync();
         }
     }
 }
 
 /** forkTake with dispatchPlayWithRetry's policy for transient failures. */
-async function forkTakeWithRetry(item: PlayoutItem, resumeSeekMs: number, isStale: () => boolean) {
+async function forkTakeWithRetry(item: PlayoutItem, resumeSeekMs: number, isStale: () => boolean, hold: TakeHold) {
     let lastError: unknown;
     for (let attempt = 1; attempt <= DISPATCH_RETRY_ATTEMPTS; attempt++) {
         try {
-            return await forkTake(item, resumeSeekMs, isStale);
+            return await forkTake(item, resumeSeekMs, isStale, hold);
         } catch (error) {
             lastError = error;
             if (isHardDispatchError(error) || attempt === DISPATCH_RETRY_ATTEMPTS || isStale()) throw error;
@@ -1158,14 +1185,13 @@ function scheduleForkSync(): void {
 }
 
 async function runForkSync(): Promise<void> {
-    isSyncHeldBack = forkTakeInWork !== null;
-    if (isSyncHeldBack) return;
+    if (holdsBackSync()) return;
     if (!isForkMode() || !isCasparPlaying.value || !currentKey || !forkForegroundTag) return;
     // A live row or a take not sent yet: nothing to queue behind.
     if (tagBase(forkForegroundTag) !== currentKey) return;
     const onAirTag = forkForegroundTag;
     const token = playToken;
-    const isStale = () => token !== playToken || forkForegroundTag !== onAirTag || !isForkMode();
+    const isStale = () => token !== playToken || forkForegroundTag !== onAirTag || !isForkMode() || holdsBackSync();
     const style = await forkStyleKeySoon();
     if (isStale()) return;
 
@@ -4118,7 +4144,7 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
             // The clock, the progress bar and the checkpoint start on the
             // take's `onair` event; the queue behind it fills at once
             // (`EXPECT` counts a starting take as the foreground).
-            const record = await whileTaking(() => forkTakeWithRetry(item, resumeSeekMs, () => token !== playToken));
+            const record = await whileTaking(token, (hold) => forkTakeWithRetry(item, resumeSeekMs, () => token !== playToken, hold));
             if (!record || token !== playToken) return;
             isCasparPlaying.value = true;
             consecutiveSkips = 0;
@@ -4618,7 +4644,7 @@ export async function playItemWithIntent(
             const isStale = () => requestToken !== playToken
                 || intent.playGeneration !== playbackCoordinator.playGeneration
                 || intent.takeId !== playbackCoordinator.activeIntent?.takeId;
-            const record = await whileTaking(() => forkTake(item, 0, isStale));
+            const record = await whileTaking(requestToken, (hold) => forkTake(item, 0, isStale, hold));
             if (!record || isStale()) return false;
             const forkConfirmed = playbackCoordinator.confirmTake(
                 intent.takeId,

@@ -48,6 +48,9 @@ const engine = {
     failRead: '',
     /** The drive of this file does not answer. */
     hangFile: '',
+    /** How long each call takes. */
+    delay: 0,
+    slowCall: {} as Record<string, number>,
     /** Commands that the engine refuses for as long as this is set. */
     refuse: null as null | RegExp,
     bootInfo: null as any,
@@ -276,6 +279,9 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (cmd: string, args?
     if (cmd === 'caspar_graphics_templates' && engine.hang) await engine.hang;
     if (cmd === 'read_svg_file') await engine.disk;
     if (cmd === 'prepare_caspar_media_path' && engine.hangFile === args.path) await new Promise(() => {});
+    if (engine.delay) await new Promise((done) => setTimeout(done, engine.delay));
+    const slow = engine.slowCall[`${cmd} ${args?.path ?? ''}`.trim()];
+    if (slow) await new Promise((done) => setTimeout(done, slow));
     if (cmd === 'graphics_logo_image') await engine.picture;
     const answer = fakeInvoke(cmd, args);
     if (cmd === 'read_svg_file' && engine.slowRead[args.path]) await new Promise((done) => setTimeout(done, engine.slowRead[args.path]));
@@ -346,7 +352,7 @@ beforeEach(async () => {
     setActivePinia(createPinia());
     vi.spyOn(console, 'info').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    Object.assign(engine, { refuse: null, noPicture: false, noSvg: false, slowRead: {}, failRead: '', hangFile: '',
+    Object.assign(engine, { refuse: null, noPicture: false, noSvg: false, slowRead: {}, failRead: '', hangFile: '', delay: 0, slowCall: {},
         mode: 'fork', files: 'new', layers: new Map(), foreground: '', waiting: [], lines: new Map(), log: [], screens: [], fail: [], slow: false, missed: [], down: false, hang: null, disk: null, picture: null, late: null, hook: null, bootInfo: null, checkpoint: null, bar: [], seen: 0,
     });
 });
@@ -2036,6 +2042,109 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         const orders = sent().filter((line) => /^(QUEUE CLEAR|QUEUE 1-10|LOADBG|PLAY)/.test(line)).map((line) => line.split(' ')[0]);
         expect(orders.slice(0, 3)).toEqual(['QUEUE', 'LOADBG', 'PLAY']);
         expect(engine.waiting.map((tag) => tag.split(':')[0])).toEqual(['b', 'c']);
+    });
+
+    it.each([0, 3, 6, 12, 20])('nor by one that was asked for just before, and waits for the same file (after %i ms)', async (after) => {
+        const again = await onAir('new', 'path');
+        engine.slowRead = { 'second.svg': 100 };
+        engine.delay = 8;
+        again();
+        void aether.casparPlayoutService.play(store.playlists[0].items, 0);
+        await pass(after);
+        aether.forkGraphicsChanged();
+        await pass(1500);
+        expect(engine.foreground).toMatch(/^a:t/);
+        expect(engine.waiting.map((tag) => tag.split(':')[0])).toEqual(['b', 'c']);
+    });
+
+    it('a take whose file hangs does not keep the queue of the row that a reconnect finds', async () => {
+        await onAir('new', 'path');
+        engine.hangFile = 'D:/media/a.mp4';
+        void aether.casparPlayoutService.play(store.playlists[0].items, 0);
+        await pass(1000);
+        aether.isCasparConnected.value = false;
+        engine.down = true;
+        await pass(3000);
+        engine.down = false;
+        engine.hangFile = '';
+        void aether.casparPlayoutService.connect();
+        await pass(8000);
+        const [a, b, , d] = store.playlists[0].items;
+        store.playlists[0].items = [a, d, b];
+        void aether.casparPlayoutService.refreshQueue!(store.playlists[0].items);
+        await pass(3000);
+        expect(engine.foreground).toMatch(/^a/);
+        expect(engine.waiting.map((tag) => tag.split(':')[0])).toEqual(['d', 'b']);
+    });
+
+    it('a take of the row on air that hangs does not leave a row in the queue that was taken out', async () => {
+        await onAir('new', 'path');
+        engine.hangFile = 'D:/media/a.mp4';
+        void aether.casparPlayoutService.play(store.playlists[0].items, 0);
+        await pass(500);
+        const [a, , c, d] = store.playlists[0].items;
+        store.playlists[0].items = [a, c, d];
+        void aether.casparPlayoutService.refreshQueue!(store.playlists[0].items);
+        await pass(5000);
+        expect(engine.waiting.map((tag) => tag.split(':')[0])).toEqual(['c', 'd']);
+    });
+
+    it.each([
+        ['the preparation', 'prepare_caspar_media_path D:/media/a.mp4', [2800, 2900, 2940, 2950, 2960, 2970, 2980, 2990, 3000, 3020, 3100]],
+        ['what follows its LOADBG', 'caspar_fork_onair', [2500, 3500, 8000]],
+    ])('a slow take of the row on air goes out after an edit, also when %s takes about as long as the hold', async (_, call, times) => {
+        for (const ms of times) {
+            await onAir('new', 'path');
+            engine.delay = 8;
+            engine.slowCall = { [call]: ms };
+            void aether.casparPlayoutService.play(store.playlists[0].items, 0);
+            await pass(500);
+            aether.forkGraphicsChanged();
+            await pass(ms + 100);
+            engine.slowCall = {};
+            await pass(3000);
+            expect(engine.foreground, `${ms}`).toMatch(/^a:t/);
+            aether.isCasparConnected.value = false;
+            Object.assign(engine, { delay: 0, foreground: '', waiting: [] });
+        }
+    });
+
+    it('a take that hangs does not hold back the queue of the row that came by itself', async () => {
+        await onAir('new', 'path');
+        engine.hangFile = 'D:/media/a.mp4';
+        void aether.casparPlayoutService.play(store.playlists[0].items, 0);
+        await pass(500);
+        cut().tell();
+        await pass(1500);
+        expect(engine.foreground).toMatch(/^b/);
+        expect(engine.waiting.map((tag) => tag.split(':')[0])).toEqual(['c', 'd']);
+    });
+
+    it.each([20, 40, 60, 80, 100])('a take while Aether connects, with a logo that was never read, goes out (after %i ms)', async (after) => {
+        await onAir('old', 'path');
+        aether.isCasparConnected.value = false;
+        await start({ connect: false });
+        settings.updateSettings({ cgAdvisoryConfig: { ...settings.cgAdvisoryConfig, customLogoSvgPath: 'first.svg' } });
+        engine.slowRead = { 'first.svg': 800 };
+        engine.delay = 10;
+        void aether.casparPlayoutService.connect();
+        await pass(after);
+        void aether.casparPlayoutService.play(show(), 2);
+        await pass(6000);
+        expect(engine.foreground).toMatch(/^c/);
+    });
+
+    it('a new badge that is slow holds a take for 300 ms, not longer', async () => {
+        await onAir('new', 'path');
+        settings.updateSettings({ cgAdvisoryConfig: { ...settings.cgAdvisoryConfig, customRatingSvgPaths: { '16': 'k.svg' } } });
+        engine.slowRead = { 'k.svg': 1500 };
+        const from = Date.now();
+        let out = -1;
+        engine.hook = { at: /^PLAY 1-10$/, run: () => { out = Date.now() - from; } };
+        void aether.casparPlayoutService.play(store.playlists[0].items, 1);
+        await pass(2000);
+        expect(out).toBeGreaterThanOrEqual(0);
+        expect(out).toBeLessThanOrEqual(350);
     });
 
     it('a take whose file hangs does not hold back the queue of the next take', async () => {
