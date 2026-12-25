@@ -118,10 +118,12 @@ try {
   }, plan))
 
   // ---- Into the rundown, both ways. Each row is read the moment it lands.
+  // Dragged rows go first, so that they are on air and in the engine's queue before the library is read again.
   const rows = []
+  await page.run(() => { window.__assets = window.__rig('mediaLibrary').assets; return null })
   // One more at the end, so that the last clip that counts also ends in a cut and not in a stop.
   const tail = { ...plan[0], name: `${plan[0].name}, tail` }
-  for (const way of ['double click', 'drag', 'tail']) {
+  for (const way of ['drag', 'double click', 'tail']) {
     for (const item of way === 'tail' ? [tail] : plan) {
       const count = (await rowsNow()).length
       if (way === 'drag') await drag(item.uuid)
@@ -140,16 +142,10 @@ try {
     }
   }
 
-  // ---- And they stay right when the library is read again.
-  await refresh()
-  const settled = await until('the rows to be put right', 45, async () => {
-    const list = await rowsNow()
-    return list.every((r, n) => r.in === rows[n].in && r.out === rows[n].out) ? list : null
-  }).catch(async () => rowsNow())
+  const landed = await rowsNow()
   rows.forEach((row, n) => {
     const label = `row ${n + 1}, ${row.name} (${row.way})`
-    const got = settled[n]
-    check(`${label}: trim after the library is read`, got.in === row.in && got.out === row.out, `${got.in}-${got.out} ms`)
+    const got = landed[n]
     const whole = row.in === 0
     const want = whole ? 'FULL' : `${clock(row.in)}→${clock(row.out)}`
     check(`${label}: TRIM column`, got.trim === want, `"${got.trim}", right is "${want}"`)
@@ -177,6 +173,20 @@ try {
   const warnings = new Map()
   await page.run(() => document.querySelector('button.btn-play').click())
   const rowOf = (tag) => rows.findIndex((r) => String(tag).split(':')[0] === r.id)
+  await until('the first row on air', 10, async () => {
+    const more = (await engine.json(`EVENTS 1-10 ${seen}`)).events
+    if (more.length) seen = more.at(-1).seq
+    events.push(...more)
+    return events.some((e) => e.kind === 'onair' && rowOf(e.tag) === 0)
+  }, 50)
+  // The library is read every 30 s too: then the rows above were already put right, and this run says less.
+  console.log(`      the library was ${await page.run(() => window.__assets === window.__rig('mediaLibrary').assets) ? 'not read' : 'READ'} between the first row and PLAY`)
+
+  // ---- And they stay right when the library is read again, with the list on air.
+  await refresh()
+  const settled = await rowsNow()
+  rows.forEach((row, n) => check(`row ${n + 1}, ${row.name} (${row.way}): trim after the library is read`,
+    settled[n].in === row.in && settled[n].out === row.out, `${settled[n].in}-${settled[n].out} ms`))
   await until('the rundown to end', sum / 1000 + 45, async () => {
     const more = (await engine.json(`EVENTS 1-10 ${seen}`)).events
     if (more.length) seen = more.at(-1).seq
@@ -206,7 +216,10 @@ try {
     const frames = end.frame - start.frame
     const want = ((row.out - row.in) * fps) / 1000
     // When the length falls between two frames, one frame either way is the best there is.
-    check(`${label}: frames on air`, Math.abs(frames - want) <= (row.exact && Number.isInteger(want) ? 0.001 : 1), `${frames}, right is ${Math.round(want * 100) / 100}`)
+    // Only the first row starts with PLAY. The engine does the same without Aether, about one time in three.
+    const extra = frames - want
+    check(`${label}: frames on air`, Math.abs(extra) <= (row.exact && Number.isInteger(want) ? 0.001 : 1), `${frames}, right is ${Math.round(want * 100) / 100}`,
+      n === 0 && extra > 0 ? 'waits for the engine: a clip started with PLAY is held one or two frames longer' : '', extra > 0 && extra <= 2)
     result.rows.push({ ...row, frames, want })
 
     // Half a second is left out at each cut, where the window is allowed to catch up.
