@@ -132,6 +132,13 @@ describe('CG advisory: SVG asset validation', () => {
         expect(result.reasons.join(' ')).toContain('viewBox');
     });
 
+    it('asks for a number that can be written, not one that is drawn as a shape', () => {
+        const badge = (numeral: string) => '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 52 52"><mask id="badge-stencil-mask">'
+            + `${numeral}</mask><rect width="52" height="52" mask="url(#badge-stencil-mask)"/></svg>`;
+        expect(h.validateAiAsset(badge('<text id="stencil-text">16</text>'), 'badge', 'badge').ok).toBe(true);
+        expect(h.validateAiAsset(badge('<path id="stencil-text" d="M0 0h4"/>'), 'badge', 'badge').ok).toBe(false);
+    });
+
     it('enforces the filter budget CasparCG needs', () => {
         const filters = (n: number) =>
             Array.from({ length: n }, (_, i) => `<filter id="f${i}"><feOffset dx="1"/></filter>`).join('');

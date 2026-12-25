@@ -383,6 +383,8 @@ describe('CG advisory: on-air runtime', () => {
             ['<tspan x="26">1<tspan>6</tspan></tspan>', 'tspan'],
             ['<tspan font-size="9"> </tspan><tspan x="26">16</tspan><tspan>+</tspan>', 'tspan'],
             ['\n<tspan x="26">1</tspan>\n<tspan>6</tspan>\n', 'tspan'],
+            ['<!-- 16 in black --><tspan x="26">16</tspan>', 'tspan'],
+            ['<tspan font-weight="800"><tspan x="26">16</tspan></tspan>', 'tspan'],
             ['', 'text'],
         ])('leaves nothing of the number it was drawn with: %s', (inside, holder) => {
             const badge = drawnFor('').replaceAll('></text>', `>${inside}</text>`);
@@ -390,7 +392,7 @@ describe('CG advisory: on-air runtime', () => {
             const texts = [...drawn()!.querySelectorAll('text')];
             expect(texts.map((t) => t.textContent)).toEqual(inside ? ['12', '12'] : ['12', '']);
             expect(texts[0]!.innerHTML.includes('<tspan')).toBe(holder === 'tspan');
-            if (holder === 'tspan') expect(texts[0]!.querySelector('tspan')!.getAttribute('x')).toBe('26');
+            if (holder === 'tspan') expect(texts[0]!.querySelector('tspan[x="26"]')!.textContent).toBe('12');
         });
 
         it("gives the station's own drawing its own mask", () => {
@@ -404,6 +406,31 @@ describe('CG advisory: on-air runtime', () => {
             expect(builtInShown()).toBe(false);
             update({ ...row('12', {}), customLogos: {} });
             expect(builtInShown()).toBe(true);
+        });
+
+        it.each(['fill:url(#warm)', "fill:url('#warm')", 'fill:url("#warm")'])("leaves the station's own drawing as it was exported: %s", (rule) => {
+            const exported = (id: string) => '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 52 52"><defs>'
+                + `<style>.cls-1{${rule.replace('warm', id)}}#${id}{color:#fade00}</style><linearGradient id="${id}"/></defs>`
+                + `<rect class="cls-1" style="${rule.replace('warm', id).replaceAll('"', '&quot;')}"/><text>12</text></svg>`;
+            const shown = (id: string) => {
+                update({ ...row('12', {}), customLogos: { 12: exported(id) } });
+                const station = document.querySelector('[data-custom-rating-svg]')!;
+                const now = station.querySelector('linearGradient')!.id;
+                expect(document.querySelectorAll(`#${now}`)).toHaveLength(1);
+                expect(station.querySelector('style')!.textContent).toBe(`.cls-1{${rule.replace('warm', now)}}#${now}{color:#fade00}`);
+                expect(station.querySelector('rect')!.getAttribute('style')).toBe(rule.replace('warm', now));
+                update({ ...row('12', {}), customLogos: {} });
+                return now;
+            };
+            expect(shown('warm')).toBe('warm');
+            expect(shown('badge-stencil-mask')).not.toBe('badge-stencil-mask');
+        });
+
+        it('shows a badge whatever marks a drawing was copied with', () => {
+            const copied = drawnFor('16').replace('<svg ', '<svg data-custom-rating-svg="" data-preset-asset="a1" ');
+            update(row('12', { assets: { badgeSvg: copied } }));
+            expect((drawn() as SVGElement).style.display).not.toBe('none');
+            expect(drawn()!.textContent).toContain('12');
         });
 
         it('shows one badge: that of the station for the rating, else that of the preset, else the built-in', () => {
