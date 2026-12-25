@@ -168,7 +168,7 @@ describe('SettingsModal confirmation safety & CasparConfigModal mapping', () => 
     await flushPromises();
 
     expect(ask).toHaveBeenCalledTimes(1);
-    expect(casparProcess.stopCasparServer).toHaveBeenCalledWith(true);
+    expect(casparProcess.stopCasparServer).toHaveBeenCalledWith(false);
     wrapper.unmount();
   });
 

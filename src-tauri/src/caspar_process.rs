@@ -1266,7 +1266,9 @@ impl CasparProcessSupervisor {
         app: &AppHandle<R>,
         settings: &RuntimeSettings,
     ) -> Result<(), String> {
-        self.stop(app, settings, true).await?;
+        // EXIT first, as with Stop; an engine that does not answer is ended
+        // after GRACEFUL_STOP_TIMEOUT.
+        self.stop(app, settings, false).await?;
         tokio::time::sleep(Duration::from_millis(1000)).await;
         self.crash_history.lock().clear();
         self.start(app, settings).await
