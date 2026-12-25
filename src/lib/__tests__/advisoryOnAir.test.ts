@@ -377,6 +377,35 @@ describe('CG advisory: on-air runtime', () => {
             expect(texts[0]!.querySelector('tspan')!.getAttribute('font-size')).toBe('26');
         });
 
+        it.each([
+            ['16<tspan font-size="14" dy="-8">+</tspan>', 'text'],
+            ['1<tspan>6</tspan>', 'text'],
+            ['<tspan x="26">1<tspan>6</tspan></tspan>', 'tspan'],
+            ['<tspan font-size="9"> </tspan><tspan x="26">16</tspan><tspan>+</tspan>', 'tspan'],
+            ['\n<tspan x="26">1</tspan>\n<tspan>6</tspan>\n', 'tspan'],
+            ['', 'text'],
+        ])('leaves nothing of the number it was drawn with: %s', (inside, holder) => {
+            const badge = drawnFor('').replaceAll('></text>', `>${inside}</text>`);
+            update(row('12', { assets: { badgeSvg: badge } }));
+            const texts = [...drawn()!.querySelectorAll('text')];
+            expect(texts.map((t) => t.textContent)).toEqual(inside ? ['12', '12'] : ['12', '']);
+            expect(texts[0]!.innerHTML.includes('<tspan')).toBe(holder === 'tspan');
+            if (holder === 'tspan') expect(texts[0]!.querySelector('tspan')!.getAttribute('x')).toBe('26');
+        });
+
+        it("gives the station's own drawing its own mask", () => {
+            const copied = drawnFor('12').replace('<svg ', '<svg data-preset-asset="a1" ');
+            update({ ...row('12', {}), customLogos: { 12: copied } });
+            const station = document.querySelector('[data-custom-rating-svg]') as SVGElement;
+            const mask = station.querySelector('mask')!.id;
+            expect(document.querySelectorAll(`#${mask}`)).toHaveLength(1);
+            expect(station.querySelector('rect[mask]')!.getAttribute('mask')).toBe(`url(#${mask})`);
+            expect(station.style.display).not.toBe('none');
+            expect(builtInShown()).toBe(false);
+            update({ ...row('12', {}), customLogos: {} });
+            expect(builtInShown()).toBe(true);
+        });
+
         it('shows one badge: that of the station for the rating, else that of the preset, else the built-in', () => {
             const customLogos = { 12: drawnFor('12') };
             const shown = () => [...document.querySelectorAll('#rating-badge-container > svg')]
