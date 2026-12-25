@@ -177,6 +177,18 @@ fn the_fonts_are_those_that_the_graphics_pages_have() {
 // --- import -------------------------------------------------------------------
 
 #[test]
+fn a_drawing_with_a_plain_doctype_is_the_same_logo_as_without() {
+    let desk = Desk::new();
+    let drawing = svg("<g/>");
+    let kit = json!({ "logos": [{ "file": "a.svg" }, { "file": "b.svg" }] });
+    let typed = format!(r#"<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">{drawing}"#);
+    desk.import(&desk.kit("kit", &kit, &[("a.svg", typed.as_bytes()), ("b.svg", drawing.as_bytes())])).unwrap();
+    let logos = desk.brand().logos;
+    assert_eq!(logos.len(), 1);
+    assert_eq!(desk.bank.read_asset(&logos[0].asset.sha256).unwrap(), drawing.as_bytes());
+}
+
+#[test]
 fn a_kit_is_imported_whole_and_a_second_time_changes_nothing() {
     let (desk, folder) = with_full_kit();
     let brand = desk.brand();

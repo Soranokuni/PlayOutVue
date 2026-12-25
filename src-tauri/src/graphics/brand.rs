@@ -11,7 +11,8 @@ use super::bank::{
     check_text, holds_secret, now_ms, read_version, write, Bank, BankError, GraphicVersion, MAX_NAME_CHARS, MAX_NOTE_CHARS, MAX_TAG_CHARS,
 };
 use super::upload::{
-    check_picture, is_device, read_file, refusal, refuse, Imported, Refusal, Result, MAX_RASTER_BYTES, MAX_SVG_BYTES, PNG_MIME, SVG_MIME,
+    check_picture, is_device, read_file, refusal, refuse, without_plain_doctype, Imported, Refusal, Result, MAX_RASTER_BYTES, MAX_SVG_BYTES, PNG_MIME,
+    SVG_MIME,
 };
 use super::{bank, run_upload};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -575,6 +576,8 @@ pub(super) fn read_kit(folder: &Path, stop: &AtomicBool) -> Result<ReadKit> {
     for about in entries {
         go_on(stop)?;
         let bytes = read_file(&place.join(&about.file)).map_err(|why| in_file(&about.file, why))?;
+        // As with a logo that comes alone.
+        let bytes = without_plain_doctype(&bytes).into_owned();
         // The same picture under two names is one logo, the first.
         if seen.insert(sha256(&bytes)) {
             logos.push(ReadLogo { about, bytes });
