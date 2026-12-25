@@ -25,6 +25,7 @@ import { isAbsoluteClipPath } from '../lib/fallbackHealth';
 import { applyForkFallbackSettings, engineMode } from '../services/caspar';
 import { describeError, describeErrorMessage } from '../lib/describeError';
 import { showToast } from '../lib/toasts';
+import { appProfile, saveAppProfile, type AppModules, type ProfileId } from '../services/appProfile';
 import BaseModal from './ui/BaseModal.vue';
 import BaseButton from './ui/BaseButton.vue';
 import ModalFooterActions from './ui/ModalFooterActions.vue';
@@ -57,7 +58,7 @@ const settings = useSettingsStore();
 const showCasparConfigurator = ref(false);
 const showDecklinkWizard = ref(false);
 /**
- * UI §4.1: a left rail of seven groups replaces three emoji tabs holding
+ * UI §4.1: a left rail of groups replaces three emoji tabs holding
  * twelve sections. The class stays `settings-tab-btn` because
  * SettingsModalConfirmation.test.ts pins it. The rail and the search index
  * behind "Find a setting…" live in `lib/settingsSearch.ts`.
@@ -248,7 +249,7 @@ async function launchBrowserStudio() {
         // which reads like a bug in the deploy rather than a bug in how the
         // window was opened. Better to say what went wrong here.
         console.error('Failed to open CG Studio via the studio bridge:', e);
-        showToast("Could not open CG Studio. Check that the studio bridge is running, then try again.", "error");
+        showToast('Could not open CG Studio.', 'error', describeErrorMessage(e, ''));
     }
 }
 
@@ -318,6 +319,29 @@ const localState = ref({
     cgAdvisoryConfig: { ...DEFAULT_CG_ADVISORY_CONFIG } as CgAdvisoryTemplateConfig
 });
 
+
+// Settings → Performance. Rust keeps these, not the settings store, so they have a draft of their own.
+const performanceDraft = ref<{ profile: ProfileId; modules: AppModules }>({
+    profile: appProfile.value.profile,
+    modules: { ...appProfile.value.modules },
+});
+const mapPerformance = () => {
+    const { profile, modules } = appProfile.value;
+    performanceDraft.value = { profile, modules: { ...modules } };
+};
+const performanceChanged = computed(() => {
+    const { profile, modules } = appProfile.value;
+    return snapshotOf(performanceDraft.value) !== snapshotOf({ profile, modules: { ...modules } });
+});
+const PROFILES: { value: ProfileId; title: string; description: string }[] = [
+    { value: 'light', title: 'Light', description: 'Everything works, without blur and motion in this window. For a PC with little to spare.' },
+    { value: 'normal', title: 'Normal', description: 'The window as you know it.' },
+    { value: 'full', title: 'Full', description: 'For a strong PC. Today the same as Normal; heavier parts will use it.' },
+];
+const profileOptions = computed(() => PROFILES.map((option) => ({
+    ...option,
+    ...(option.value === appProfile.value.suggested ? { badge: 'Suits this PC' } : {}),
+})));
 
 // MEDIA-FALLBACK-HANDOFF AE-1: Settings → Media → Media root.
 const mediaRootDraft = computed({
@@ -575,6 +599,7 @@ watch(
     (open) => {
         if (open) {
             mapLocalState();
+            mapPerformance();
             savedSnapshot.value = snapshotOf(localState.value);
             connectionProbe.value = { state: 'idle', message: '' };
             void refreshStudioPresetState();
@@ -633,7 +658,7 @@ const savedSnapshot = ref('');
 
 const snapshotOf = (value: unknown) => JSON.stringify(value);
 
-const isDirty = computed(() => snapshotOf(localState.value) !== savedSnapshot.value);
+const isDirty = computed(() => snapshotOf(localState.value) !== savedSnapshot.value || performanceChanged.value);
 
 /* --- Appearance (§5.2: the cards and their swatches come from the registry) - */
 
@@ -791,6 +816,15 @@ const isSaving = ref(false);
 const saveSettings = async () => {
     if (!canSave.value || isSaving.value) return;
     isSaving.value = true;
+    if (performanceChanged.value) {
+        try {
+            await saveAppProfile(performanceDraft.value);
+        } catch (e) {
+            isSaving.value = false;
+            showToast('Nothing was saved.', 'error', describeErrorMessage(e, 'Could not save the profile.'));
+            return;
+        }
+    }
     try {
         const latestPreset = await invoke<any>('get_studio_default_preset');
         if (latestPreset) {
@@ -828,6 +862,7 @@ const discardAndClose = () => {
     // would survive a Cancel.
     revertAppearancePreview();
     mapLocalState();
+    mapPerformance();
     savedSnapshot.value = snapshotOf(localState.value);
     emit('close');
 };
@@ -1589,8 +1624,9 @@ const openTemplateDir = async () => {
               <div class="env-row"><dt>Layer 32 template</dt><dd class="mono">{{ localState.cgExplanationTemplate || 'playout/advisory' }}</dd></div>
               <div class="env-row"><dt>Layer 33 template</dt><dd class="mono">{{ localState.cgCrawlTemplate || 'playout/crawl' }}</dd></div>
             </dl>
+            <p v-if="!appProfile.modules.studio" class="field-hint">CG Studio is off. Turn it on in Performance.</p>
             <div class="server-actions">
-              <BaseButton variant="primary" @click="launchBrowserStudio">Open CG Studio</BaseButton>
+              <BaseButton v-if="appProfile.modules.studio" variant="primary" @click="launchBrowserStudio">Open CG Studio</BaseButton>
               <BaseButton variant="secondary" :loading="isDeployingTemplates" @click="deployTemplatesFromSettings">
                 Deploy templates
               </BaseButton>
@@ -1645,6 +1681,27 @@ const openTemplateDir = async () => {
                 { value: 'lenient', title: 'Lenient', description: 'Flags only faults that would black the output: missing file, unplayable format, zero duration.' }
               ]"
             />
+          </section>
+        </div>
+
+        <!-- =========================================== Performance ==== -->
+        <div v-if="activeSection === 'performance'">
+          <section class="settings-section">
+            <h3 class="section-title">Profile</h3>
+            <p class="section-hint">How much of this PC Aether may use. What goes on air is the same in all three.</p>
+            <RadioCardGroup v-model="performanceDraft.profile" label="Profile" :options="profileOptions" />
+          </section>
+
+          <section class="settings-section">
+            <h3 class="section-title">Optional parts</h3>
+            <label class="check-row">
+              <input v-model="performanceDraft.modules.studio" type="checkbox" />
+              <span>CG Studio</span>
+            </label>
+            <p class="field-hint">
+              Uses nothing until you open it, and then runs until Aether closes. When it is off, graphics that are already
+              deployed still go on air.
+            </p>
           </section>
         </div>
 

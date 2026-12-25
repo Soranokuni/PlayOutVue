@@ -292,7 +292,7 @@ poll_secs = 2
 
     $env:AETHER_PROFILE = $profileName
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$DebugPort"
-    try { [void](Start-Part 'aether' (Resolve-Path -LiteralPath $Aether).Path @() $Root) }
+    try { $aetherProcess = Start-Part 'aether' (Resolve-Path -LiteralPath $Aether).Path @() $Root }
     finally { Remove-Item Env:AETHER_PROFILE, Env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS }
     [void](Wait-Until 'Aether to use the rig profile' 30 { Test-Path -LiteralPath (Join-Path $env:APPDATA "$identifier\runtime_config.json") })
     [void](Wait-Until 'the Aether window' 60 { Test-Port $DebugPort })
@@ -315,7 +315,7 @@ poll_secs = 2
     else {
         Write-Host 'Playing'
         $out = Join-Path $Root ('out\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-        & node (Join-Path $PSScriptRoot 'rig\smoke.mjs') $DebugPort (Join-Path $Root 'library') $out
+        & node (Join-Path $PSScriptRoot 'rig\smoke.mjs') $DebugPort (Join-Path $Root 'library') $out $aetherProcess.Id
         $exit = $LASTEXITCODE
         Write-Host "Pictures and result.json: $out"
     }

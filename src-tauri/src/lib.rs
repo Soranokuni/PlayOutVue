@@ -42,7 +42,7 @@ use diagnostics::{clear_diagnostic_logs, export_diagnostic_logs, get_diagnostic_
 use tauri::Manager;
 use tauri::menu::MenuBuilder;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use runtime_settings::{apply_runtime_settings, RuntimeSettingsState};
+use runtime_settings::{apply_runtime_settings, get_app_profile, set_app_profile, RuntimeSettingsState};
 use scanner::{get_media_probe_status, save_media_trim_profile, scan_media, scan_directory, start_media_probe, warm_media_cache, DbState, MediaProbeState};
 use stream::extract_web_stream;
 use trimmer::{get_media_preview_info, compute_frame_trim, parse_timecode};
@@ -248,6 +248,8 @@ pub fn run() {
             get_media_probe_status,
             save_media_trim_profile,
             apply_runtime_settings,
+            get_app_profile,
+            set_app_profile,
             get_diagnostic_logs,
             clear_diagnostic_logs,
             export_diagnostic_logs,
@@ -352,8 +354,7 @@ pub fn run() {
         .setup(|app| {
             init_background_logger();
             let app_handle = app.handle().clone();
-            spawn_ingestor_heartbeat(app_handle.clone());
-            studio_server::start_studio_server(app_handle);
+            spawn_ingestor_heartbeat(app_handle);
 
             let recovery = app.state::<recovery::RecoveryState>().inner().clone();
             recovery.spawn_writer(app.handle().clone());
