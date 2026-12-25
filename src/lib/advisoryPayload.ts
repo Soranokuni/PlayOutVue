@@ -19,8 +19,10 @@ export interface AdvisorySettings {
 export interface AdvisorySvgs {
     customLogoSvg: string | null;
     customLogos: Record<string, string>;
-    /** `assets/<sha256>.<png|webp>` next to the pages. Only when the file is there. */
+    /** `assets/<sha256>.<png|webp>` next to the pages. */
     customLogoImage?: string;
+    /** The station has a logo that cannot be read now. */
+    keepLogo?: true;
 }
 
 export const NO_ADVISORY_SVGS: AdvisorySvgs = { customLogoSvg: null, customLogos: {} };
@@ -94,6 +96,8 @@ export function buildAdvisoryCgData(item: PlayoutItem, settings: AdvisorySetting
         customLogoSvg: svgs.customLogoSvg || undefined,
         // The name, never the bytes: this travels with every row.
         ...(svgs.customLogoImage ? { customLogoImage: svgs.customLogoImage } : {}),
+        // Without any of the three the station has no logo of its own.
+        ...(svgs.keepLogo ? { customLogoKeep: true } : {}),
         customLogos: Object.keys(svgs.customLogos).length > 0 ? svgs.customLogos : undefined
     };
 }
@@ -114,6 +118,7 @@ export interface LogoCgData {
     styling: AdvisorySettings['cgAdvisoryConfig'];
     customLogoSvg?: string;
     customLogoImage?: string;
+    customLogoKeep?: boolean;
 }
 
 /**
@@ -121,7 +126,7 @@ export interface LogoCgData {
  * badge with its texts (layer 32), told by `logo_layer` to leave the logo out.
  */
 export function splitGraphicsData<T extends LogoCgData>(data: T) {
-    const { customLogoSvg, customLogoImage, ...badge } = data;
+    const { customLogoSvg, customLogoImage, customLogoKeep, ...badge } = data;
     const logo: LogoCgData = {
         on_air: data.on_air,
         playout_mode: data.playout_mode,
@@ -134,8 +139,27 @@ export function splitGraphicsData<T extends LogoCgData>(data: T) {
         styling: data.styling,
         customLogoSvg,
         ...(customLogoImage ? { customLogoImage } : {}),
+        ...(customLogoKeep ? { customLogoKeep } : {}),
     };
     return { logo, badge: { ...badge, logo_layer: LOGO_LAYER } };
+}
+
+/** No payload waits longer than this for the artwork, all of it together. */
+const ARTWORK_WAIT_MS = 2_000;
+/** A file that failed is asked for again after this, by the next payload. */
+const ARTWORK_RETRY_MS = 10_000;
+/** That payload gives it this long: enough for a disk, and no delay worth the name while a share is down. */
+const ARTWORK_RETRY_WAIT_MS = 200;
+
+/** One file that the settings name. */
+interface Artwork {
+    /** What was read last. A failure does not take it away. */
+    markup?: string;
+    isFresh: boolean;
+    hasFailed: boolean;
+    pending: Promise<void> | null;
+    waitUntil: number;
+    retryAt: number;
 }
 
 /**
@@ -143,59 +167,75 @@ export function splitGraphicsData<T extends LogoCgData>(data: T) {
  * disk on every item (one IPC per file per cut); now a path change or
  * `invalidate()` triggers the only re-read.
  *
- * `placeImage` answers when a picture is where CasparCG looks for it, and
- * fails when it cannot be: then no payload names it.
+ * `placeImage` answers when a picture is where CasparCG looks for it.
+ *
+ * A failure is not an answer: it never reads as "no logo", and a later payload
+ * tries again. Until then a picture is named all the same (the page keeps what it
+ * shows when one does not load), and an SVG is the one that was read last from
+ * that path, or `keepLogo` when it was never read.
  */
 export function createAdvisorySvgCache(readSvg: (path: string) => Promise<string>, placeImage: (image: string) => Promise<unknown>) {
     let cachedKey: string | null = null;
-    let cached: Promise<AdvisorySvgs> | null = null;
+    const known = new Map<string, Artwork>();
 
-    async function load(settings: AdvisorySettings): Promise<AdvisorySvgs> {
-        const config = settings.cgAdvisoryConfig;
-        const svgs: AdvisorySvgs = { customLogoSvg: null, customLogos: {} };
-        const logoSvgPath = config?.customLogoSvgPath;
-        if (logoSvgPath) {
-            try {
-                svgs.customLogoSvg = await readSvg(logoSvgPath);
-            } catch (err) {
-                console.warn('[CasparCG] Failed to load custom logo SVG from:', logoSvgPath, err);
-            }
-        }
-        const logoImage = config?.customLogoImage;
-        if (logoImage) {
-            try {
-                await placeImage(logoImage);
-                svgs.customLogoImage = logoImage;
-            } catch (err) {
-                console.warn('[CasparCG] The logo picture is not in the template folder:', logoImage, err);
-            }
-        }
-        const ratingSvgPaths = config?.customRatingSvgPaths;
-        if (ratingSvgPaths && typeof ratingSvgPaths === 'object') {
-            for (const [key, p] of Object.entries(ratingSvgPaths)) {
-                if (!p) continue;
-                try {
-                    svgs.customLogos[key.toUpperCase()] = await readSvg(p);
-                } catch (err) {
-                    console.warn(`[CasparCG] Failed to load custom rating SVG for ${key} from:`, p, err);
-                }
-            }
-        }
-        return svgs;
+    /** Asks for the file if that is due. */
+    function ask(name: string, read: () => Promise<string | undefined>): Artwork {
+        let art = known.get(name);
+        if (!art) known.set(name, art = { isFresh: false, hasFailed: false, pending: null, waitUntil: 0, retryAt: 0 });
+        const now = Date.now();
+        if (art.isFresh || art.pending || now < art.retryAt) return art;
+        const file = art;
+        file.waitUntil = now + (file.hasFailed ? ARTWORK_RETRY_WAIT_MS : ARTWORK_WAIT_MS);
+        const pending: Promise<void> = read().then((markup) => {
+            if (file.pending !== pending) return;
+            Object.assign(file, { markup, isFresh: true, hasFailed: false, pending: null });
+        }, (err) => {
+            if (file.pending !== pending) return;
+            Object.assign(file, { hasFailed: true, pending: null, retryAt: Date.now() + ARTWORK_RETRY_MS });
+            console.warn('[CasparCG] This artwork is not available now:', name, err);
+        });
+        file.pending = pending;
+        return file;
+    }
+
+    async function settle(files: Artwork[]): Promise<void> {
+        const now = Date.now();
+        await Promise.all(files.map(async ({ pending, waitUntil }) => {
+            if (!pending || waitUntil <= now) return;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            await Promise.race([pending, new Promise<void>((resolve) => { timer = setTimeout(resolve, waitUntil - now); })]);
+            clearTimeout(timer);
+        }));
     }
 
     return {
-        get(settings: AdvisorySettings): Promise<AdvisorySvgs> {
+        async get(settings: AdvisorySettings): Promise<AdvisorySvgs> {
             const config = settings.cgAdvisoryConfig;
-            const key = JSON.stringify([config?.customLogoSvgPath || '', config?.customRatingSvgPaths || {}, config?.customLogoImage || '']);
-            if (cached && cachedKey === key) return cached;
+            const logoSvgPath = config?.customLogoSvgPath || '';
+            const logoImage = config?.customLogoImage || '';
+            const ratingPaths = config?.customRatingSvgPaths;
+            const ratings = Object.entries(ratingPaths && typeof ratingPaths === 'object' ? ratingPaths : {}).filter(([, path]) => path);
+
+            const key = JSON.stringify([logoSvgPath, ratings, logoImage]);
+            if (key !== cachedKey) for (const art of known.values()) art.isFresh = false;
             cachedKey = key;
-            cached = load(settings);
-            return cached;
+
+            const svg = (path: string) => ask(path, async () => readSvg(path));
+            const logo = logoSvgPath ? svg(logoSvgPath) : null;
+            const picture = logoImage ? ask(logoImage, async () => { await placeImage(logoImage); return undefined; }) : null;
+            const badges = ratings.map(([rating, path]) => ({ rating: rating.toUpperCase(), art: svg(path) }));
+            await settle([logo, picture, ...badges.map(({ art }) => art)].filter((art) => art !== null));
+
+            const svgs: AdvisorySvgs = { customLogoSvg: logo?.markup ?? null, customLogos: {} };
+            if (logo && logo.markup === undefined) svgs.keepLogo = true;
+            if (logoImage) svgs.customLogoImage = logoImage;
+            for (const { rating, art } of badges) if (art.markup !== undefined) svgs.customLogos[rating] = art.markup;
+            return svgs;
         },
+        /** Everything is read again, and waited for. What was read last stays as the way out. */
         invalidate() {
             cachedKey = null;
-            cached = null;
+            for (const art of known.values()) Object.assign(art, { isFresh: false, hasFailed: false, pending: null, retryAt: 0 });
         },
     };
 }

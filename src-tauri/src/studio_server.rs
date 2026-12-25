@@ -1,6 +1,7 @@
-use std::path::PathBuf;
+use crate::graphics::StationLogo;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use tauri::{AppHandle, Emitter, Manager, Runtime};
+use tauri::{AppHandle, Manager, Runtime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -526,8 +527,7 @@ Connection: close\r\n\r\n";
         ("POST", "/api/save-default-preset") => {
             match parse_preset_body(&body) {
                 Ok(mut preset) => {
-                    keep_station_logo(&app, &mut preset);
-                    let res = save_default_preset_and_sync(&app, &preset).await;
+                    let res = save_default_preset_and_sync(&app, &mut preset).await;
                     match res {
                         // This route promises only the save; the page asks for
                         // it after /api/deploy has already failed.
@@ -556,8 +556,7 @@ Connection: close\r\n\r\n";
             if !body.trim().is_empty() {
                 match parse_preset_body(&body) {
                     Ok(mut preset) => {
-                        keep_station_logo(&app, &mut preset);
-                        outcome = save_default_preset_and_sync(&app, &preset).await.and_then(|s| s.deployed()).map(|_| ());
+                        outcome = save_default_preset_and_sync(&app, &mut preset).await.and_then(|s| s.deployed()).map(|_| ());
                         deployed_preset = Some(preset);
                     }
                     Err(err) => {
@@ -567,8 +566,8 @@ Connection: close\r\n\r\n";
                 }
             }
             if deployed_preset.is_none() {
-                if let Some(preset) = load_saved_default_preset(&app) {
-                    outcome = save_default_preset_and_sync(&app, &preset).await.and_then(|s| s.deployed()).map(|_| ());
+                if let Some(mut preset) = load_saved_default_preset(&app) {
+                    outcome = save_default_preset_and_sync(&app, &mut preset).await.and_then(|s| s.deployed()).map(|_| ());
                     deployed_preset = Some(preset);
                 } else {
                     outcome = crate::caspar_config::deploy_caspar_templates(app.clone(), None, None, Some(true))
@@ -775,10 +774,19 @@ pub fn bake_preset_into_template_files(preset: &serde_json::Value) {
     }
 }
 
+/// The look on air, with the station logo as it was chosen, whatever wrote the file last.
 pub fn load_saved_default_preset<R: Runtime>(app: &AppHandle<R>) -> Option<serde_json::Value> {
     let path = get_preset_storage_path(app);
+    let mut look = read_look(&path)?;
+    if let Err(why) = keep_station_logo(&path, &mut look) {
+        log::error!("{why}");
+    }
+    Some(look)
+}
+
+fn read_look(path: &Path) -> Option<serde_json::Value> {
     if path.exists() {
-        if let Ok(content) = std::fs::read_to_string(&path) {
+        if let Ok(content) = std::fs::read_to_string(path) {
             if let Ok(val) = serde_json::from_str(&content) {
                 return Some(val);
             }
@@ -829,16 +837,18 @@ impl PresetSaved {
     }
 }
 
-/// Saves the look on air, deploys it, and adds it to the history in the graphics bank.
+/// Saves the look on air, deploys it, and adds it to the history in the graphics bank. The look
+/// gets the station logo first.
 pub async fn save_default_preset_and_sync<R: Runtime>(
     app: &AppHandle<R>,
-    preset: &serde_json::Value,
+    preset: &mut serde_json::Value,
 ) -> Result<PresetSaved, String> {
     save_look(
         &get_preset_storage_path(app),
-        || write_preset_file(app, preset),
-        |previous| crate::graphics::look_saved(app, previous, preset.clone()),
-        deploy_preset(app, preset),
+        preset,
+        |preset| write_preset_file(app, preset),
+        |previous, preset| crate::graphics::look_saved(app, previous, preset.clone()),
+        async |preset| deploy_preset(app, preset).await,
     )
     .await
 }
@@ -846,69 +856,117 @@ pub async fn save_default_preset_and_sync<R: Runtime>(
 /// `record` gets what the file held before. It is not waited for: the bank must not hold up what
 /// goes on air.
 async fn save_look(
-    file: &std::path::Path,
-    write: impl FnOnce() -> Result<(), String>,
-    record: impl FnOnce(Option<String>),
-    deploy: impl std::future::Future<Output = PresetSaved>,
+    file: &Path,
+    preset: &mut serde_json::Value,
+    write: impl FnOnce(&serde_json::Value) -> Result<(), String>,
+    record: impl FnOnce(Option<String>, &serde_json::Value),
+    deploy: impl AsyncFnOnce(&serde_json::Value) -> PresetSaved,
 ) -> Result<PresetSaved, String> {
+    keep_station_logo(file, preset)?;
+    let preset = &*preset;
     let previous = std::fs::read_to_string(file).ok();
-    write()?;
-    record(previous);
-    Ok(deploy.await)
+    write(preset)?;
+    record(previous, preset);
+    Ok(deploy(preset).await)
 }
 
 /// The same without a new version in the bank, for a version that comes from there.
 pub async fn put_preset_on_air<R: Runtime>(
     app: &AppHandle<R>,
-    preset: &serde_json::Value,
+    preset: &mut serde_json::Value,
 ) -> Result<PresetSaved, String> {
-    write_preset_file(app, preset)?;
-    Ok(deploy_preset(app, preset).await)
+    save_look(
+        &get_preset_storage_path(app),
+        preset,
+        |preset| write_preset_file(app, preset),
+        |_, _| {},
+        async |preset| deploy_preset(app, preset).await,
+    )
+    .await
 }
 
-/// The keys of a look that name the station logo (`graphics::StationLogo`).
-const LOGO_KEYS: [&str; 2] = ["customLogoSvgPath", "customLogoImage"];
+/// The choice of the station logo, next to the look file. It is a fact of the station: no look
+/// brings or takes it, and one that cannot be read does not lose it. Not there until a logo was
+/// chosen in Aether; until then a look may bring its own path, as ever.
+fn station_logo_file(look_file: &Path) -> PathBuf {
+    look_file.with_file_name("station_logo.json")
+}
 
-/// Writes the choice of the station logo into the look on air and tells the graphics and the
-/// screens, as a deploy does. The pages in the template folder do not change.
-pub fn put_logo_in_look<R: Runtime>(app: &AppHandle<R>, logo: &crate::graphics::StationLogo) -> Result<(), String> {
-    let choice = serde_json::to_value(logo).map_err(|e| e.to_string())?;
-    let look = match load_saved_default_preset(app).filter(serde_json::Value::is_object) {
-        Some(mut look) => {
-            let previous = std::fs::read_to_string(get_preset_storage_path(app)).ok();
-            set_logo_keys(&mut look, &choice);
-            write_preset_file(app, &look)?;
-            crate::graphics::look_saved(app, previous, look.clone());
-            look
-        }
-        // No look was ever saved here: only the settings of Aether hold the choice. A look with
-        // nothing but a logo in it would change everything else on air.
-        None => choice,
+/// `Err` when it is there and cannot be read now.
+fn chosen_logo(look_file: &Path) -> Result<Option<StationLogo>, String> {
+    let file = station_logo_file(look_file);
+    let text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("The choice of the station logo cannot be read, '{}': {e}", file.display())),
     };
-    app.emit("caspar://template-deployed", &look).map_err(|e| format!("The logo is saved, but the graphics were not told: {e}"))
+    Ok(serde_json::from_str(&text)
+        .inspect_err(|e| log::error!("the choice of the station logo is damaged, '{}': {e}", file.display()))
+        .ok())
 }
 
-fn set_logo_keys(look: &mut serde_json::Value, from: &serde_json::Value) {
-    for key in LOGO_KEYS {
-        if let Some(value) = from.get(key) {
-            look[key] = value.clone();
+/// Writes the logo into a look, also for Aether 3.x, which knows only the look and shows the SVG.
+fn set_logo_keys(look: &mut serde_json::Value, logo: &StationLogo) {
+    if let Some(look) = look.as_object_mut() {
+        look.insert("customLogoSvgPath".into(), logo.custom_logo_svg_path.clone().into());
+        look.insert("customLogoImage".into(), logo.custom_logo_image.clone().into());
+    }
+}
+
+/// The station logo is chosen in Aether. A Studio that was opened before the choice, or an old
+/// look, does not take it back.
+fn keep_station_logo(look_file: &Path, look: &mut serde_json::Value) -> Result<(), String> {
+    if let Some(logo) = chosen_logo(look_file)? {
+        set_logo_keys(look, &logo);
+    }
+    Ok(())
+}
+
+/// The picture that a deploy puts next to the pages: the one that was chosen, else that of the look.
+pub fn station_logo_image<R: Runtime>(app: &AppHandle<R>, look: Option<&serde_json::Value>) -> Option<String> {
+    logo_image_of(&get_preset_storage_path(app), look)
+}
+
+fn logo_image_of(look_file: &Path, look: Option<&serde_json::Value>) -> Option<String> {
+    let chosen = chosen_logo(look_file).unwrap_or_default().map(|logo| logo.custom_logo_image);
+    chosen.or_else(|| look?.get("customLogoImage")?.as_str().map(str::to_string)).filter(|image| !image.is_empty())
+}
+
+/// Saves the choice of the station logo, and writes it into the look on air if there is one.
+pub fn save_station_logo<R: Runtime>(app: &AppHandle<R>, logo: &StationLogo) -> Result<(), String> {
+    let look_file = get_preset_storage_path(app);
+    save_logo_choice(&look_file, logo, load_saved_default_preset(app), |look| {
+        let previous = std::fs::read_to_string(&look_file).ok();
+        write_preset_file(app, look)?;
+        crate::graphics::look_saved(app, previous, look.clone());
+        Ok(())
+    })
+}
+
+/// Without a look only the choice is saved. A look with nothing but a logo in it would change
+/// everything else on air.
+fn save_logo_choice(
+    look_file: &Path,
+    logo: &StationLogo,
+    look: Option<serde_json::Value>,
+    write_look: impl FnOnce(&serde_json::Value) -> Result<(), String>,
+) -> Result<(), String> {
+    let file = station_logo_file(look_file);
+    let before = std::fs::read(&file).ok();
+    let choice = serde_json::to_vec_pretty(logo).map_err(|e| e.to_string())?;
+    crate::atomic_fs::write_atomic(&file, &choice).map_err(|e| format!("The choice of the logo was not saved: {e}"))?;
+    let Some(mut look) = look.filter(serde_json::Value::is_object) else { return Ok(()) };
+    set_logo_keys(&mut look, logo);
+    write_look(&look).inspect_err(|_| {
+        // It failed as a whole: the next deploy must not bring this logo.
+        let undone = match &before {
+            Some(before) => crate::atomic_fs::write_atomic(&file, before),
+            None => std::fs::remove_file(&file),
+        };
+        if let Err(e) = undone {
+            log::error!("the choice of the station logo that failed is still in '{}': {e}", file.display());
         }
-    }
-}
-
-/// The station logo is chosen in Aether. A Studio that was opened before the choice, or that
-/// deploys an old preset, does not take it back.
-fn keep_station_logo<R: Runtime>(app: &AppHandle<R>, preset: &mut serde_json::Value) {
-    if let Some(current) = load_saved_default_preset(app) {
-        keep_logo_of(&current, preset);
-    }
-}
-
-fn keep_logo_of(current: &serde_json::Value, preset: &mut serde_json::Value) {
-    // This key is there once a logo was chosen. Until then a preset may bring its own path, as ever.
-    if current.get("customLogoImage").is_some() {
-        set_logo_keys(preset, current);
-    }
+    })
 }
 
 fn write_preset_file<R: Runtime>(app: &AppHandle<R>, preset: &serde_json::Value) -> Result<(), String> {
@@ -962,9 +1020,9 @@ async fn deploy_preset<R: Runtime>(app: &AppHandle<R>, preset: &serde_json::Valu
 #[tauri::command]
 pub async fn save_studio_default_preset<R: Runtime>(
     app: AppHandle<R>,
-    preset: serde_json::Value,
+    mut preset: serde_json::Value,
 ) -> Result<String, String> {
-    save_default_preset_and_sync(&app, &preset).await?.deployed()
+    save_default_preset_and_sync(&app, &mut preset).await?.deployed()
 }
 
 #[tauri::command]
@@ -994,20 +1052,22 @@ mod tests {
         std::fs::write(&file, "old").unwrap();
         let steps = std::cell::RefCell::new(Vec::new());
         let step = |what: String| steps.borrow_mut().push(what);
-        let save = |written: Result<(), String>| {
+        let save = async |written: Result<(), String>| {
             save_look(
                 &file,
-                || {
+                &mut json!({}),
+                |_| {
                     step("write".into());
                     std::fs::write(&file, "new").unwrap();
                     written
                 },
-                |previous| step(format!("record after {previous:?}")),
-                async {
+                |previous, _| step(format!("record after {previous:?}")),
+                async |_| {
                     step("deploy".into());
                     PresetSaved { deploy_error: None }
                 },
             )
+            .await
         };
         save(Ok(())).await.unwrap();
         assert_eq!(steps.take(), ["write", "record after Some(\"old\")", "deploy"]);
@@ -1017,27 +1077,136 @@ mod tests {
 
         // Every way to save goes through this one, and what it records goes to the bank.
         let source = include_str!("studio_server.rs").split("mod tests {").next().unwrap();
-        assert_eq!(source.matches("|previous| crate::graphics::look_saved(app, previous, preset.clone())").count(), 1);
+        assert_eq!(source.matches("|previous, preset| crate::graphics::look_saved(app, previous, preset.clone())").count(), 1);
+    }
+
+    /// A folder with a look file in it, or none yet.
+    struct Station(PathBuf);
+
+    impl Station {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("aether_station_{}_{:x}", std::process::id(), rand::random::<u64>()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn look_file(&self) -> PathBuf {
+            self.0.join("advisory_default_preset.json")
+        }
+        fn look(&self) -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(self.look_file()).unwrap()).unwrap()
+        }
+        fn write(&self, look: &serde_json::Value) -> Result<(), String> {
+            std::fs::write(self.look_file(), look.to_string()).map_err(|e| e.to_string())
+        }
+        fn choose(&self, logo: &StationLogo, look: Option<serde_json::Value>) {
+            save_logo_choice(&self.look_file(), logo, look, |look| self.write(look)).unwrap();
+        }
+        /// As both routes of the Studio, Save in the settings and a restore from the history do.
+        async fn save(&self, mut look: serde_json::Value) -> serde_json::Value {
+            let deployed = std::cell::RefCell::new(json!(null));
+            save_look(&self.look_file(), &mut look, |look| self.write(look), |_, _| {}, async |look| {
+                deployed.replace(look.clone());
+                PresetSaved { deploy_error: None }
+            })
+            .await
+            .unwrap();
+            assert_eq!(deployed.take(), look);
+            assert_eq!(self.look(), look);
+            look
+        }
+    }
+
+    impl Drop for Station {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn picture(name: &str) -> StationLogo {
+        StationLogo { custom_logo_image: format!("assets/{name}.png"), ..Default::default() }
     }
 
     #[test]
-    fn the_studio_does_not_take_the_station_logo_back() {
-        let keep = |current: serde_json::Value, mut preset: serde_json::Value| {
-            keep_logo_of(&current, &mut preset);
-            preset
-        };
+    fn every_way_to_save_a_look_keeps_the_station_logo() {
+        let source = include_str!("studio_server.rs").split("mod tests {").next().unwrap();
+        let route = |name: &str| source.split(&format!("(\"POST\", \"{name}\") =>")).nth(1).unwrap().split("(\"").next().unwrap();
+        for name in ["/api/save-default-preset", "/api/deploy"] {
+            assert!(route(name).contains("save_default_preset_and_sync(&app, &mut preset)"), "{name}");
+        }
+        // Nothing but these writes or deploys a look: the two that go through `save_look`, and the choice itself.
+        assert_eq!(source.matches("|preset| write_preset_file(app, preset)").count(), 2);
+        assert_eq!(source.matches("write_preset_file(app, look)").count(), 1);
+        assert_eq!(source.matches("write_preset_file(").count(), 3);
+        assert_eq!(source.matches("deploy_preset(app, preset)").count(), 2);
+        assert_eq!(source.matches("save_look(\n").count() + source.matches("save_look(\r\n").count(), 3);
+    }
+
+    #[tokio::test]
+    async fn no_look_takes_the_station_logo_back() {
+        let station = Station::new();
         let stale = json!({ "logoSize": 90, "customLogoSvgPath": "C:/old.svg" });
-        assert_eq!(
-            keep(json!({ "logoSize": 88, "customLogoSvgPath": "", "customLogoImage": "assets/a.png" }), stale.clone()),
-            json!({ "logoSize": 90, "customLogoSvgPath": "", "customLogoImage": "assets/a.png" }),
-        );
+        // Never chosen in Aether: a look brings its own path, as ever.
+        assert_eq!(station.save(stale.clone()).await, stale);
+
+        station.choose(&picture("a"), Some(stale.clone()));
+        let kept = json!({ "logoSize": 90, "customLogoSvgPath": "", "customLogoImage": "assets/a.png" });
+        assert_eq!(station.look(), kept, "3.x reads it from the look");
+        assert_eq!(station.save(stale.clone()).await, kept);
+        // The file of the look says otherwise: an older Aether wrote it.
+        station.write(&stale).unwrap();
+        assert_eq!(station.save(stale.clone()).await, kept);
+
         // Removed by the operator, and still in the Studio.
-        assert_eq!(
-            keep(json!({ "customLogoSvgPath": "", "customLogoImage": "" }), json!({ "customLogoImage": "assets/a.png" })),
-            json!({ "customLogoSvgPath": "", "customLogoImage": "" }),
-        );
-        // Never chosen in Aether: as before.
-        assert_eq!(keep(json!({ "customLogoSvgPath": "" }), stale.clone()), stale);
+        station.choose(&StationLogo::default(), Some(kept.clone()));
+        assert_eq!(station.save(kept).await, json!({ "logoSize": 90, "customLogoSvgPath": "", "customLogoImage": "" }));
+        // The SVG of the bank is in the look with its path, for 3.x.
+        let svg = StationLogo { custom_logo_svg_path: "C:/bank/x.svg".into(), ..Default::default() };
+        station.choose(&svg, Some(stale));
+        assert_eq!(station.look()["customLogoSvgPath"], "C:/bank/x.svg");
+    }
+
+    #[tokio::test]
+    async fn the_choice_survives_the_first_look_and_one_that_cannot_be_read() {
+        let station = Station::new();
+        station.choose(&picture("a"), None);
+        assert!(!station.look_file().exists(), "a logo alone is not a look");
+        assert_eq!(logo_image_of(&station.look_file(), None).as_deref(), Some("assets/a.png"));
+        let first = json!({ "logoSize": 90, "customLogoSvgPath": "" });
+        assert_eq!(station.save(first.clone()).await["customLogoImage"], "assets/a.png");
+
+        std::fs::write(station.look_file(), "{ half").unwrap();
+        assert_eq!(station.save(first).await["customLogoImage"], "assets/a.png");
+        // The choice cannot be read: nothing is saved with another logo.
+        std::fs::remove_file(station_logo_file(&station.look_file())).unwrap();
+        std::fs::create_dir(station_logo_file(&station.look_file())).unwrap();
+        assert!(keep_station_logo(&station.look_file(), &mut json!({})).is_err());
+    }
+
+    #[test]
+    fn a_choice_that_was_not_saved_whole_is_no_choice() {
+        let station = Station::new();
+        let fails = |logo: &StationLogo| {
+            save_logo_choice(&station.look_file(), logo, Some(json!({})), |_| Err("disk full".into())).unwrap_err()
+        };
+        assert_eq!(fails(&picture("a")), "disk full");
+        assert_eq!(chosen_logo(&station.look_file()), Ok(None));
+        station.choose(&picture("a"), None);
+        fails(&picture("b"));
+        assert_eq!(chosen_logo(&station.look_file()), Ok(Some(picture("a"))));
+    }
+
+    #[test]
+    fn a_deploy_brings_the_picture_that_was_chosen_and_else_that_of_the_look() {
+        let station = Station::new();
+        let of = |look: Option<serde_json::Value>| logo_image_of(&station.look_file(), look.as_ref());
+        let look = json!({ "customLogoImage": "assets/look.png" });
+        assert_eq!(of(None), None);
+        assert_eq!(of(Some(json!({ "customLogoImage": "" }))), None);
+        assert_eq!(of(Some(look.clone())).as_deref(), Some("assets/look.png"));
+        station.choose(&picture("a"), None);
+        assert_eq!(of(Some(look.clone())).as_deref(), Some("assets/a.png"));
+        station.choose(&StationLogo::default(), None);
+        assert_eq!(of(Some(look)), None);
     }
 
     #[test]

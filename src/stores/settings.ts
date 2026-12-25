@@ -428,6 +428,11 @@ export const useSettingsStore = defineStore('settings', {
             }
 
             this.cgAdvisoryConfig = updated;
+        },
+        /** The choice of the station logo (`graphics_set_logo`). The look stays as it is. */
+        setStationLogo(logo: { customLogoSvgPath: string; customLogoImage: string }) {
+            const { customLogoSvgPath, customLogoImage } = logo;
+            this.cgAdvisoryConfig = { ...this.cgAdvisoryConfig, customLogoSvgPath, customLogoImage };
         }
     },
 

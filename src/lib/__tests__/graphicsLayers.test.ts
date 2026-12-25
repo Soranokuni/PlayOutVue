@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { graphicsModeFor, isLogoPage, layerAnswer, pageDraws, pagesAfterConnect, rowGraphicsActions } from '../graphicsLayers';
 import { advisoryStyleKey, buildAdvisoryCgData, createAdvisorySvgCache, NO_ADVISORY_SVGS, splitGraphicsData } from '../advisoryPayload';
 
@@ -165,7 +165,7 @@ describe('what each page gets', () => {
 describe('the artwork that the settings name', () => {
     const image = 'assets/x.png';
 
-    it('asks for the picture once, and names it only when it is in place', async () => {
+    it('asks for the picture once', async () => {
         const place = vi.fn().mockResolvedValue(null);
         const cache = createAdvisorySvgCache(async () => '', place);
         expect((await cache.get({ cgAdvisoryConfig: { customLogoImage: image } })).customLogoImage).toBe(image);
@@ -178,11 +178,95 @@ describe('the artwork that the settings name', () => {
         expect(place).toHaveBeenCalledTimes(2);
     });
 
-    it('names no picture that is not there', async () => {
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-        const cache = createAdvisorySvgCache(async () => '', async () => { throw { code: 'deploy_failed', detail: '' }; });
-        expect(await cache.get({ cgAdvisoryConfig: { customLogoImage: image } })).toEqual(NO_ADVISORY_SVGS);
-        expect(warn).toHaveBeenCalled();
-        warn.mockRestore();
+    describe('that cannot be had now', () => {
+        const svg = 'C:/logo.svg';
+        let isDown = false;
+        const file = vi.fn(async (path: string): Promise<string> => {
+            if (isDown) throw new Error('the share is down');
+            return `<svg>${path}</svg>`;
+        });
+        beforeEach(() => {
+            vi.useFakeTimers();
+            vi.spyOn(console, 'warn').mockImplementation(() => {});
+            isDown = false;
+            file.mockClear();
+        });
+        afterEach(() => {
+            vi.restoreAllMocks();
+            vi.useRealTimers();
+        });
+        const withLogo = (config: Record<string, unknown>) => ({ cgAdvisoryConfig: config });
+        /** The answer, and how long it took. */
+        const timed = async <T>(asked: Promise<T>) => {
+            const start = Date.now();
+            let took = -1;
+            void asked.then(() => { took = Date.now() - start; });
+            for (let i = 0; i < 60 && took < 0; i++) await vi.advanceTimersByTimeAsync(i ? 50 : 0);
+            return { answer: await asked, took };
+        };
+
+        it('is a picture that is named all the same, and put in place by a later payload', async () => {
+            isDown = true;
+            const cache = createAdvisorySvgCache(file, file);
+            const settings = withLogo({ customLogoImage: image });
+            expect((await cache.get(settings)).customLogoImage).toBe(image);
+            await cache.get(settings);
+            expect(file).toHaveBeenCalledTimes(1);
+            isDown = false;
+            await vi.advanceTimersByTimeAsync(10_000);
+            expect((await cache.get(settings)).customLogoImage).toBe(image);
+            await cache.get(settings);
+            expect(file).toHaveBeenCalledTimes(2);
+        });
+
+        it('is an SVG of which the last markup stays, and one never read is not "no logo"', async () => {
+            const cache = createAdvisorySvgCache(file, file);
+            const settings = withLogo({ customLogoSvgPath: svg, customRatingSvgPaths: { k: 'C:/k.svg' } });
+            isDown = true;
+            expect(await cache.get(settings)).toEqual({ customLogoSvg: null, customLogos: {}, keepLogo: true });
+            await vi.advanceTimersByTimeAsync(10_000);
+            isDown = false;
+            const read = await cache.get(settings);
+            expect(read).toEqual({ customLogoSvg: `<svg>${svg}</svg>`, customLogos: { K: '<svg>C:/k.svg</svg>' } });
+            // A deploy asks again, and the share is down.
+            isDown = true;
+            cache.invalidate();
+            expect(await cache.get(settings)).toEqual(read);
+            // Another path has nothing to do with that markup.
+            expect(await cache.get(withLogo({ customLogoSvgPath: 'C:/other.svg' }))).toEqual({ customLogoSvg: null, customLogos: {}, keepLogo: true });
+            // And none is none.
+            expect(await cache.get(withLogo({ customLogoSvgPath: '' }))).toEqual(NO_ADVISORY_SVGS);
+        });
+
+        it('holds the first payload for 2 s at most, all files together, and the next ones hardly', async () => {
+            const never = vi.fn(() => new Promise<string>(() => {}));
+            const cache = createAdvisorySvgCache(never, never);
+            const settings = withLogo({ customLogoSvgPath: svg, customLogoImage: image, customRatingSvgPaths: { k: 'C:/k.svg', 8: 'C:/8.svg' } });
+            const [first, second] = await Promise.all([timed(cache.get(settings)), timed(cache.get(settings))]);
+            expect(first.answer).toEqual({ customLogoSvg: null, customLogos: {}, customLogoImage: image, keepLogo: true });
+            for (const { took } of [first, second]) expect(took).toBeLessThanOrEqual(2_050);
+            for (let row = 0; row < 5; row++) {
+                expect((await timed(cache.get(settings))).took).toBe(0);
+                await vi.advanceTimersByTimeAsync(30_000);
+            }
+            expect(never).toHaveBeenCalledTimes(4);
+
+            // One that gives up by itself after 2 s, as `graphics_logo_image` does.
+            const slow = vi.fn(() => new Promise<string>((_, fail) => setTimeout(() => fail(new Error('too late')), 2_000)));
+            const other = createAdvisorySvgCache(slow, slow);
+            expect((await timed(other.get(withLogo({ customLogoImage: image })))).took).toBeLessThanOrEqual(2_050);
+            for (let row = 0; row < 3; row++) {
+                await vi.advanceTimersByTimeAsync(30_000);
+                expect((await timed(other.get(withLogo({ customLogoImage: image })))).took).toBeLessThanOrEqual(250);
+            }
+            expect(slow).toHaveBeenCalledTimes(4);
+        });
+
+        it('tells the page of the logo, and only that one', () => {
+            const kept = buildAdvisoryCgData({ type: 'video' } as any, {}, { ...NO_ADVISORY_SVGS, keepLogo: true });
+            expect(splitGraphicsData(kept).logo.customLogoKeep).toBe(true);
+            expect(splitGraphicsData(kept).badge).not.toHaveProperty('customLogoKeep');
+            for (const page of Object.values(splitGraphicsData(data))) expect(page).not.toHaveProperty('customLogoKeep');
+        });
     });
 });

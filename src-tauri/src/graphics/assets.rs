@@ -93,6 +93,13 @@ impl Bank {
         Ok(bytes)
     }
 
+    /// The bytes of a picture (not of an SVG), as the file alone has them. When a damaged bank was
+    /// replaced, the pictures are still in its folder and the rows are gone.
+    pub(super) fn picture_file(&self, sha: &str) -> Option<Vec<u8>> {
+        let bytes = std::fs::read(self.asset_file(sha, "").ok()?).ok()?;
+        (sha256(&bytes) == sha).then_some(bytes)
+    }
+
     pub(super) fn asset_file(&self, sha: &str, mime: &str) -> Result<PathBuf> {
         if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             return refuse("This is not the name of a picture in the bank.");

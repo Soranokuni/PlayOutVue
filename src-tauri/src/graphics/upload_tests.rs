@@ -375,6 +375,112 @@ fn the_size_of_an_svg_is_its_view_box_or_its_width_and_height() {
     }
 }
 
+/// `levels` groups, each with `width` uses of the one before.
+fn nested(levels: usize, width: usize, one: impl Fn(usize) -> String, reference: impl Fn(usize) -> String) -> String {
+    let inside: String = (0..=levels)
+        .map(|level| if level == 0 { one(0) } else { one(level).replace("%", &reference(level - 1).repeat(width)) })
+        .collect();
+    inside
+}
+
+#[test]
+fn an_svg_is_counted_with_everything_it_repeats() {
+    let desk = Desk::new();
+    let rect = r#"<rect width="1" height="1"/>"#;
+    let group = |level: usize| if level == 0 { format!(r#"<g id="i0">{rect}</g>"#) } else { format!(r#"<g id="i{level}">%</g>"#) };
+    let by_use = |id: &str| format!(r##"<use href="#{id}"/>"##);
+    // The one that hung the page: 1.6 KB, and 10^9 rectangles.
+    let bomb = svg(&nested(9, 10, group, |level| by_use(&format!("i{level}"))));
+    assert!(bomb.len() < 3000);
+    assert_eq!(desk.code(bomb.as_bytes()), "svg_too_complex");
+    assert!(desk.import(bomb.as_bytes()).unwrap_err().detail.contains("repeats"));
+
+    // The same through everything else that draws, said in every place that can say it.
+    let part = |tag: &str, level: usize, inside: &str| format!(r#"<{tag} id="i{level}">{inside}</{tag}>"#);
+    let base = |tag: &str, level: usize| part(tag, level, if level == 0 { rect } else { "%" });
+    let table: Vec<(&str, String)> = vec![
+        ("xlink", nested(6, 10, group, |l| format!(r##"<use xlink:href="#i{l}"/>"##))),
+        ("percent", nested(6, 10, group, |l| by_use(&format!("%69{l}")))),
+        ("fill", nested(6, 10, |l| base("pattern", l), |l| format!(r#"<rect fill="url(#i{l})"/>"#))),
+        ("stroke", nested(6, 10, |l| base("pattern", l), |l| format!(r#"<path style="stroke : URL( '#i{l}' ) red"/>"#))),
+        ("clip", nested(6, 10, |l| base("clipPath", l), |l| format!(r#"<path clip-path="url(#i{l})"/>"#))),
+        ("mask", nested(6, 10, |l| base("mask", l), |l| format!(r#"<g mask="url(#i{l})"/>"#))),
+        ("filter", nested(6, 10, |l| if l == 0 { base("filter", 0) } else { part("filter", l, "%") }, |l| format!(r##"<feImage href="#i{l}"/>"##))),
+        ("escape", nested(6, 10, |l| base("pattern", l), |l| format!(r#"<rect style="f\69ll:u\72l(#i{l})"/>"#))),
+        ("inherited by a group", nested(6, 1, |l| base("pattern", l), |l| format!(r#"<g fill="url(#i{l})">{}</g>"#, rect.repeat(10)))),
+        ("inherited by a use", format!(r#"<g id="r">{}</g>{}"#, rect.repeat(10), nested(6, 1, |l| base("pattern", l), |l| format!(r##"<use href="#r" fill="url(#i{l})"/>"##)))),
+        ("marker", nested(6, 1, |l| base("marker", l), |l| format!(r#"<path marker-mid="url(#i{l})" d="M0 0 1 1 2 2 3 3 4 4"/>"#))),
+        ("class", format!("<style>{}</style>{}",
+            (0..6).map(|l| format!("svg .c{l}, .other{{ fill:red; /* }} */ clip-path:url(#i{l}) }}")).collect::<String>(),
+            nested(6, 10, |l| base("clipPath", l), |l| format!(r#"<path class="x c{l}"/>"#)))),
+        ("variable", nested(6, 10, |l| base("pattern", l), |l| format!(r#"<rect style="--p:url(#i{l});fill:var(--p)"/>"#))),
+        ("media", format!("<style>{}</style>{}",
+            (0..6).map(|l| format!("@media all{{#u{l}{{fill:url(#i{l})}}}}")).collect::<String>(),
+            nested(6, 1, |l| base("pattern", l), |l| format!(r#"<g id="u{l}">{}</g>"#, rect.repeat(10))))),
+    ];
+    for (what, inside) in &table {
+        let got = desk.import(svg(inside).as_bytes());
+        let why = got.map(|_| ()).expect_err(what);
+        assert!(why.code == "svg_too_complex" && why.detail.contains("repeats"), "{what}: {why:?}");
+    }
+
+    // The limit is exact for what is written out: 1 + 1 + 2 * 2499 is 5000.
+    let two_uses = |copies: usize| svg(&format!(r#"<g id="i0"/>{}"#, by_use("i0").repeat(copies)));
+    assert_eq!(desk.code(two_uses(2499).as_bytes()), "accepted");
+    assert_eq!(desk.code(two_uses(2500).as_bytes()), "svg_too_complex");
+}
+
+#[test]
+fn an_svg_that_draws_itself_is_refused() {
+    let desk = Desk::new();
+    for inside in [
+        r##"<g id="a"><use href="#a"/></g>"##,
+        r##"<g id="a"><use href="#b"/></g><g id="b"><use href="#a"/></g>"##,
+        r##"<use id="a" href="#a"/>"##,
+        r##"<pattern id="a"><rect fill="url(#a)"/></pattern>"##,
+        r##"<style>.x{mask:url(#a)}</style><mask id="a"><g class="x"/></mask>"##,
+    ] {
+        let why = desk.import(svg(inside).as_bytes()).unwrap_err();
+        assert!(why.code == "svg_too_complex" && why.detail.contains("draws itself"), "{inside}: {why:?}");
+    }
+    // A chain is not a circle, but it has an end too, and does not run out of stack.
+    let chain = |length: usize| svg(&(0..length).map(|i| format!(r##"<use id="u{i}" href="#u{}"/>"##, i + 1)).collect::<String>());
+    assert_eq!(desk.code(chain(50).as_bytes()), "accepted");
+    assert!(desk.import(chain(4000).as_bytes()).unwrap_err().detail.contains("too many levels"));
+}
+
+#[test]
+fn what_drawing_programs_write_is_not_too_much() {
+    let desk = Desk::new();
+    for inside in [
+        // A clip that is the shape itself, named by a class: Illustrator.
+        r##"<style type="text/css">.st0{clip-path:url(#SVGID_2_);} .st1{fill:url(#SVGID_3_);}</style><defs><rect id="SVGID_1_" width="9" height="9"/></defs>
+            <clipPath id="SVGID_2_"><use xlink:href="#SVGID_1_" style="overflow:visible;"/></clipPath><g class="st0"><path class="st1" d="M0 0h9v9z"/></g>
+            <linearGradient id="SVGID_3_"><stop offset="0" style="stop-color:#FFF"/></linearGradient>"##.to_string(),
+        // One gradient with many stops, on many shapes.
+        format!(r##"<linearGradient id="g">{}</linearGradient>{}"##, "<stop/>".repeat(20), r#"<path fill="url(#g)" d="M0 0"/>"#.repeat(3000)),
+        // A shadow on every letter.
+        format!(r##"<filter id="f"><feGaussianBlur/><feOffset/><feMerge><feMergeNode/><feMergeNode/></feMerge></filter>{}"##, r#"<path filter="url(#f)" d="M0 0"/>"#.repeat(100)),
+        // Arrows at the ends of a long line.
+        format!(r##"<marker id="m"><path d="M0 0"/></marker><path marker-end="url(#m)" d="M0 0{}"/>"##, " 1 1".repeat(9000)),
+    ] {
+        desk.import(svg(&inside).as_bytes()).unwrap_or_else(|why| panic!("{why:?}"));
+    }
+}
+
+#[test]
+fn the_count_itself_takes_no_time() {
+    let desk = Desk::new();
+    // Every element asks for every rule, and every rule names something else.
+    let rules: String = (0..9000).map(|i| format!(".a,.b{{mask:url(#m{})}}", i % 2000)).collect();
+    let many = svg(&format!("<style>{rules}</style>{}{}",
+        (0..2000).map(|i| format!(r#"<mask id="m{i}"/>"#)).collect::<String>(), r#"<g class="a b"/>"#.repeat(2900)));
+    assert!(many.len() < 512 * 1024, "{}", many.len());
+    let started = std::time::Instant::now();
+    assert_eq!(desk.code(many.as_bytes()), "svg_too_complex");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+}
+
 // --- the station logo -----------------------------------------------------------
 
 #[test]
@@ -424,6 +530,39 @@ fn a_picture_that_is_missing_or_damaged_in_the_template_folder_comes_back() {
     fs::remove_file(&file).unwrap();
     assert_eq!(place(&desk.bank, &desk.pages(), &image).unwrap_err().code, "bank_unavailable");
     assert!(!file.exists());
+}
+
+#[test]
+fn a_picture_comes_back_after_a_damaged_bank_was_replaced() {
+    let desk = Desk::new();
+    let bytes = png(30, 30, 0);
+    let sha = desk.import(&bytes).unwrap().asset.sha256;
+    let kept = desk.home.folder().join("assets").join(&sha[..2]).join(&sha);
+    let desk = Desk { bank: { drop(desk.bank); desk.home.bank() }, home: desk.home };
+    desk.bank.with(|conn| Ok(conn.execute("DELETE FROM asset", [])?)).unwrap();
+
+    let image = format!("assets/{sha}.png");
+    assert_eq!(place(&desk.bank, &desk.pages(), &format!("assets/{sha}.webp")).unwrap_err().code, "asset_unknown");
+    place(&desk.bank, &desk.pages(), &image).unwrap();
+    assert_eq!(fs::read(desk.pages().join(&image)).unwrap(), bytes);
+    // Only if it is still that picture.
+    fs::remove_file(desk.pages().join(&image)).unwrap();
+    fs::write(&kept, &bytes[..40]).unwrap();
+    assert_eq!(place(&desk.bank, &desk.pages(), &image).unwrap_err().code, "asset_unknown");
+    assert!(!desk.pages().join(&image).exists());
+}
+
+#[tokio::test]
+async fn a_take_does_not_wait_for_a_folder_that_does_not_answer() {
+    let started = std::time::Instant::now();
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(4), super::in_time(std::future::pending())).await;
+    assert_eq!(answer.expect("it waits for longer than 2 s").unwrap_err().code, "deploy_failed");
+    assert!(started.elapsed() >= std::time::Duration::from_millis(1900));
+    super::in_time(async { Ok(()) }).await.unwrap();
+    // The command asks through it, for the engine and for the folder together.
+    let source = include_str!("mod.rs").split("pub async fn graphics_logo_image").nth(1).unwrap();
+    let command = source.split("\n}").next().unwrap();
+    assert!(command.contains("in_time(async {") && command.contains("graphics_pages_dir") && command.contains("upload::place"), "{command}");
 }
 
 #[test]

@@ -27,6 +27,7 @@ import {
     type ForkReply
 } from '../lib/forkQueue';
 import casparLayers from '../lib/casparLayers.json';
+import { STATION_LOGO_EVENT, type StationLogo } from './graphicsBank';
 import { advisoryStyleKey, advisoryTemplateName, buildAdvisoryCgData, createAdvisorySvgCache } from '../lib/advisoryPayload';
 import {
     ADVISORY_TEMPLATE,
@@ -729,6 +730,7 @@ let confirmUnlisten: (() => void) | null = null;
 let positionConfirmUnlisten: (() => void) | null = null;
 let prematureTransitionUnlisten: (() => void) | null = null;
 let templateDeployedUnlisten: (() => void) | null = null;
+let stationLogoUnlisten: (() => void) | null = null;
 let lastAppliedComplianceItem: PlayoutItem | null = null;
 /** When the last graphics command of our own (not of a row's `ONAIR` lines) was answered. */
 let advisoryDrawnAt = 0;
@@ -2680,6 +2682,13 @@ const ensureFeedbackListener = async () => {
                 }, 120);
             });
         }
+
+        if (!stationLogoUnlisten) {
+            stationLogoUnlisten = await listen<StationLogo>(STATION_LOGO_EVENT, (event) => {
+                useSettingsStore().setStationLogo(event.payload);
+                drawChosenLogo().catch((error) => console.warn('[CasparCG] The new station logo was not drawn', error));
+            });
+        }
     })().catch((error) => {
         console.warn('[CasparCG] Failed to attach playback listeners', error);
         feedbackListenerPromise = null;
@@ -3209,6 +3218,44 @@ async function clearLogoPage(): Promise<void> {
     await invoke('caspar_clear_layer', { channel: PROGRAM_CHANNEL, layer: logoPage.layer })
         .then(() => forgetPage(logoPage))
         .catch((e) => console.warn(`[CasparCG] Failed to clear layer ${logoPage.layer}`, e));
+}
+
+let logoOrders = 0;
+/**
+ * The operator chose another station logo. Only the page that draws the logo hears of it, and
+ * `logo_only` tells it to leave everything else as it is: with one page for everything, the badge
+ * and its texts go on, also when the engine cut to another row meanwhile.
+ */
+async function drawChosenLogo(): Promise<void> {
+    if (!isCasparConnected.value) return;
+    const order = ++logoOrders;
+    const settings = getSettingsSnapshot() as any;
+    const svgs = await advisorySvgCache.get(settings);
+    // A later choice draws itself.
+    if (order !== logoOrders || !isCasparConnected.value) return;
+    const drawAll = () => {
+        const isRowOnAir = isForkMode() && isCasparPlaying.value;
+        return drawGraphics(itemForGraphics(), isRowOnAir ? forkForegroundTag ?? undefined : undefined);
+    };
+    if (!arePagesLoaded()) {
+        // Nothing on air, and the logo is turned off for then: it comes with the next take.
+        if (graphicsWanted || settings.cg?.stationIdEnabled !== false) await drawAll();
+    } else {
+        // A conversion on its way has the logo of before.
+        graphicsOrders += 1;
+        const draw = pageDraws(graphicsMode, buildAdvisoryCgData(itemForGraphics(), settings, svgs), advisoryTemplateName(settings))[0]!;
+        try {
+            await invoke('caspar_cg_update', { channel: PROGRAM_CHANNEL, layer: draw.layer, data: { ...(draw.data as object), logo_only: true } });
+            // The lines of a row that cut in just now had the logo of before.
+            advisoryDrawnAt = Date.now();
+        } catch (error) {
+            console.warn(`[CasparCG] Layer ${draw.layer} did not take the new logo, loading its page again:`, error);
+            forgetPage(pageOf(draw));
+            await drawAll();
+        }
+    }
+    if (!isCasparPlaying.value) convertToSplit();
+    forkGraphicsChanged();
 }
 
 /** The page of the logo has drawn before the page on 32, with the same logo, goes away. */
