@@ -33,6 +33,7 @@ import {
     IDLE_ITEM_ID,
     graphicsModeFor,
     isLogoPage,
+    layerAnswer,
     pageDraws,
     pagesAfterConnect,
     rowGraphicsActions,
@@ -2869,7 +2870,7 @@ const synchronizeOnAirState = async () => {
     if (isForkMode() && await adoptForkOnAir()) return;
     let info = '';
     try {
-        info = await sendRawCommand(`INFO ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.video}`);
+        info = layerAnswer(await sendRawCommand(`INFO ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.video}`), CASPAR_LAYERS.video);
     } catch (err) {
         console.warn('[CasparCG] Failed to query active layer 10 info during handshake:', err);
     }
@@ -3085,7 +3086,7 @@ export const parseLayerOccupancy = (response: string): LayerOccupancy => {
 
 async function probeLayer(layer: number): Promise<{ occupancy: LayerOccupancy; info: string }> {
     try {
-        const info = await sendRawCommand(`INFO ${PROGRAM_CHANNEL}-${layer}`);
+        const info = layerAnswer(await sendRawCommand(`INFO ${PROGRAM_CHANNEL}-${layer}`), layer);
         return { occupancy: parseLayerOccupancy(info), info };
     } catch (error) {
         // An AMCP application error (404: no such layer) means nothing is

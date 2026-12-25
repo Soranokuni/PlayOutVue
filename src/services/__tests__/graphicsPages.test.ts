@@ -130,6 +130,16 @@ function cut(): { tell: () => void } {
     };
 }
 
+/** `INFO 1-<any layer>` as CasparCG 2.5 answers it: always the whole channel. */
+function wholeChannel(): string {
+    const layer = (n: number, producer: string, path: string) =>
+        `<layer_${n}><background><producer>empty</producer></background><foreground><file><path>${path}</path></file><paused>false</paused><producer>${producer}</producer></foreground></layer_${n}>`;
+    const video = engine.foreground ? layer(10, 'ffmpeg', `D:/media/${engine.foreground}.mp4`) : '<layer_10><event><seq>20</seq></event></layer_10>';
+    const others = [...engine.layers].sort(([a], [b]) => a - b)
+        .map(([n, page]) => layer(n, page.template === 'picture' ? 'image' : 'html', `file://C:/CasparCG/template/${page.template}.html`));
+    return `201 INFO OK\r\n<?xml version="1.0" encoding="utf-8"?>\n<channel><stage><frame>1</frame><layer>${video}${others.join('')}</layer></stage></channel>\r\n`;
+}
+
 function fakeInvoke(cmd: string, args: any = {}): unknown {
     switch (cmd) {
         case 'caspar_engine_detect':
@@ -191,9 +201,7 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
             const info = /^INFO 1-(\d+)$/.exec(args.cmd);
             if (engine.refuse?.test(args.cmd)) throw new Error('Error (code 500)');
             if (info) {
-                const page = engine.layers.get(Number(info[1]));
-                const producer = page ? (page.template === 'picture' ? 'image' : 'html') : 'empty';
-                return `201 INFO OK\r\n<layer><foreground><producer>${producer}</producer><file><path>file://C:/CasparCG/template/${page?.template}.html</path></file></foreground></layer>`;
+                return wholeChannel();
             }
             if (args.cmd.startsWith('INFO')) return '201 INFO OK';
             meet(args.cmd);
