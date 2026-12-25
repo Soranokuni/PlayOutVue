@@ -126,11 +126,14 @@
 
       const key = String(rating === undefined || rating === null ? '' : rating).toUpperCase();
       const markup = currentConfig.customLogos && currentConfig.customLogos[key];
-      const wanted = markup ? key : '';
+      const safeSvg = markup ? sanitizeSvgMarkup(markup) : null;
+      if (markup && !safeSvg) console.warn('[advisory] customLogos[' + key + '] rejected by sanitizer');
+      const wanted = safeSvg ? key : '';
       if (host.getAttribute('data-custom-rating') === wanted) return;
 
-      if (!markup) {
-        // Back to the built-in stencil. setRatingShape rebuilds the mask and
+      if (!safeSvg) {
+        // Back to the built-in stencil, also when this row's artwork is refused:
+        // the previous row's must not stay. setRatingShape rebuilds the mask and
         // the main shape from scratch, which is what the badge markup is.
         if (host.getAttribute('data-custom-rating')) {
           host.removeAttribute('data-custom-rating');
@@ -142,14 +145,9 @@
         return;
       }
 
-      const safeSvg = sanitizeSvgMarkup(markup);
-      if (!safeSvg) {
-        console.warn('[advisory] customLogos[' + key + '] rejected by sanitizer');
-        return;
-      }
-
       const previous = host.querySelector('[data-custom-rating-svg]');
       if (previous) previous.remove();
+      makeDrawingItsOwn(safeSvg, 'station-');
       safeSvg.setAttribute('data-custom-rating-svg', '');
       safeSvg.classList.add('badge-svg');
       const builtIn = host.querySelector('#badge-svg');

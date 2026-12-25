@@ -363,6 +363,7 @@ watch(
     debugEnabled: settings.debugMode,
     ffmpegBinPath: settings.ffmpegBinPath,
     ingestorApiBaseUrl: settings.ingestorApiBaseUrl,
+    localMediaPath: settings.localMediaPath,
     ingestorApiToken: settings.ingestorApiToken,
     casparcgExecutablePath: settings.casparcgExecutablePath,
     casparcgConfigFilename: settings.casparcgConfigFilename,
