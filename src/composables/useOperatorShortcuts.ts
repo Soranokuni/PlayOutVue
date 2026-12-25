@@ -8,6 +8,7 @@ import {
   type ShortcutScope,
   type TrimmerCommandContext
 } from '../services/commandRegistry';
+import { disarmGraphic } from './graphicsBarControl';
 
 export const activeScope = ref<ShortcutScope>('rundown');
 export const activeModalName = ref<string | null>(null);
@@ -132,7 +133,18 @@ export function classifyActiveScope(): ShortcutScope {
     return 'library';
   }
 
+  // On a graphic, Delete and the arrows are not for the row that is selected in the list.
+  if (active?.closest('[data-command-scope="graphics"]')) return 'global';
+
   return activeScope.value || 'global';
+}
+
+/** Graphics bar: Ctrl+G, Ctrl+1 to Ctrl+4, Ctrl+0. By the key itself, as a Greek layout types γ. */
+function graphicsCommandOf(event: KeyboardEvent): string | null {
+  if (!event.ctrlKey || event.altKey || event.shiftKey || event.metaKey) return null;
+  if (event.code === 'KeyG') return 'graphics.toggleBar';
+  if (event.code === 'Digit0') return 'graphics.allDown';
+  return /^Digit[1-4]$/.test(event.code) ? `graphics.favorite${event.code.slice(-1)}` : null;
 }
 
 /**
@@ -184,6 +196,7 @@ export function useOperatorShortcuts() {
   const handleKeyDown = async (event: KeyboardEvent) => {
     const target = event.target as HTMLElement | null;
     const scope = classifyActiveScope();
+    const hasDisarmed = event.key === 'Escape' && disarmGraphic();
 
     // 1. Text input handling: allow normal typing. Escape blurs the field but
     //    is NOT swallowed, so the owning dialog / trim panel can still close
@@ -230,6 +243,7 @@ export function useOperatorShortcuts() {
         activeModalName.value = null;
         return;
       }
+      if (hasDisarmed) return;
       if (rundown.selectedItemId || rundown.selectedItemIds.length > 0) {
         rundown.clearSelection();
         return;
@@ -290,6 +304,16 @@ export function useOperatorShortcuts() {
         await commandRegistry.execute(playlistCommandId, ctx);
         return;
       }
+    }
+
+    // 3d. Graphics bar. A held key counts once. Some dialogs exist only in the DOM.
+    const graphicsCommand = graphicsCommandOf(event);
+    if (graphicsCommand && (scope === 'rundown' || scope === 'library' || scope === 'global')) {
+      if (document.querySelector('[aria-modal="true"]')) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) await commandRegistry.execute(graphicsCommand, ctx);
+      return;
     }
 
     // Explicit Action Key Guard for Playback Take: Enter and Space are ignored (no playback)

@@ -349,6 +349,7 @@ pub struct TemplateDeployResult {
 pub const TEMPLATE_ADVISORY: &str = include_str!("../../public/templates/playout/advisory.html");
 pub const TEMPLATE_LOGO: &str = include_str!("../../public/templates/playout/logo.html");
 pub const TEMPLATE_ADVISORY_STUDIO: &str = include_str!("../../public/templates/playout/advisory_studio.html");
+pub const TEMPLATE_OVERLAY: &str = include_str!("../../public/templates/playout/overlay.html");
 pub const TEMPLATE_CRAWL: &str = include_str!("../../public/templates/playout/crawl.html");
 pub const TEMPLATE_GSAP: &str = include_str!("../../public/templates/playout/vendor/gsap.min.js");
 pub const TEMPLATE_ESR_PRESETS: &str = include_str!("../../public/templates/playout/esr_presets.json");
@@ -382,11 +383,29 @@ pub const ADVISORY_STUDIO: AdvisoryPage = AdvisoryPage {
     embedded: TEMPLATE_ADVISORY_STUDIO,
 };
 
+/// What CasparCG loads for `playout/overlay`: the graphics that an operator takes from the bar.
+pub const OVERLAY: AdvisoryPage = AdvisoryPage {
+    file: "overlay.html",
+    marker: r#"<meta name="aether-template" content="overlay-onair">"#,
+    embedded: TEMPLATE_OVERLAY,
+};
+
 impl AdvisoryPage {
     /// The page with the preset baked in: from the workspace when there is one, else the embedded copy.
     pub fn with_preset(&self, preset: Option<&serde_json::Value>) -> String {
         let rel = format!("public/templates/playout/{}", self.file);
         self.find_in(&crate::studio_server::resolve_all_workspace_targets(&rel), preset)
+    }
+
+    /// Why the file of this page in the template folder is not this page, if it is not.
+    fn problem_in(&self, template_dir: &Path) -> Option<String> {
+        let path = template_dir.join("playout").join(self.file);
+        let mut head = Vec::new();
+        let read = std::fs::File::open(&path).and_then(|file| std::io::Read::read_to_end(&mut std::io::Read::take(file, 4096), &mut head));
+        if let Err(why) = read {
+            return Some(format!("{}: {why}", path.display()));
+        }
+        (!String::from_utf8_lossy(&head).contains(self.marker)).then(|| format!("{} is from another version", path.display()))
     }
 
     fn find_in(&self, candidates: &[PathBuf], preset: Option<&serde_json::Value>) -> String {
@@ -512,6 +531,7 @@ fn write_template_files(
         (ADVISORY_LOGO.file.into(), logo.as_bytes()),
         (ADVISORY_ON_AIR.file.into(), on_air.as_bytes()),
         ("crawl.html".into(), TEMPLATE_CRAWL.as_bytes()),
+        (OVERLAY.file.into(), OVERLAY.embedded.as_bytes()),
         ("esr_presets.json".into(), TEMPLATE_ESR_PRESETS.as_bytes()),
         ("vendor/gsap.min.js".into(), TEMPLATE_GSAP.as_bytes()),
     ];
@@ -618,19 +638,23 @@ fn template_dir_of(info_paths: &str) -> Option<PathBuf> {
 
 /// The files decide, not the version of Aether: they stay the old ones until the next deploy.
 fn check_split_templates(template_dir: &Path) -> GraphicsTemplates {
-    let no = |reason: String| GraphicsTemplates { split: false, reason };
-    for page in [&ADVISORY_ON_AIR, &ADVISORY_LOGO] {
-        let path = template_dir.join("playout").join(page.file);
-        let mut head = Vec::new();
-        let read = std::fs::File::open(&path).and_then(|file| std::io::Read::read_to_end(&mut std::io::Read::take(file, 4096), &mut head));
-        if let Err(why) = read {
-            return no(format!("{}: {why}", path.display()));
-        }
-        if !String::from_utf8_lossy(&head).contains(page.marker) {
-            return no(format!("{} is from another version", path.display()));
-        }
+    match [&ADVISORY_ON_AIR, &ADVISORY_LOGO].iter().find_map(|page| page.problem_in(template_dir)) {
+        Some(reason) => GraphicsTemplates { split: false, reason },
+        None => GraphicsTemplates { split: true, reason: template_dir.display().to_string() },
     }
-    GraphicsTemplates { split: true, reason: template_dir.display().to_string() }
+}
+
+/// Why the engine that gave this reply to `INFO PATHS` cannot show `page`. A reply that names no
+/// folder is no reason: the engine itself refuses a page that it does not find.
+pub(crate) async fn engine_page_problem(info_paths: &str, page: &'static AdvisoryPage) -> Option<String> {
+    let dir = template_dir_of(info_paths)?;
+    // The folder can be on a share that does not answer.
+    let look = tokio::task::spawn_blocking(move || page.problem_in(&dir));
+    match tokio::time::timeout(std::time::Duration::from_secs(2), look).await {
+        Ok(Ok(problem)) => problem,
+        Ok(Err(why)) => Some(why.to_string()),
+        Err(_) => Some("the template folder does not answer".into()),
+    }
 }
 
 /// A take may wait for the engine to say where its templates are, and for that folder, which can be
@@ -1496,7 +1520,8 @@ mod tests {
         let preset = serde_json::json!({ "id": "default", "wordmark": "ΔΟΚΙΜΗ" });
         let TemplateDeployResult { deployed, skipped, failed, .. } = deploy_to(&target, &preset, false).unwrap();
         assert!(skipped.is_empty() && failed.is_empty(), "{skipped:?} {failed:?}");
-        assert_eq!(deployed.len(), 7 + TEMPLATE_FONTS.len());
+        assert_eq!(deployed.len(), 8 + TEMPLATE_FONTS.len());
+        assert_eq!(std::fs::read_to_string(target.join("overlay.html")).unwrap(), TEMPLATE_OVERLAY);
 
         for page in [&ADVISORY_ON_AIR, &ADVISORY_LOGO, &ADVISORY_STUDIO] {
             assert!(deployed.contains(&format!("playout/{}", page.file)));
@@ -1625,7 +1650,7 @@ mod tests {
             std::fs::create_dir_all(target.join(name).join("inside")).unwrap();
             target
         };
-        for name in ["advisory.html", "logo.html", "crawl.html"] {
+        for name in ["advisory.html", "logo.html", "crawl.html", "overlay.html"] {
             let target = blocked(name);
             let why = deploy_to(&target, &preset, true).unwrap_err();
             assert!(why.contains(&target.join(name).display().to_string()), "{why}");

@@ -1,5 +1,7 @@
 import type { useRundownStore } from '../stores/rundown';
 import { toggleLibraryCollapsed } from '../composables/usePanelLayout';
+import { pressFavorite, toggleGraphicsBar } from '../composables/graphicsBarControl';
+import { lowerAllFromAir } from '../composables/graphicsAirActions';
 
 export type ShortcutScope =
   | 'global'
@@ -852,4 +854,46 @@ commandRegistry.register({
       window.dispatchEvent(new CustomEvent('playout:open-inspector'));
     }
   }
+});
+
+commandRegistry.register({
+  id: 'graphics.toggleBar',
+  label: 'Open / Close Graphics Bar',
+  scopes: ['rundown', 'library', 'global'],
+  defaultShortcut: 'Ctrl+G',
+  category: 'View',
+  safety: 'safe',
+  paletteVisible: true,
+  isVisible: () => true,
+  isEnabled: () => true,
+  execute: () => toggleGraphicsBar()
+});
+
+// Not in the palette: it runs a command with Enter, and Enter never takes.
+for (const number of [1, 2, 3, 4] as const) {
+  commandRegistry.register({
+    id: `graphics.favorite${number}`,
+    label: `Arm / Take Favourite Graphic ${number}`,
+    scopes: ['rundown', 'library', 'global'],
+    defaultShortcut: `Ctrl+${number}`,
+    category: 'Global',
+    safety: 'playback',
+    paletteVisible: false,
+    isVisible: () => true,
+    isEnabled: () => true,
+    execute: () => pressFavorite(number)
+  });
+}
+
+commandRegistry.register({
+  id: 'graphics.allDown',
+  label: 'Take Off All Graphics of the Bar',
+  scopes: ['rundown', 'library', 'global'],
+  defaultShortcut: 'Ctrl+0',
+  category: 'Global',
+  safety: 'playback',
+  paletteVisible: false,
+  isVisible: () => true,
+  isEnabled: () => true,
+  execute: () => lowerAllFromAir()
 });

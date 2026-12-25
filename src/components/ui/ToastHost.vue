@@ -1,6 +1,9 @@
 <script setup lang="ts">
+import { ref, watch } from 'vue';
 import AppIcon from './AppIcon.vue';
-import { dismissToast, runToastAction, toasts, type ToastTone } from '../../lib/toasts';
+import { dismissToast, runToastAction, toasts, type Toast, type ToastTone } from '../../lib/toasts';
+import { moveFocus } from '../../lib/moveFocus';
+import { vTooltip } from '../../lib/tooltip';
 import type { IconName } from './icons';
 
 /**
@@ -16,23 +19,49 @@ const ICONS: Record<ToastTone, IconName> = {
   warning: 'alert',
   error: 'error',
 };
+
+/** A click that came from the keyboard has no detail. */
+const onAction = (toast: Toast, event: MouseEvent) => {
+  if (toast.action?.pointerOnly && event.detail === 0) return;
+  runToastAction(toast.id);
+};
+
+const host = ref<HTMLElement | null>(null);
+let cameFrom: HTMLElement | null = null;
+/** Without a `relatedTarget` the window itself got the focus back: the earlier place still counts. */
+const onFocusIn = ({ relatedTarget }: FocusEvent) => {
+  if (relatedTarget instanceof HTMLElement && !host.value?.contains(relatedTarget)) cameFrom = relatedTarget;
+};
+const onFocusOut = ({ relatedTarget }: FocusEvent) => {
+  if (relatedTarget && !host.value?.contains(relatedTarget as Node)) cameFrom = null;
+};
+
+// Before the toast leaves the page: with it in the page nothing falls to <body>.
+watch(toasts, (now, before) => {
+  const holder = host.value?.contains(document.activeElement) ? document.activeElement!.closest('.toast') : null;
+  const gone = before.find((toast) => String(toast.id) === holder?.getAttribute('data-toast-id'));
+  if (!gone || now.some((toast) => toast.id === gone.id)) return;
+  const back = cameFrom;
+  cameFrom = null;
+  if (!moveFocus(back)) gone.focusAfter?.();
+});
 </script>
 
 <template>
   <Teleport to="body">
-    <div class="toast-host" role="status" aria-live="polite">
+    <div ref="host" class="toast-host" role="status" aria-live="polite" @focusin="onFocusIn" @focusout="onFocusOut">
       <TransitionGroup name="toast">
-        <div v-for="toast in toasts" :key="toast.id" class="toast" :class="`tone-${toast.tone}`">
+        <div v-for="toast in toasts" :key="toast.id" class="toast" :data-toast-id="toast.id" :class="`tone-${toast.tone}`">
           <AppIcon class="toast-icon" :name="ICONS[toast.tone]" />
           <div class="toast-text">
-            <p class="toast-message">{{ toast.message }}</p>
+            <p v-tooltip="toast.hint ? { text: toast.hint } : null" class="toast-message">{{ toast.message }}</p>
             <p v-if="toast.detail" class="toast-detail">{{ toast.detail }}</p>
           </div>
           <button
             v-if="toast.action"
             type="button"
             class="btn btn--ghost btn--sm toast-action"
-            @click="runToastAction(toast.id)"
+            @click="onAction(toast, $event)"
           >
             <AppIcon name="undo" :size="14" />
             <span>{{ toast.action.label }}</span>

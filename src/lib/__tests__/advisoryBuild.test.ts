@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 // @ts-expect-error -- plain .mjs build script, no types
-import { buildAdvisory, TARGETS } from '../../../scripts/build-advisory.mjs';
+import { buildAdvisory, buildOverlay, OVERLAY, TARGETS } from '../../../scripts/build-advisory.mjs';
 
 /**
  * The advisory pages are generated from templates-src/advisory/ and the
@@ -57,6 +57,21 @@ describe('CG advisory: build output', () => {
             )
         );
         expect(baked).toEqual(sidecar);
+    });
+
+    it('writes the page of the graphics bar, which shares only the fonts', () => {
+        const built: string = buildOverlay();
+        expect(path.basename(OVERLAY.output)).toBe('overlay.html');
+        expect(fs.readFileSync(OVERLAY.output, 'utf-8') === built, 'overlay.html is out of date; run "npm run build:cg"').toBe(true);
+        // Rust looks for this text in the first few KB of the file that the engine has.
+        expect(built.slice(0, 1000)).toContain('<meta name="aether-template" content="overlay-onair">');
+        expect(built).not.toMatch(/@fonts\.css|@js|^\s*(?:export|import) |[^\r]\n|innerHTML|https?:/m);
+        // It loads once for every take: it stays small, and brings nothing but GSAP and the fonts.
+        expect(built.length).toBeLessThan(20_000);
+        expect(Array.from(built.matchAll(/src="([^"]+)"/g), (m) => m[1])).toEqual(['vendor/gsap.min.js']);
+        const faces = Array.from(built.matchAll(/url\('([^']+)'\)/g), (m) => m[1]!);
+        expect(faces.length).toBeGreaterThan(3);
+        for (const face of faces) expect(fs.existsSync(path.join(path.dirname(OVERLAY.output), face)), face).toBe(true);
     });
 
     it('sources every part the build concatenates', () => {

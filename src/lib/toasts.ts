@@ -27,6 +27,8 @@ export type ToastTone = 'success' | 'info' | 'warning' | 'error';
 export interface ToastAction {
   label: string;
   run: () => void;
+  /** It puts something on air: Enter and Space on the button do nothing. */
+  pointerOnly?: boolean;
 }
 
 export interface Toast {
@@ -35,7 +37,13 @@ export interface Toast {
   message: string;
   /** Optional detail, shown smaller under the message. */
   detail?: string;
+  /** Shown as a tooltip on the message, for example a name in full. */
+  hint?: string;
+  /** A new toast takes the place of the one with the same subject, and of its action. */
+  subject?: string;
   action?: ToastAction;
+  /** Gives the focus a place when the toast goes away with it and the place it came from is gone. */
+  focusAfter?: () => void;
 }
 
 const DEFAULT_TIMEOUT_MS = 4000;
@@ -66,7 +74,10 @@ export function dismissToast(id: number): void {
 
 export interface ToastOptions {
   detail?: string;
+  hint?: string;
+  subject?: string;
   action?: ToastAction;
+  focusAfter?: () => void;
   /** Overrides the tone's default lifetime. An Undo needs longer than 4 s. */
   timeoutMs?: number;
 }
@@ -78,10 +89,18 @@ export function showToast(
 ): number {
   const options: ToastOptions =
     typeof detailOrOptions === 'string' ? { detail: detailOrOptions } : detailOrOptions ?? {};
-  const { detail, action, timeoutMs } = options;
+  const { detail, hint, subject, action, focusAfter, timeoutMs } = options;
 
   const id = nextId++;
-  toasts.value = [...toasts.value, { id, tone, message, detail, action }];
+  const toast: Toast = { id, tone, message, detail, hint, subject, action, focusAfter };
+  const earlier = subject ? toasts.value.find((other) => other.subject === subject) : undefined;
+  if (earlier) {
+    clearTimeout(timers.get(earlier.id));
+    timers.delete(earlier.id);
+    toasts.value = toasts.value.map((other) => (other === earlier ? toast : other));
+  } else {
+    toasts.value = [...toasts.value, toast];
+  }
 
   const timeout = timeoutMs ?? (tone === 'error' ? ERROR_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
   timers.set(
