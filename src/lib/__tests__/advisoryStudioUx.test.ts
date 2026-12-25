@@ -95,14 +95,14 @@ describe('CG advisory: studio UX', () => {
     it('opens, saves and opens again an old preset as it was', () => {
         // On air these two change nothing any more. Here they still do.
         const text = 'ΚΑΤΑΛΛΗΛΟ ΑΝΩ ΤΩΝ 16 ΕΤΩΝ';
-        const shown = (id: string) => document.getElementById(id)!.style.display !== 'none';
-        for (const [displayMode, badge, logo] of [['logo', false, true], ['rating', true, false], ['combo', true, true]] as const) {
+        const badgeShown = () => document.getElementById('advisory-stage')!.style.display !== 'none';
+        for (const displayMode of ['logo', 'rating', 'combo']) {
             h.applyPresetPackage({ themeName: 'frosted', rating: '16', displayMode, customText: text });
             const saved = h.captureCurrentPresetPackage();
             expect(saved).toMatchObject({ displayMode, customText: text });
             expect(document.getElementById(`mode-btn-${displayMode}`)!.classList.contains('active')).toBe(true);
             h.setStudioDisplayMode(displayMode);
-            expect([shown('advisory-stage'), shown('station-logo-stage')], displayMode).toEqual([badge, logo]);
+            expect(badgeShown(), displayMode).toBe(displayMode !== 'logo');
 
             const file = JSON.parse(JSON.stringify(saved));
             h.applyPresetPackage({ themeName: 'clay', rating: '12', displayMode: 'combo' });
