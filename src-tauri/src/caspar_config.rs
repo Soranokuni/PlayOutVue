@@ -721,7 +721,8 @@ pub async fn deploy_caspar_templates<R: Runtime>(
         None => result.skipped.push("media/playout/emergency.png (no media folder configured)".into()),
     }
 
-    let _ = app.emit("caspar://template-deployed", preset.as_ref());
+    // Read again: a logo that was chosen during the deploy must not go back to the old one on air.
+    let _ = app.emit("caspar://template-deployed", crate::studio_server::load_saved_default_preset(&app));
 
     Ok(result)
 }

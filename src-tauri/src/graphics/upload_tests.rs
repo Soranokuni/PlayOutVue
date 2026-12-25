@@ -402,6 +402,14 @@ fn an_svg_is_counted_with_everything_it_repeats() {
     let many_shapes = format!(r#"<marker id="m">{}</marker>"#, rect.repeat(2000));
     let table: Vec<(&str, String)> = vec![
         ("xlink", nested(6, 10, group, |l| format!(r##"<use xlink:href="#i{l}"/>"##))),
+        ("a false id in front", format!("{}{}", (0..10).map(|l| format!(r#"<g xml:id="i{l}"/>"#)).collect::<String>(), nested(6, 10, group, |l| by_use(&format!("i{l}"))))),
+        ("a false reference behind", format!(r#"<g id="none"/>{}"#, nested(6, 10, group, |l| format!(r##"<use href="#i{l}" xlink:href="#none"/>"##)))),
+        ("a false reference in front", format!(r#"<g id="none"/>{}"#, nested(6, 10, group, |l| format!(r##"<use xlink:href="#none" href="#i{l}"/>"##)))),
+        ("a false reference of another", format!(r#"<g id="none"/>{}"#, nested(6, 10, group, |l| format!(r##"<use xlink:href="#i{l}" xmlns:z="urn:z" z:href="#none"/>"##)))),
+        ("a long path", format!(r#"<path id="i0" d="M0 0{long}"/>{}"#, by_use("i0").repeat(2000))),
+        ("a long path as a clip", format!(r#"<clipPath id="i0"><path d="M0 0{long}"/></clipPath>{}"#, r#"<path clip-path="url(#i0)"/>"#.repeat(2000))),
+        ("a long path in CSS", format!(r#"<path id="i0" style="d:path('M0 0{long}')"/>{}"#, by_use("i0").repeat(2000))),
+        ("a long text", format!(r#"<text id="i0">{}</text>{}"#, "a".repeat(100_000), by_use("i0").repeat(2000))),
         ("percent", nested(6, 10, group, |l| by_use(&format!("%69{l}")))),
         ("fill", nested(6, 10, |l| base("pattern", l), |l| format!(r#"<rect fill="url(#i{l})"/>"#))),
         ("stroke", nested(6, 10, |l| base("pattern", l), |l| format!(r#"<path style="stroke : URL( '#i{l}' ) red"/>"#))),
@@ -439,6 +447,32 @@ fn an_svg_is_counted_with_everything_it_repeats() {
     let two_uses = |copies: usize| svg(&format!(r#"<g id="i0"/>{}"#, by_use("i0").repeat(copies)));
     assert_eq!(desk.code(two_uses(2499).as_bytes()), "accepted");
     assert_eq!(desk.code(two_uses(2500).as_bytes()), "svg_too_complex");
+}
+
+#[test]
+fn an_svg_with_endless_dashes_is_refused() {
+    let desk = Desk::new();
+    let code = |inside: &str| desk.code(svg(inside).as_bytes());
+    // The drawing is 40 wide.
+    for inside in [
+        r#"<path stroke-dasharray=".001 .001" d="M0 0h9"/>"#,
+        r#"<g style="stroke-dasharray:.0005,.001px"><path d="M0 0h9"/></g>"#,
+        r#"<style>path{stroke-dasharray:1e-3}</style><path d="M0 0h9"/>"#,
+        r#"<path style="--x:.001;stroke-dasharray:var(--x)" d="M0 0h9"/>"#,
+    ] {
+        assert_eq!(code(inside), "svg_too_complex", "{inside}");
+    }
+    for dash in ["none", "0", "0 2.5", ".1,.1", "0.001 3"] {
+        assert_eq!(code(&format!(r#"<path stroke-dasharray="{dash}" d="M0 0h9"/>"#)), "accepted", "{dash}");
+    }
+}
+
+#[test]
+fn a_big_drawing_that_repeats_nothing_is_accepted() {
+    // As much as fits in the file: one traced outline, and one of many parts.
+    let desk = Desk::new();
+    assert_eq!(desk.code(svg(&format!(r#"<path d="M0 0{}"/>"#, " 1 1".repeat(127_000))).as_bytes()), "accepted");
+    assert_eq!(desk.code(svg(&format!(r#"<path d="M0 0{}"/>"#, " 12 34".repeat(20)).repeat(3000)).as_bytes()), "accepted");
 }
 
 #[test]

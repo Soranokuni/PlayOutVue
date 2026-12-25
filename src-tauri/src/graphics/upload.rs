@@ -314,6 +314,7 @@ fn check_raster(mime: &'static str, mut decoder: impl ImageDecoder, animated: bo
 // --- SVG ------------------------------------------------------------------------
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
+const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 
 /// What drawing programs write for themselves. A browser does nothing with it.
 const EDITOR_NS: &[&str] = &[
@@ -403,18 +404,25 @@ fn check_svg(text: &str) -> Result<SvgSize> {
                 }
                 if let Some(css) = &mut style {
                     css.push_str(&part);
+                } else if let Some(parent) = parents.last() {
+                    drawing.add_text(*parent, part.trim());
                 }
             }
             Event::CData(_) | Event::GeneralRef(_) if outside => return Err(broken_svg("it has text outside its root")),
             Event::CData(part) => {
+                let part = part.into_inner();
                 if let Some(css) = &mut style {
-                    css.push_str(&part.into_inner());
+                    css.push_str(&part);
+                } else if let Some(parent) = parents.last() {
+                    drawing.add_text(*parent, &part);
                 }
             }
             Event::GeneralRef(name) => {
                 let unescaped = quick_xml::escape::unescape(&format!("&{};", &*name)).map_err(broken_svg)?.into_owned();
                 if let Some(css) = &mut style {
                     css.push_str(&unescaped);
+                } else if let Some(parent) = parents.last() {
+                    drawing.add_text(*parent, &unescaped);
                 }
             }
             Event::Comment(_) => {}
@@ -443,6 +451,9 @@ fn check_svg(text: &str) -> Result<SvgSize> {
         }
         Err(TooMuch::Cycle) => return refuse("svg_too_complex", "The SVG has a part that draws itself."),
         Err(TooMuch::Levels) => return refuse("svg_too_complex", "The SVG has references inside references for too many levels."),
+    }
+    if size.as_ref().and_then(Option::as_ref).is_some_and(|size| drawing.has_dust(size.width, size.height)) {
+        return refuse("svg_too_complex", "The SVG has lines of dashes that are too short to see.");
     }
     match size {
         // The same first look as `read_svg_file`, which reads the logo for the page.
@@ -503,7 +514,13 @@ fn check_element(element: &BytesStart, names: &NamespaceResolver, is_root: bool)
         check_value(&value).map_err(|why| refusal("svg_link", format!("The SVG has {why}, in {key} on <{local}>.")))?;
         // In a style or a colour an escape is undone; in an id it is only a character.
         let value = if key == "id" || key == "class" { value.into_owned() } else { without_css_escapes(&value) };
-        attributes.push((key.to_string(), value));
+        // `xml:id` is no id and `other:href` no reference: a browser does not follow them, and the
+        // count must not either, or one of them hides the real one.
+        match namespace {
+            ResolveResult::Unbound => attributes.push((key.to_string(), value)),
+            ResolveResult::Bound(Namespace(XLINK_NS)) if key == "href" => attributes.push(("xlink:href".into(), value)),
+            _ => {}
+        }
     }
     Ok((name, attributes))
 }
@@ -519,6 +536,8 @@ fn is_own_id(reference: &str) -> bool {
 fn check_value(value: &str) -> std::result::Result<(), String> {
     const FORBIDDEN: &[&str] = &[
         "javascript:", "vbscript:", "data:", "http:", "https:", "file:", "@import", "@font-face", "expression(", "image-set(", "src(",
+        // These let a small file ask a browser for endless work.
+        ":has(", "@function",
     ];
     for text in [plain(value), plain(&without_css_escapes(value))] {
         if let Some(found) = FORBIDDEN.iter().find(|forbidden| text.contains(**forbidden)) {
