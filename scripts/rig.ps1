@@ -215,8 +215,9 @@ try {
             # Packed anew, never copied: a copied piece starts and ends at its own key frames, not at 10 s.
             $fields = if ($format -like '* i') { @('-flags', '+ildct+ilme', '-x264-params', $(if ($order -match '^b') { 'bff=1' } else { 'tff=1' })) } else { @() }
             $how = @('-map', '0:v:0', '-map', '0:a:0?', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '14', '-pix_fmt', 'yuv420p') + $fields + @('-c:a', 'aac', '-ac', '2')
+            # The name goes inside too: two files with the same bytes are one asset to the transcoder.
             foreach ($kind in 'whole', 'trim') {
-                [void]$wanted.Add(@{ Name = "$name-$kind"; Ext = '.mp4'; Args = @('-i', "`"$($file.FullName)`"", '-t', '10') + $how + @('-metadata', "title=$kind") })
+                [void]$wanted.Add(@{ Name = "$name-$kind"; Ext = '.mp4'; Args = @('-i', "`"$($file.FullName)`"", '-t', '10') + $how + @('-metadata', "title=$name-$kind") })
             }
         }
         if (-not $formats.Count) { throw "No video of 10 s or more in $Media." }
