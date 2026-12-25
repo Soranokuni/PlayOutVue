@@ -2252,4 +2252,101 @@ describe('the crawl', () => {
         await pass(3000);
         expect(engine.layers.has(33)).toBe(true);
     });
+
+    /** The next command that matches is answered only when `answer` runs. */
+    const slow = (at: RegExp) => {
+        let answer = () => {};
+        engine.late = { at, until: new Promise<void>((done) => { answer = done; }) };
+        return answer;
+    };
+
+    it('a STOP while the engine has not answered the start yet: it is off, and so is the button', async () => {
+        const answer = slow(/^ADD 33/);
+        const starting = aether.toggleCrawlTicker();
+        await pass(50);
+        await stop();
+        answer();
+        await starting;
+        expect(engine.layers.has(33)).toBe(false);
+        expect(settings.cgCrawlActive).toBe(false);
+    });
+
+    it('two clicks while the engine is slow to answer the first, then a new crawl: it stays', async () => {
+        await aether.toggleCrawlTicker();
+        const answer = slow(/^STOP 33/);
+        const leaving = aether.toggleCrawlTicker();
+        await pass(50);
+        await aether.toggleCrawlTicker();
+        answer();
+        await leaving;
+        await pass(3000);
+        expect(settings.cgCrawlActive).toBe(true);
+        expect(engine.layers.has(33)).toBe(true);
+    });
+
+    it('sends the text alone, unless something else is set', async () => {
+        clean();
+        await aether.toggleCrawlTicker();
+        await aether.updateCrawlTickerText();
+        expect(sent()).toEqual(['ADD 33 {"text":"ΕΚΤΑΚΤΟ"}', 'UPDATE 33 {"text":"ΕΚΤΑΚΤΟ"}']);
+        await aether.toggleCrawlTicker();
+        await pass(2000);
+        settings.updateSettings({ cgCrawlBadge: 'ΔΕΛΤΙΟ', cgCrawlSpeed: 90, cgCrawlEmergency: true });
+        clean();
+        await aether.toggleCrawlTicker();
+        await aether.updateCrawlTickerText();
+        const all = '{"text":"ΕΚΤΑΚΤΟ","badge":"ΔΕΛΤΙΟ","speed":90,"emergency":true}';
+        expect(sent()).toEqual([`ADD 33 ${all}`, `UPDATE 33 ${all}`]);
+    });
+
+    it('takes back what the page on air was told, and a new page starts from the text', async () => {
+        const plain = { cgCrawlBadge: '', cgCrawlSpeed: 0, cgCrawlEmergency: false };
+        settings.updateSettings({ cgCrawlBadge: 'ΔΕΛΤΙΟ', cgCrawlSpeed: 90, cgCrawlEmergency: true });
+        await aether.toggleCrawlTicker();
+        settings.updateSettings(plain);
+        clean();
+        await aether.updateCrawlTickerText();
+        await aether.updateCrawlTickerText();
+        const back = 'UPDATE 33 {"text":"ΕΚΤΑΚΤΟ","badge":"LIVE","speed":120,"emergency":false}';
+        expect(sent()).toEqual([back, back]);
+        await aether.toggleCrawlTicker();
+        await pass(2000);
+        clean();
+        await aether.toggleCrawlTicker();
+        expect(sent()).toEqual(['ADD 33 {"text":"ΕΚΤΑΚΤΟ"}']);
+    });
+
+    it('a new engine gets everything back', async () => {
+        settings.updateSettings({ cgCrawlBadge: 'ΔΕΛΤΙΟ', cgCrawlSpeed: 90, cgCrawlEmergency: true });
+        await aether.toggleCrawlTicker();
+        const before = engine.layers.get(33);
+        aether.isCasparConnected.value = false;
+        engine.layers.clear();
+        const connected = aether.casparPlayoutService.connect();
+        await pass(500);
+        await connected;
+        await pass(3000);
+        expect(engine.layers.get(33)).toEqual(before);
+        expect(before!.data).toEqual({ text: 'ΕΚΤΑΚΤΟ', badge: 'ΔΕΛΤΙΟ', speed: 90, emergency: true });
+    });
+
+    it('a new Aether finds its crawl on air, and can still take the emergency back', async () => {
+        settings.updateSettings({ cgCrawlEmergency: true });
+        await aether.toggleCrawlTicker();
+        const page = engine.layers.get(33);
+        const { cgCrawlText, cgCrawlEmergency, cgCrawlActive } = settings;
+        setActivePinia(createPinia());
+        await start({ connect: false });
+        settings.updateSettings({ cgCrawlText, cgCrawlEmergency, cgCrawlActive });
+        clean();
+        const connected = aether.casparPlayoutService.connect();
+        await pass(500);
+        await connected;
+        await pass(3000);
+        expect(engine.layers.get(33)).toBe(page);
+        settings.updateSettings({ cgCrawlEmergency: false });
+        clean();
+        await aether.updateCrawlTickerText();
+        expect(sent()).toEqual(['UPDATE 33 {"text":"ΕΚΤΑΚΤΟ","emergency":false}']);
+    });
 });

@@ -56,10 +56,24 @@ for (const name of ['setTimeout', 'setInterval', 'requestAnimationFrame']) {
 }
 </script>`
 
+/**
+ * The crawl of 3.x moved itself, frame by frame, by the clock of the page. Here both are
+ * driven by hand (`move` in host.js), 50 frames a second. `/live/` leaves them alone.
+ */
+const FRAMES = `<script>
+window.__timers = []
+window.__frames = { now: 0, asked: 0, waiting: new Map() }
+performance.now = () => __frames.now
+window.requestAnimationFrame = (run) => (__frames.waiting.set(++__frames.asked, run), __frames.asked)
+window.cancelAnimationFrame = (id) => __frames.waiting.delete(id)
+window.Date = class extends Date { constructor() { super(2026, 0, 1, 12, 34) } }
+</script>`
+
 function answer(request, response) {
   const url = decodeURIComponent(new URL(request.url, 'http://x').pathname)
+  const watch = !url.endsWith('/crawl.html') ? WATCH : url.startsWith('/live/') ? '' : FRAMES
   const send = (type, body) => {
-    if (type === TYPES['.html'] && url !== '/host.html') body = String(body).replace(/<head[^>]*>/, (head) => head + WATCH)
+    if (type === TYPES['.html'] && url !== '/host.html') body = String(body).replace(/<head[^>]*>/, (head) => head + watch)
     response.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' }).end(body)
   }
   if (url === '/host.html') return send(TYPES['.html'], HOST)
@@ -189,8 +203,8 @@ function pixelsOf(base64) {
   return { out, size }
 }
 
-/** Largest difference of one colour value, and how many pixels differ. */
-export function pixelDifference(a, b) {
+/** Largest difference of one colour value, and how many pixels differ by more than `slight`. */
+export function pixelDifference(a, b, slight = 0) {
   const [x, y] = [pixelsOf(a), pixelsOf(b)]
   if (x.size !== y.size || x.out.length !== y.out.length) return { pixels: Infinity, most: 255 }
   let pixels = 0
@@ -198,7 +212,7 @@ export function pixelDifference(a, b) {
   for (let i = 0; i < x.out.length; i += x.size) {
     let d = 0
     for (let c = 0; c < x.size; c++) d = Math.max(d, Math.abs(x.out[i + c] - y.out[i + c]))
-    if (d) pixels++
+    if (d > slight) pixels++
     if (d > most) most = d
   }
   return { pixels, most }

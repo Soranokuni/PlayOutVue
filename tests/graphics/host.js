@@ -33,7 +33,14 @@ async function load(name, urls) {
 
 function move(side, now) {
   side.now = now
-  for (const { gsap, doc, started, timers } of side.layers) {
+  for (const { win, gsap, doc, started, timers } of side.layers) {
+    const frames = win.__frames
+    while (frames && frames.now + 20 <= Math.round(now * 1000)) {
+      frames.now += 20
+      const due = [...frames.waiting.values()]
+      frames.waiting.clear()
+      due.forEach((run) => run(frames.now))
+    }
     if (timers.length) throw new Error(`The template used ${timers[0]}. Use GSAP or CSS, which this test can follow.`)
     if (gsap) {
       gsap.updateRoot(now + gsap.globalTimeline.startTime())
@@ -245,4 +252,4 @@ function standsStill(name, payloads, text, mid, until, step) {
   return { from: from * step, to: to * step }
 }
 
-Object.assign(window, { load, update, stop, seek, show, compare, texts, standsStill })
+Object.assign(window, { load, move, update, stop, seek, show, compare, texts, standsStill })

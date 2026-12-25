@@ -28,6 +28,7 @@ import {
 } from '../lib/forkQueue';
 import casparLayers from '../lib/casparLayers.json';
 import { STATION_LOGO_EVENT, type StationLogo } from './graphicsBank';
+import { crawlPayload, type CrawlPayload } from '../lib/crawlPayload';
 import { advisoryStyleKey, advisoryTemplateName, buildAdvisoryCgData, createAdvisorySvgCache, type AdvisorySvgs } from '../lib/advisoryPayload';
 import {
     ADVISORY_TEMPLATE,
@@ -3556,14 +3557,17 @@ async function reconcileGraphicsLayers(freshEngine: boolean): Promise<{ isBadgeU
         const crawl = await probeLayerOccupancy(CASPAR_LAYERS.crawl);
         if (crawl === 'empty' || (freshEngine && crawl !== 'present')) {
             console.info('[CasparCG] Restoring the crawl on layer', CASPAR_LAYERS.crawl);
+            crawlTold = crawlPayload(settings);
             await invoke('caspar_cg_add', {
                 channel: PROGRAM_CHANNEL,
                 layer: CASPAR_LAYERS.crawl,
                 template: settings.cgCrawlTemplate || 'playout/crawl',
                 play: true,
-                data: { text: settings.cgCrawlText || '' }
+                data: crawlTold
             }).catch((error: unknown) => console.warn('[CasparCG] Failed to restore the crawl', error));
         }
+        // It was on air before this Aether opened, with the settings as they were saved.
+        crawlTold ??= crawlPayload(settings);
     }
     return { isBadgeUnknown: badge.occupancy === 'unknown' && !isIdle };
 }
@@ -5277,6 +5281,9 @@ function cancelCrawlClear() {
     crawlClearTimer = null;
 }
 
+/// What the page on layer 33 has had from us, see `crawlPayload`.
+let crawlTold: CrawlPayload | null = null;
+
 /// Toggle the on-demand crawl (layer 33, CG template). Uses the typed CG commands
 /// so the payload is serde-serialized (fixes the broken hand-rolled `escapeJson`
 /// that corrupted crawls with quotes/newlines/emoji — plan §B). No MIXER on the
@@ -5287,26 +5294,30 @@ export const toggleCrawlTicker = async () => {
     const settings = getSettingsSnapshot();
     const crawlLayer = CASPAR_LAYERS.crawl;
 
+    // The state changes before the engine answers: a STOP or another click meanwhile has to see it.
     if (settings.cgCrawlActive) {
+        settings.updateSettings({ cgCrawlActive: false });
+        pushCheckpoint('crawl-off');
         await invoke('caspar_cg_stop', { channel: PROGRAM_CHANNEL, layer: crawlLayer }).catch(() => {});
+        if (settings.cgCrawlActive) return;
+        cancelCrawlClear();
         crawlClearTimer = setTimeout(async () => {
             crawlClearTimer = null;
             await invoke('caspar_clear_layer', { channel: PROGRAM_CHANNEL, layer: crawlLayer }).catch(() => {});
         }, 1000);
-        settings.updateSettings({ cgCrawlActive: false });
-        pushCheckpoint('crawl-off');
     } else {
+        settings.updateSettings({ cgCrawlActive: true });
+        pushCheckpoint('crawl-on');
+        crawlTold = crawlPayload(settings);
         await invoke('caspar_cg_add', {
             channel: PROGRAM_CHANNEL,
             layer: crawlLayer,
             template: settings.cgCrawlTemplate || 'playout/crawl',
             play: true,
-            data: { text: settings.cgCrawlText || '' }
+            data: crawlTold
         }).catch((e: any) => {
             console.warn('[CasparCG] Failed to add crawl CG', e);
         });
-        settings.updateSettings({ cgCrawlActive: true });
-        pushCheckpoint('crawl-on');
     }
 };
 
@@ -5315,10 +5326,11 @@ export const updateCrawlTickerText = async () => {
     const settings = getSettingsSnapshot();
     const crawlLayer = CASPAR_LAYERS.crawl;
     if (settings.cgCrawlActive) {
+        crawlTold = crawlPayload(settings, crawlTold);
         await invoke('caspar_cg_update', {
             channel: PROGRAM_CHANNEL,
             layer: crawlLayer,
-            data: { text: settings.cgCrawlText || '' }
+            data: crawlTold
         }).catch((e: any) => {
             console.warn('[CasparCG] Failed to update crawl CG', e);
         });
