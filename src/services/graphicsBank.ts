@@ -139,6 +139,11 @@ export interface ImportedAsset extends GraphicAsset {
   warnings: Array<'no_alpha' | 'no_view_box'>;
 }
 
+export interface AssetData {
+  mime: GraphicAsset['mime'];
+  base64: string;
+}
+
 /** What the calls for pictures reject with. `detail` is English, for when a code has no translation. */
 export interface AssetRefusal {
   code:
@@ -211,6 +216,9 @@ export const importAssetBytes = (name: string, base64: string) =>
   invoke<ImportedAsset>('bank_import_asset_bytes', { name, base64 });
 
 export const assetInfo = (sha256: string) => invoke<GraphicAsset | null>('bank_asset_info', { sha256 });
+
+/** The bytes of a picture. For an `<img>` only: an SVG never goes into the page as markup. */
+export const assetData = (sha256: string) => invoke<AssetData>('bank_asset_data', { sha256 });
 
 /** Changes the station logo on air, so ask first. `null` brings back the logo of the look. */
 export const setStationLogo = (sha256: string | null) => invoke<StationLogo>('graphics_set_logo', { sha256 });

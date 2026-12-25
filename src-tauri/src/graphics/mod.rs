@@ -30,6 +30,7 @@ pub(crate) use bank::KINDS;
 pub use upload::{Imported, Refusal, StationLogo};
 
 use bank::Bank;
+use base64::Engine;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -277,6 +278,26 @@ pub async fn bank_import_asset_bytes<R: Runtime>(app: AppHandle<R>, name: String
 #[tauri::command]
 pub async fn bank_asset_info<R: Runtime>(app: AppHandle<R>, sha256: String) -> Result<Option<Asset>, String> {
     run(&app, move |bank| bank.asset(&sha256)).await
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AssetData {
+    pub mime: String,
+    pub base64: String,
+}
+
+/// The bytes of a picture, for a screen to show.
+#[tauri::command]
+pub async fn bank_asset_data<R: Runtime>(app: AppHandle<R>, sha256: String) -> Result<AssetData, Refusal> {
+    run_upload(&app, move |bank| asset_data(bank, &sha256)).await
+}
+
+fn asset_data(bank: &Bank, sha: &str) -> Result<AssetData, Refusal> {
+    let Some(asset) = bank.asset(sha)? else {
+        return Err(upload::refusal("asset_unknown", "The picture is not in the graphics bank."));
+    };
+    let bytes = bank.read_asset(sha)?;
+    Ok(AssetData { mime: asset.mime, base64: base64::engine::general_purpose::STANDARD.encode(bytes) })
 }
 
 /// Makes a picture of the bank the station logo; without one, the logo of the look comes back.

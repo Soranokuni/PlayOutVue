@@ -36,6 +36,7 @@ import SecretField from './SecretField.vue';
 import SegmentedControl from './ui/SegmentedControl.vue';
 import { setGraphicsBarView } from '../composables/graphicsBarControl';
 import { t } from '../i18n';
+import type { BrandData } from '../services/brandKit';
 import { THEMES, DEFAULT_THEME_ID, type ThemeDefinition, type ThemeId } from '../config/themes';
 import { applyTheme, applyUiScale } from '../lib/theme';
 import AppIcon from './ui/AppIcon.vue';
@@ -53,6 +54,8 @@ const { component: DeckLinkWizard, preload: preloadDeckLinkWizard } = lazyCompon
     () => import('./DeckLinkWizard.vue'),
 );
 
+const { component: BrandKitSettings } = lazyComponent('BrandKitSettings', () => import('./settings/BrandKitSettings.vue'));
+
 const props = defineProps({
   isOpen: Boolean,
   /** The rail section to open on, e.g. the engine from the connection chip. */
@@ -63,6 +66,8 @@ const emit = defineEmits(['close']);
 const settings = useSettingsStore();
 const showCasparConfigurator = ref(false);
 const showDecklinkWizard = ref(false);
+/** What waits for the Save of the Brand Kit, also while another section is open. Not part of Save here. */
+const brandUnsaved = ref<Partial<BrandData> | null>(null);
 /**
  * UI §4.1: a left rail of groups replaces three emoji tabs holding
  * twelve sections. The class stays `settings-tab-btn` because
@@ -608,6 +613,7 @@ watch(
             mapLocalState();
             mapPerformance();
             keyDrafts.value = noKeys();
+            brandUnsaved.value = null;
             savedSnapshot.value = snapshotOf(localState.value);
             connectionProbe.value = { state: 'idle', message: '' };
             void refreshStudioPresetState();
@@ -888,7 +894,13 @@ const saveSettings = async () => {
     savedSnapshot.value = snapshotOf(localState.value);
     isSaving.value = false;
     if (graphicsProblem) showToast(`Settings saved, but not the graphics. ${graphicsProblem}`, 'error');
-    else showToast('Settings saved');
+    else if (!brandUnsaved.value) showToast('Settings saved');
+    if (brandUnsaved.value) {
+        // Closing now would drop them.
+        showToast(t('brand.settingsSavedNotKit'), 'warning');
+        activeSection.value = 'graphics';
+        return;
+    }
     emit('close');
 };
 
@@ -899,6 +911,7 @@ const discardAndClose = () => {
     mapLocalState();
     mapPerformance();
     keyDrafts.value = noKeys();
+    brandUnsaved.value = null;
     savedSnapshot.value = snapshotOf(localState.value);
     emit('close');
 };
@@ -1041,7 +1054,7 @@ const openTemplateDir = async () => {
     :open="isOpen"
     size="lg"
     title="Settings"
-    :dirty="isDirty"
+    :dirty="isDirty || !!brandUnsaved"
     dirty-prompt="Discard unsaved settings?"
     @close="discardAndClose"
   >
@@ -1680,6 +1693,11 @@ const openTemplateDir = async () => {
             <p class="field-hint">
               When off, the logo layer is cleared on stop. Its artwork and position come from CG Studio.
             </p>
+          </section>
+
+          <section class="settings-section">
+            <h3 class="section-title">Brand Kit</h3>
+            <BrandKitSettings v-model:unsaved="brandUnsaved" />
           </section>
 
           <section class="settings-section">

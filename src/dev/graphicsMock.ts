@@ -2,7 +2,8 @@ import { watch } from 'vue';
 import { isCasparConnected, isCasparPlaying } from '../services/caspar';
 import type { AirGraphic } from '../lib/graphicsAir';
 import { graphicLayerOf, isSamePlace } from '../lib/graphicsAir';
-import type { Graphic, GraphicContent, GraphicInput, GraphicKind, GraphicPatch } from '../services/graphicsBank';
+import type { Graphic, GraphicContent, GraphicInput, GraphicKind, GraphicPatch, GraphicVersion } from '../services/graphicsBank';
+import type { Brand, BrandData, BrandLogo } from '../services/brandKit';
 import { useRundownStore, type ComplianceRating } from '../stores/rundown';
 
 /**
@@ -42,6 +43,9 @@ let isEngineAway = false;
 let nextFailure = '';
 let isStuck = false;
 let airDelay = 0;
+let brand: Brand;
+let brandHistory: { about: GraphicVersion; data: BrandData }[] = [];
+let brandFailure = '';
 /** Every command that the page sent, for a look at what a click does. */
 export const calls: string[] = [];
 
@@ -75,6 +79,38 @@ const emit = (event: string, payload: unknown) =>
   listeners.forEach((listener, id) => listener.event === event && callbacks.get(listener.callback)?.({ event, id, payload }));
 const heard = () => emit('graphics://air', [...onAir]);
 
+/** Plain rectangles. They are not the logo of anybody. */
+const SAMPLES = [
+  { name: 'Δείγμα 1', color: '#b45309', width: 400, height: 100, background: 'light', medium: 'Οθόνη', note: '', minPx: 120 },
+  { name: 'Δείγμα 2', color: '#a5b4fc', width: 120, height: 200, background: 'dark', medium: 'Κοινωνικά δίκτυα', note: 'Μόνο σε σκούρο φόντο', minPx: 0 },
+  { name: 'Δείγμα 3 με ένα όνομα που δεν χωράει στην κάρτα', color: '#0f766e', width: 200, height: 200, background: 'any', medium: '', note: '', minPx: 48 },
+] as const;
+const sampleLogos = (): BrandLogo[] =>
+  SAMPLES.map(({ name, width, height, background, medium, note, minPx }, i) => ({
+    name, width, height, background, medium, note, minPx,
+    sha256: String(i + 1).repeat(64),
+    mime: 'image/svg+xml',
+    hasAlpha: i > 0,
+    source: `sample-${i + 1}.svg`,
+    official: true,
+    bytesPath: '',
+  }));
+const SAMPLE_DATA: BrandData = {
+  colors: [{ name: 'Δείγμα χρώματος 1', value: '#b45309' }, { name: 'Δείγμα χρώματος 2', value: '#0f766e' }],
+  fonts: [{ family: 'Inter', role: 'Τίτλοι' }, { family: 'Roboto Mono', role: 'Ώρα' }],
+  positions: { action_pct: 3.5, title_pct: 5, ticker_pct: 12 },
+};
+const NO_DATA: BrandData = { colors: [], fonts: [], positions: { action_pct: 3.5, title_pct: 5 } };
+const addBrandData = (data: BrandData, note = '') => {
+  const about: GraphicVersion = { version: brand.version + 1, createdAt: Date.now(), createdBy: 'operator', note };
+  brandHistory = [{ about, data: structuredClone(data) }, ...brandHistory];
+  brand = { ...brand, version: about.version, data: structuredClone(data) };
+};
+const brandNow = () => {
+  if (brandFailure) throw { code: brandFailure, detail: 'The English detail of the mock.' };
+  return structuredClone(brand);
+};
+
 /** What Rust answers. An unknown command fails, as it does without this file. */
 const commands: Record<string, (args: any) => unknown> = {
   'plugin:event|listen': ({ event, handler }) => {
@@ -104,6 +140,38 @@ const commands: Record<string, (args: any) => unknown> = {
     emit('graphics://bank-changed', id);
     return bank.find((graphic) => graphic.id === id);
   },
+  bank_asset_data: ({ sha256 }) => {
+    const sample = SAMPLES[Number(sha256[0]) - 1];
+    if (!sample) throw { code: 'asset_unknown', detail: 'The picture is not in the graphics bank.' };
+    const { color, width, height } = sample;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><rect width="100%" height="100%" fill="${color}"/></svg>`;
+    return { mime: 'image/svg+xml', base64: btoa(svg) };
+  },
+  'plugin:dialog|open': () => 'E:/sample-kit',
+  brand_get: brandNow,
+  brand_versions: () => brandNow() && brandHistory.map(({ about }) => about),
+  brand_set: ({ data }) => {
+    brandNow();
+    addBrandData(data);
+    return brandNow();
+  },
+  brand_restore: ({ version }) => {
+    brandNow();
+    addBrandData(brandHistory.find(({ about }) => about.version === version)!.data, `Επαναφορά της έκδοσης ${version}`);
+    return brandNow();
+  },
+  brand_logo_remove: ({ sha256 }) => {
+    brandNow();
+    brand.logos = brand.logos.filter((logo) => logo.sha256 !== sha256);
+    return brandNow();
+  },
+  brand_import: () => {
+    brandNow();
+    brand.logos = sampleLogos();
+    const imported = brand.logos.map((logo) => ({ ...logo, warnings: logo.hasAlpha ? [] : ['no_alpha'] }));
+    return { brand: brandNow(), imported };
+  },
+  brand_export: () => brandNow().logos.length,
   graphics_on_air: async () => {
     if (airDelay) await new Promise((resolve) => setTimeout(resolve, airDelay));
     return [...onAir];
@@ -163,6 +231,11 @@ export function start() {
   isStuck = false;
   airDelay = 0;
   isBankBroken = false;
+  brandFailure = '';
+  brandHistory = [];
+  brand = { version: 0, data: NO_DATA, logos: sampleLogos() };
+  addBrandData(NO_DATA);
+  addBrandData(SAMPLE_DATA, 'Εισαγωγή');
   ROWS.forEach((row, i) => add(row, i < 4 ? ((i + 1) as 1 | 2 | 3 | 4) : null));
   const page = window as any;
   page.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: (_event: string, id: number) => listeners.delete(id) };
@@ -216,6 +289,17 @@ export function bankReadable(isReadable: boolean) {
 export function empty() {
   bank = [];
   emit('graphics://bank-changed', null);
+}
+
+/** A Brand Kit with nothing in it. Open the Settings after it. */
+export function brandEmpty() {
+  brandHistory = [];
+  brand = { version: 0, data: NO_DATA, logos: [] };
+}
+
+/** Every call of the Brand Kit is refused with this code, or none is. */
+export function brandRefuses(code = 'bank_unavailable') {
+  brandFailure = code;
 }
 
 /** A row with this rating plays, for the chip of the badge. */
