@@ -2,7 +2,7 @@
 import { describe, it, expect } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
-import { buildAdvisoryCgData, NO_ADVISORY_SVGS } from '../advisoryPayload';
+import { buildAdvisoryCgData, NO_ADVISORY_SVGS, splitGraphicsData } from '../advisoryPayload';
 
 /**
  * Who draws the logo, and what an update repeats. The pages run here with the
@@ -172,6 +172,20 @@ describe.each(['advisory.html', 'logo.html'])('the first paint of %s', (file) =>
     const isLogoPage = file === 'logo.html';
     const badge = () => !isLogoPage && el('advisory-stage').style.display !== 'none';
 
+    it('comes with the data that Aether really sends to it, at once', () => {
+        const page = open(file, { engine: true });
+        const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9"><rect id="ours" width="9" height="9"/></svg>';
+        const { logo, badge } = splitGraphicsData(payload({ customLogoSvg: svg }) as any);
+        page.update(isLogoPage ? logo : badge);
+        page.play();
+        expect(waits()).toBe(false);
+        page.pass(3);
+        expect(el('station-logo-stage').style.display).toBe(isLogoPage ? 'flex' : 'none');
+        expect(tag()).toBe(isLogoPage ? 'MOVIE TIME' : '');
+        expect(!!el('station-logo-container').querySelector('[id$="ours"]')).toBe(isLogoPage);
+        if (!isLogoPage) expect(el('stencil-text').textContent).toBe('16');
+    });
+
     it('waits in the engine for the data of the row, however long it takes', () => {
         const page = open(file, { engine: true });
         page.pass(60);
@@ -228,6 +242,17 @@ describe.each(['advisory.html', 'logo.html'])('the first paint of %s', (file) =>
     it('comes at once in a browser', () => {
         open(file);
         expect(waits()).toBe(false);
+    });
+
+    it('keeps what is on air when a later update cannot be read', () => {
+        const page = open(file, { engine: true });
+        const { logo, badge } = splitGraphicsData(payload() as any);
+        page.update(isLogoPage ? logo : badge);
+        page.pass(3);
+        const before = document.body.innerHTML;
+        for (const broken of ['{"rating":"12","logo_layer":30,', '', 'x']) page.update(broken);
+        page.pass(0.5);
+        expect(document.body.innerHTML).toBe(before);
     });
 
     it.runIf(!isLogoPage)('brings no second logo when broken data says that layer 30 has it', () => {
