@@ -211,11 +211,17 @@ export function useOperatorShortcuts() {
       requireTakeConfirmation: requireTakeConfirmation.value
     };
 
-    // 2. Global Escape cascade. The trim panel closes itself on Escape.
+    // 2. Global Escape cascade. The trim panel handles its own Escape, unless
+    // nothing in it has focus: then the key never reaches it.
     if (event.key === 'Escape') {
-      if (scope === 'trimmer' && ctx.trimmer) return;
+      const inTrimmer = scope === 'trimmer' && ctx.trimmer;
+      if (inTrimmer && event.target !== document.body) return;
       event.preventDefault();
       event.stopPropagation();
+      if (inTrimmer) {
+        inTrimmer.onClose?.();
+        return;
+      }
       if (activeModalName.value === 'command-palette') {
         closeCommandPalette();
         return;

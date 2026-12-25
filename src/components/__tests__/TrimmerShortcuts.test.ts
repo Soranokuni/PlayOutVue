@@ -103,4 +103,11 @@ describe('trimmer shortcuts', () => {
     expect(activeTrimmerContext.value).toBeNull();
     expect(classifyActiveScope()).toBe('rundown');
   });
+
+  it('closes on Escape also when nothing in it has focus', async () => {
+    (document.activeElement as HTMLElement | null)?.blur();
+    expect(document.activeElement).toBe(document.body);
+    await press('Escape');
+    expect(wrapper.emitted('close')).toHaveLength(1);
+  });
 });

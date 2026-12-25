@@ -732,6 +732,7 @@ const trimmerContext: TrimmerCommandContext = {
   onNudge: nudgeMarkerBoundary,
   onSave: () => saveNonDestructive(),
   onRevert: revertTrimToBaseline,
+  onClose: () => emit('close'),
 };
 watch(() => props.isOpen && !!item.value, (open) => {
   activeTrimmerContext.value = open ? trimmerContext : null;
