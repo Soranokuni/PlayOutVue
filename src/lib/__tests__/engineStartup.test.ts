@@ -14,6 +14,13 @@ describe('starting CasparCG with the app', () => {
         expect(startsEngineAtLaunch(true, false)).toBe(false);
     });
 
+    it('connects also when the engine could not start', () => {
+        const start = app.indexOf('if (startsEngineAtLaunch(');
+        const branch = app.slice(start, app.indexOf('} else {', start));
+        expect(branch.indexOf('.catch(')).toBeGreaterThan(-1);
+        expect(branch.indexOf('.catch(')).toBeLessThan(branch.indexOf('.then(() => service.connect())'));
+    });
+
     it('is the only thing App.vue asks at launch', () => {
         expect(app).toContain('if (startsEngineAtLaunch(isRunning, settings.casparAutoStart))');
         expect(app).not.toMatch(/casparAutoStart \|\|/);

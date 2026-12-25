@@ -74,7 +74,7 @@ Aether is the engine's supervisor when it launched it.
 
 | Setting (Playout engine › Supervision) | Default | Effect |
 |---|---|---|
-| Start the server when Aether launches | off | Start the engine at launch. Off = a stopped engine stays stopped until somebody starts it. |
+| Start the server when Aether launches | off; on after an upgrade from 3.x | Start the engine at launch. Off = a stopped engine stays stopped until somebody starts it. 3.x started it whatever the setting said, so the first start after the upgrade turns it on. From then on Aether keeps what you choose. |
 | Leave the server running when Aether exits | on | 24/7 continuity. Off = the engine is tied to Aether and dies with it. |
 | Relaunch the server after a crash | on | Backoff 0.5 s → 2 s → 5 s. More than 3 crashes in 60 s trips the breaker (**Crash loop**); clear it with **Relaunch & Reset** on the connection chip. |
 | Resume the clip from its crash-time position | on | After a relaunch, Aether resumes the on-air clip at its position, or takes the next row if it had ended. |

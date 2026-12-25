@@ -880,10 +880,15 @@ onMounted(async () => {
                       processState.value === 'external_running';
 
     if (startsEngineAtLaunch(isRunning, settings.casparAutoStart)) {
+      // Also when it could not start: there may be no engine on this PC, or
+      // something else may open the port a little later.
       startCasparServer()
-        .then(() => service.connect())
         .catch((error) => {
           console.warn('[Playout] Auto-start CasparCG failed:', error);
+        })
+        .then(() => service.connect())
+        .catch((error) => {
+          console.warn('[Playout] Auto-connect to CasparCG failed:', error);
         });
     } else {
       service.connect().catch((error) => {

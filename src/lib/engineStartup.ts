@@ -7,3 +7,18 @@
  */
 export const startsEngineAtLaunch = (isRunning: boolean, autoStart: boolean): boolean =>
   !isRunning && autoStart;
+
+/**
+ * 3.x started a stopped engine whatever the setting said. A station that comes
+ * from there keeps that: the setting turns on once, and from then on it is the
+ * operator's. `casparAutoStartIsTheOperators` is missing from what 3.x stored,
+ * and 3.x carries it along unread, so going back and forth decides nothing again.
+ */
+export function keepStartingAfterUpgrade(
+  state: { casparAutoStart?: boolean; casparAutoStartIsTheOperators?: boolean },
+  hadSettings: boolean,
+): void {
+  if (state.casparAutoStartIsTheOperators) return;
+  if (hadSettings) state.casparAutoStart = true;
+  state.casparAutoStartIsTheOperators = true;
+}
