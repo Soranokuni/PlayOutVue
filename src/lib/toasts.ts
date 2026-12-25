@@ -27,6 +27,8 @@ export type ToastTone = 'success' | 'info' | 'warning' | 'error';
 export interface ToastAction {
   label: string;
   run: () => void;
+  /** It puts something on air: Enter and Space on the button do nothing. */
+  pointerOnly?: boolean;
 }
 
 export interface Toast {

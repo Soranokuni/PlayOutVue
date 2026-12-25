@@ -32,6 +32,9 @@ import BaseButton from './ui/BaseButton.vue';
 import ModalFooterActions from './ui/ModalFooterActions.vue';
 import RadioCardGroup from './ui/RadioCardGroup.vue';
 import SecretField from './SecretField.vue';
+import SegmentedControl from './ui/SegmentedControl.vue';
+import { setGraphicsBarView } from '../composables/graphicsBarControl';
+import { t } from '../i18n';
 import { THEMES, DEFAULT_THEME_ID, type ThemeDefinition, type ThemeId } from '../config/themes';
 import { applyTheme, applyUiScale } from '../lib/theme';
 import AppIcon from './ui/AppIcon.vue';
@@ -1087,6 +1090,32 @@ const openTemplateDir = async () => {
                 { value: 'comfortable', title: 'Comfortable', badge: 'Recommended', description: '40 px rows — the default for a desk monitor.' },
                 { value: 'large', title: 'Large', badge: 'Wall monitor', description: '48 px rows, larger type and bigger targets.' }
               ]"
+            />
+          </section>
+
+          <!-- These two are not part of Save and Cancel: they change at once. -->
+          <section class="settings-section">
+            <h3 class="section-title">Γλώσσα / Language</h3>
+            <p class="section-hint">{{ t('settings.languageHint') }} {{ t('settings.languageProgress') }}</p>
+            <SegmentedControl
+              v-model="settings.locale"
+              label="Γλώσσα / Language"
+              :options="[{ value: 'el', label: 'Ελληνικά' }, { value: 'en', label: 'English' }]"
+            />
+          </section>
+
+          <section class="settings-section">
+            <h3 class="section-title">Μπάρα γραφικών / Graphics bar</h3>
+            <p class="section-hint">{{ t('settings.graphicsBarHint') }}</p>
+            <SegmentedControl
+              :model-value="settings.graphicsBarView"
+              :label="t('bar.title')"
+              :options="[
+                { value: 'closed', label: t('settings.barClosed') },
+                { value: 'names', label: t('settings.barNames') },
+                { value: 'pictures', label: t('settings.barPictures') }
+              ]"
+              @update:model-value="setGraphicsBarView"
             />
           </section>
         </div>

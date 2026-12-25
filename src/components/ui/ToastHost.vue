@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import AppIcon from './AppIcon.vue';
-import { dismissToast, runToastAction, toasts, type ToastTone } from '../../lib/toasts';
+import { dismissToast, runToastAction, toasts, type Toast, type ToastTone } from '../../lib/toasts';
 import type { IconName } from './icons';
 
 /**
@@ -15,6 +15,12 @@ const ICONS: Record<ToastTone, IconName> = {
   info: 'info',
   warning: 'alert',
   error: 'error',
+};
+
+/** A click that came from the keyboard has no detail. */
+const onAction = (toast: Toast, event: MouseEvent) => {
+  if (toast.action?.pointerOnly && event.detail === 0) return;
+  runToastAction(toast.id);
 };
 </script>
 
@@ -32,7 +38,7 @@ const ICONS: Record<ToastTone, IconName> = {
             v-if="toast.action"
             type="button"
             class="btn btn--ghost btn--sm toast-action"
-            @click="runToastAction(toast.id)"
+            @click="onAction(toast, $event)"
           >
             <AppIcon name="undo" :size="14" />
             <span>{{ toast.action.label }}</span>

@@ -320,6 +320,7 @@ const shortcutGuide = [
   'Ctrl + I: inspect the selected clip — metadata and QC.',
   'Ctrl + K: open the command palette.',
   'Ctrl + S: save the playlist; Ctrl + O loads one, Ctrl + Shift + O appends one.',
+  'Ctrl + G: open or close the graphics bar. Ctrl + 1 to 4: arm a favourite, again takes it. Ctrl + 0: all graphics of the bar down.',
   'F8 in the media library: add the selected item to the end of the rundown (Shift + F8 inserts after the selection).'
 ];
 
