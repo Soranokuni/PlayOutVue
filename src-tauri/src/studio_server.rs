@@ -1,11 +1,15 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::OnceLock;
 use tauri::{AppHandle, Manager, Runtime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-pub static STUDIO_SERVER_PORT: AtomicU16 = AtomicU16::new(6258);
+/// The ports the Studio page knows, in the order it tries them.
+const STUDIO_PORTS: [u16; 2] = [6258, 6259];
+
+/// The port the server listens on, and its task, once it does. The lock is held while it starts, so that two
+/// clicks on "Open CG Studio" start one server.
+static STUDIO_SERVER: tokio::sync::Mutex<Option<(u16, tauri::async_runtime::JoinHandle<()>)>> = tokio::sync::Mutex::const_new(None);
 
 /// Upper bound for a request body. Presets embed SVG logos as data URIs, so
 /// allow a few MB, but never let a slow-drip client grow the buffer unbounded.
@@ -70,34 +74,54 @@ pub fn escape_json_for_script_embed(json: &str) -> String {
     out
 }
 
-#[allow(dead_code)]
-pub fn get_studio_server_port() -> u16 {
-    STUDIO_SERVER_PORT.load(Ordering::Relaxed)
+/// Start the Studio server, unless it already runs. It starts when the Studio is opened, not with
+/// Aether, and stays until Aether closes or the module is turned off, because the Studio is a page of the browser and Aether
+/// cannot tell when it closes. With the module off it does not start at all.
+pub async fn ensure_studio_server<R: Runtime>(app: &AppHandle<R>) -> Result<u16, String> {
+    let mut running = STUDIO_SERVER.lock().await;
+    // Under the lock, so that it cannot start again behind `stop_if_turned_off`.
+    if !crate::runtime_settings::get_modules(app).studio {
+        return Err("CG Studio is off. Turn it on in Settings, Performance.".to_string());
+    }
+    if let Some((port, _)) = &*running {
+        return Ok(*port);
+    }
+    let (listener, port) = bind_first_free(&STUDIO_PORTS).await?;
+    *running = Some((port, serve(app.clone(), listener, port)));
+    Ok(port)
 }
 
-pub fn start_studio_server<R: Runtime>(app: AppHandle<R>) {
+/// Give the port back when the module was turned off. Looks at the setting under the lock, so that
+/// a save that finishes late cannot stop a server that was turned on again.
+pub async fn stop_if_turned_off<R: Runtime>(app: &AppHandle<R>) {
+    let mut running = STUDIO_SERVER.lock().await;
+    if crate::runtime_settings::get_modules(app).studio {
+        return;
+    }
+    if let Some((port, server)) = running.take() {
+        server.abort();
+        log::info!("[StudioServer] Stopped listening on port {}", port);
+    }
+}
+
+async fn bind_first_free(ports: &[u16]) -> Result<(TcpListener, u16), String> {
+    let mut last_error = String::new();
+    for &port in ports {
+        match TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(listener) => return Ok((listener, port)),
+            Err(e) => last_error = e.to_string(),
+        }
+    }
+    log::warn!("[StudioServer] No free port in {:?}: {}", ports, last_error);
+    Err(format!(
+        "CG Studio needs port {}, and other programs use them. Close them and try again. ({})",
+        ports.iter().map(u16::to_string).collect::<Vec<_>>().join(" or "),
+        last_error
+    ))
+}
+
+fn serve<R: Runtime>(app: AppHandle<R>, listener: TcpListener, port: u16) -> tauri::async_runtime::JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
-        let preferred_port = 6258;
-        let listener = match TcpListener::bind(format!("127.0.0.1:{}", preferred_port)).await {
-            Ok(l) => {
-                STUDIO_SERVER_PORT.store(preferred_port, Ordering::Relaxed);
-                l
-            }
-            Err(_) => match TcpListener::bind("127.0.0.1:6259").await {
-                Ok(l) => {
-                    STUDIO_SERVER_PORT.store(6259, Ordering::Relaxed);
-                    l
-                }
-                Err(e) => {
-                    // Audit T2-21: leave the port at 0 so open_cg_studio_in_browser
-                    // reports "bridge not running" instead of opening a URL to a
-                    // port some other process owns.
-                    STUDIO_SERVER_PORT.store(0, Ordering::Relaxed);
-                    log::warn!("[StudioServer] Failed to bind port 6258/6259: {}", e);
-                    return;
-                }
-            },
-        };
         crate::proc_util::disinherit_socket(&listener);
 
         // Audit T2-21: bound the number of concurrent connections so a client
@@ -105,8 +129,7 @@ pub fn start_studio_server<R: Runtime>(app: AppHandle<R>) {
         // cannot pile up tasks without limit.
         let connection_permits = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
-        let port = STUDIO_SERVER_PORT.load(Ordering::Relaxed);
-        log::warn!("[StudioServer] Listening on http://127.0.0.1:{}", port);
+        log::info!("[StudioServer] Listening on http://127.0.0.1:{}", port);
 
         loop {
             match listener.accept().await {
@@ -128,7 +151,7 @@ pub fn start_studio_server<R: Runtime>(app: AppHandle<R>) {
                 }
             }
         }
-    });
+    })
 }
 
 struct HttpRequest {
@@ -329,7 +352,7 @@ async fn handle_connection<R: Runtime>(mut stream: tokio::net::TcpStream, app: A
         // copied to the CasparCG host and cached by browsers, so an API key
         // placed in it would be readable by anyone who can reach that machine.
         ("GET", "/api/ai/status") => {
-            let key = crate::runtime_settings::get_ai_api_key(&app);
+            let key = crate::secrets::get(&app, crate::secrets::Secret::AiApiKey);
             let (provider, model, effort, cap) = crate::runtime_settings::get_ai_config(&app);
             // AiStatus has no field for the key by construction, so this
             // cannot leak it by being extended later.
@@ -363,7 +386,7 @@ async fn handle_connection<R: Runtime>(mut stream: tokio::net::TcpStream, app: A
                 }
             };
 
-            let key = crate::runtime_settings::get_ai_api_key(&app);
+            let key = crate::secrets::get(&app, crate::secrets::Secret::AiApiKey);
             if key.is_empty() {
                 send_json_response(
                     &mut stream,
@@ -1080,6 +1103,29 @@ mod tests {
         assert!(parse_preset_body("null").is_err());
         assert!(parse_preset_body("\"str\"").is_err());
         assert!(parse_preset_body("{not json").is_err());
+    }
+
+    /// Aether opens no port for a part that nobody opened.
+    #[test]
+    fn nothing_starts_the_studio_server_except_opening_the_studio() {
+        let lib = include_str!("lib.rs");
+        assert!(!lib.contains("studio_server::ensure") && !lib.contains("start_studio_server"));
+        let config = include_str!("caspar_config.rs");
+        assert_eq!(config.matches("ensure_studio_server(").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_second_port_is_used_when_the_first_is_taken_and_no_port_is_an_error() {
+        let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first = taken.local_addr().unwrap().port();
+        let second = {
+            let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            free.local_addr().unwrap().port()
+        };
+        let (_listener, port) = bind_first_free(&[first, second]).await.unwrap();
+        assert_eq!(port, second);
+        let error = bind_first_free(&[first, second]).await.unwrap_err();
+        assert!(error.contains(&format!("{first} or {second}")), "{error}");
     }
 
     #[tokio::test]

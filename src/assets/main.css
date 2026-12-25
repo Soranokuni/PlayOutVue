@@ -1077,6 +1077,26 @@ textarea {
   transition: none !important;
 }
 
+/* The light profile (Settings, Performance): the same window without blur, entrances and the
+   pulse, which keep a small GPU busy all day. Only the window: what goes on air is the same.
+   Blur is switched off here for every surface at once, hence the !important. */
+:root[data-app-profile='light'] {
+  --dur-fast: 0s;
+  --dur-base: 0s;
+  --dur-slow: 0s;
+  --dur-pulse: 0s;
+}
+
+:root[data-app-profile='light'] body {
+  --backdrop: var(--backdrop-strong);
+}
+
+:root[data-app-profile='light'] *,
+:root[data-app-profile='light'] *::before,
+:root[data-app-profile='light'] *::after {
+  backdrop-filter: none !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

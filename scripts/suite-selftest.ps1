@@ -1,12 +1,13 @@
 ﻿#requires -Version 5.1
 # Backs up and restores a made-up suite in a temporary folder. Touches nothing else. Run by CI.
 $ErrorActionPreference = 'Stop'
-$AetherProfile = ''; $AetherRoaming = ''; $AetherLocal = ''; $CasparConfig = ''; $TranscoderData = ''
+# A profile nobody uses, so the keys of this PC are never looked at.
+$AetherProfile = "selftest-$PID"; $AetherRoaming = ''; $AetherLocal = ''; $CasparConfig = ''; $TranscoderData = ''
 . "$PSScriptRoot\suite-common.ps1"
 $root = Join-Path ([IO.Path]::GetTempPath()) "aether-suite-selftest-$PID"
 if (Test-Path -LiteralPath $root) { throw "Already exists: $root" }
 $web = "$root\local\EBWebView\Default\Local Storage\leveldb"
-$common = @{ AetherRoaming = "$root\roaming"; AetherLocal = "$root\local"; TranscoderData = "$root\tc" }
+$common = @{ AetherProfile = $AetherProfile; AetherRoaming = "$root\roaming"; AetherLocal = "$root\local"; TranscoderData = "$root\tc" }
 $script:failed = 0
 function Test-That([string]$Name, [bool]$Ok) { if ($Ok) { Write-Host "ok    $Name" } else { Write-Host "FAIL  $Name" -ForegroundColor Red; $script:failed++ } }
 function New-Settings([string]$Theme, [string]$Token, [string]$Ai) { return '{"theme":"' + $Theme + '","ingestorApiToken":"' + $Token + '","aiApiKey":"' + $Ai + '","tags":["ΤΠ"],"n":1.50}' }
@@ -91,7 +92,7 @@ try {
     # And Aether was pointed to another engine since.
     Write-Utf8 "$root\cg2\casparcg.config" '<configuration/>'
     Write-Utf8 "$root\roaming\runtime_config.json" ((Read-Utf8 "$root\roaming\runtime_config.json").Replace('\\cg\\', '\\cg2\\'))
-    $less = @{ AetherRoaming = $common.AetherRoaming; AetherLocal = $common.AetherLocal }
+    $less = @{ AetherProfile = $AetherProfile; AetherRoaming = $common.AetherRoaming; AetherLocal = $common.AetherLocal }
 
     Start-Sleep -Seconds 1
     & "$PSScriptRoot\suite-restore.ps1" -Backup $copy @less 6>$null 3>$null
@@ -123,6 +124,32 @@ try {
     $toml = "# api_token = `"OLD`"`napi_token = `"REAL`"`n"
     Test-That 'a commented-out token is not taken for the real one' ([regex]::Match($toml, $TomlTokenPattern).Value -eq 'api_token = "REAL"' -and (Get-TomlString $toml 'api_token') -eq 'REAL')
     Test-That 'a commented-out token is removed' (-not (Hide-TomlSecrets '# api_token = "SECRET"' (New-Object Collections.ArrayList)).Contains('SECRET'))
+
+    # Aether 4: the keys are in Windows Credential Manager and in no file.
+    foreach ($k in $SecretJsonKeys) { [void](& cmdkey.exe "/generic:com.playout.client.$AetherProfile/$k" /user:Aether "/pass:vault-$k") }
+    Test-That 'a key in Windows Credential Manager is seen' ((Test-SavedKey "com.playout.client.$AetherProfile" 'aiApiKey') -and -not (Test-SavedKey "com.playout.client.$AetherProfile" 'other'))
+    Write-Storage '{"theme":"dark"}' $rundown
+    Write-Utf8 "$root\roaming\runtime_config.json" ('{ "modules": { "studio": true }, "casparcgExecutablePath": "' + "$root\cg\casparcg.exe".Replace('\', '\\') + '" }')
+    Write-Utf8 "$root\roaming\runtime_config.json.77.0.tmp" '{ "aiApiKey": "vault-left-by-a-power-cut" }'
+    & "$PSScriptRoot\suite-backup.ps1" -Destination "$root\copies-4" -SkipTranscoder -SkipCaspar @common 6>$null 3>$null
+    $copy4 = (Get-ChildItem -LiteralPath "$root\copies-4" -Directory | Select-Object -First 1).FullName
+    $all = (Get-ChildItem -LiteralPath $copy4 -Recurse -File | ForEach-Object { [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($_.FullName)) }) -join "`n"
+    Test-That 'a copy of Aether 4 holds no key, and says which ones it left out' ($all -notmatch 'vault-' -and $all -match 'aiApiKey in Windows Credential Manager')
+    Start-Sleep -Seconds 1
+    $said = (& "$PSScriptRoot\suite-restore.ps1" -Backup $copy4 -Only aether @less 6>$null 3>&1) -join ' '
+    Test-That 'back to the same version: the keys are still there and nothing is asked' (-not $said -and (Test-SavedKey "com.playout.client.$AetherProfile" 'ingestorApiToken'))
+    Start-Sleep -Seconds 1
+    $said = (& "$PSScriptRoot\suite-restore.ps1" -Backup $copy -Only aether @less 6>$null 3>&1) -join ' '
+    Test-That 'back to 3.x: it says which keys to type again' ($said -match 'type these again.*ingestorApiToken, aiApiKey')
+    [void](& cmdkey.exe "/delete:com.playout.client.$AetherProfile/aiApiKey")
+    Start-Sleep -Seconds 1
+    Write-Storage '{"theme":"dark"}' $rundown; Write-Utf8 "$root\roaming\runtime_config.json" '{ "modules": {} }'
+    $said = (& "$PSScriptRoot\suite-restore.ps1" -Backup $copy4 -Only aether @less 6>$null 3>&1) -join ' '
+    Test-That 'a key that is nowhere any more is asked for' ($said -match 'Type this key again.*aiApiKey' -and $said -notmatch 'ingestorApiToken')
+    Start-Sleep -Seconds 1
+    Write-Storage (New-Settings 'dark' 'typed-in-3$1' '') $rundown; Write-Utf8 "$root\roaming\runtime_config.json" '{ "ingestorApiToken": "typed-in-3$1", "aiApiKey": "" }'
+    $said = (& "$PSScriptRoot\suite-restore.ps1" -Backup $copy4 -Only aether @less 6>$null 3>&1) -join ' '
+    Test-That 'back to 4 from 3.x: a key typed in 3.x waits in the settings file' ((Read-Utf8 "$root\roaming\runtime_config.json" | ConvertFrom-Json).ingestorApiToken -ceq 'typed-in-3$1' -and $said -match 'Type this key again.*aiApiKey')
     Test-That 'the data from before is still there' (@(Get-ChildItem -LiteralPath $root -Recurse -Filter 'new-in-4.db').Count -ge 1)
 
     # The parts of measure.ps1 that decide what is written down, without running it.
@@ -149,6 +176,7 @@ try {
     Test-That 'a secret in the templates path is not shown' ((Get-ShownPath 'D:\token look\playout\advisory.html') -notlike '*look*' -and (Get-ShownPath 'D:\cg\template\x') -like '*template*')
     Test-That 'user names are masked' ((Hide-Personal 'C:\Users\Someone\AppData\x') -notlike '*Someone*')
 } finally {
+    foreach ($k in $SecretJsonKeys) { if (Test-SavedKey "com.playout.client.$AetherProfile" $k) { [void](& cmdkey.exe "/delete:com.playout.client.$AetherProfile/$k") } }
     # Only ever this script's own temporary folder, named after its process id.
     if ($root -like '*aether-suite-selftest-*' -and (Test-Path -LiteralPath $root)) { Remove-Item -LiteralPath $root -Recurse -Force }
 }
