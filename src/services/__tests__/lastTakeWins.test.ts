@@ -1965,9 +1965,10 @@ describe('with a fallback, the end of the rundown is never black', () => {
         await watch(2000);
         take(id);
         await watch(3000);
+        expect([engine.live, engine.badge], engine.log.join(', ')).toEqual(['DECKLINK L', '18']);
         void aether.advanceNext(false);
         await watch(10_000);
-        expect([black.length, engine.onAir, engine.live], engine.log.join(', ')).toEqual([0, 'fallback', 'DECKLINK L']);
+        expect([black.length, engine.onAir, engine.live, engine.badge], engine.log.join(', ')).toEqual([0, 'fallback', 'DECKLINK L', '18']);
         press('STOP');
         await pass(1000);
         expect([engine.onAir, engine.live]).toEqual(['', '']);
@@ -2130,6 +2131,40 @@ describe('with a fallback, the end of the rundown is never black', () => {
         expect(shown(), engine.log.join(', ')).toEqual(['c', '8', 'c', true]);
         await pass(10_000);
         expect(shown(), engine.log.join(', ')).toEqual(['fallback', 'none', null, false]);
+    });
+    for (const openMs of [0, 60, 120, 200]) for (const after of [0, 20, 50, 90, 130, 180]) for (const isReported of [true, false]) it(`a marked last row is taken ${after} ms after the end of b${isReported ? ' was reported' : ''}, the fallback opens in ${openMs} ms: it stays`, async () => {
+        await setUp('b');
+        engine.clipMs = (row) => (row === 'fallback' ? 60_000 : 6000);
+        engine.fallbackMs = openMs;
+        await edit((rows) => rows.filter((item) => 'abg'.includes(item.id)).map((item) => (item.id === 'g' ? { ...item, ingestorStatus: 'error' } : item)));
+        take('b');
+        await pass(1000);
+        await pass(engine.endsAt - Date.now());
+        if (isReported) await until(() => !aether.isCasparPlaying.value);
+        await pass(after);
+        take('g');
+        await pass(5000);
+        expect([engine.onAir, engine.live, engine.badge], engine.log.join(', ')).toEqual(['fallback', '', 'none']);
+    });
+    for (const seconds of [20, 3]) it(`L stays up at the end, over a clip that ends under it, L has ${seconds} s: it keeps its badge`, async () => {
+        await setUp('b');
+        engine.clipMs = (row) => (row === 'fallback' ? 60_000 : 12_000);
+        await edit((rows) => rows.filter((item) => 'abLg'.includes(item.id)).map((item) => (item.id === 'L' ? { ...item, plannedDuration: seconds } : item)));
+        take('b');
+        await pass(1000);
+        take('L');
+        await pass(40_000);
+        expect([engine.onAir, engine.live, engine.badge], engine.log.join(', ')).toEqual(['fallback', 'DECKLINK L', '18']);
+    });
+    for (const gap of [0, 10, 20, 40, 60, 80, 200]) it(`STOP, ${gap} ms later a refused live row, and the operator skips it: no badge stays`, async () => {
+        await setUp('N');
+        press('STOP');
+        await pass(gap);
+        take('N');
+        await pass(3000);
+        void aether.advanceNext(false);
+        await pass(5000);
+        expect([engine.onAir, engine.live, engine.badge, aether.isCasparPlaying.value], engine.log.join(', ')).toEqual(['', '', 'none', false]);
     });
     it('without a fallback it ends as before', async () => {
         await setUp('N');

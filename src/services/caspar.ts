@@ -1622,6 +1622,8 @@ function onForkFallbackOnAir(event: EngineEvent) {
 }
 
 function drawFallbackGraphics() {
+    // A live row over it keeps its own badge.
+    if (liveLayer.last()?.by === 'row') return;
     isLiveRatingLost = true;
     casparPlayoutService.applyComplianceForItem?.(idleStationIdItem())?.catch?.((error: any) => {
         console.warn('[CasparCG] Clearing the graphics for the fallback failed', error);
@@ -1849,15 +1851,16 @@ async function endRundown(): Promise<void> {
                 return;
             }
             if (await adoptForkOnAir() && isPlaying()) return;
-            // It ended just now, and its badge is still there or was drawn again. Not over a new take.
-            if ((lastClip?.ended || isFallbackTag(forkForegroundTag)) && (token === playToken || isOffAir)) drawFallbackGraphics();
         }
         // After a clip the fallback is there, or needs a moment to open. If none played since the last STOP, it does not come by itself.
-        if (!lastClip) isFallbackLeft = await isLiveUp() || await probeLayerOccupancy(CASPAR_LAYERS.video) !== 'empty';
+        if (!lastClip && !fallbackHealth.rundownFinished) isFallbackLeft = await isLiveUp() || await probeLayerOccupancy(CASPAR_LAYERS.video) !== 'empty';
         if (token !== playToken) return;
     }
-    if (isFallbackLeft) await finishRundownOnFallback();
-    else await casparPlayoutService.stop();
+    if (isFallbackLeft) {
+        // The report of the fallback may not draw them: it came before, or a badge was drawn after it.
+        drawFallbackGraphics();
+        await finishRundownOnFallback();
+    } else await casparPlayoutService.stop();
     onAdvanceCallback?.(null);
 }
 
@@ -5336,6 +5339,7 @@ export const casparPlayoutService: PlayoutService = {
         const token = ++playToken;
         liveOrders += 1;
         const clears = expectStopClears();
+        const stopped = lastClip;
         isOffAir = true;
         fenceForkNaturalCuts();
         forkPendingTakeTag = null;
@@ -5378,6 +5382,7 @@ export const casparPlayoutService: PlayoutService = {
         }
         try {
             await clears.send();
+            if (lastClip === stopped) lastClip = null;
             // A take that started meanwhile owns everything below, the graphics too.
             if (token !== playToken) return;
             resetForkState();
