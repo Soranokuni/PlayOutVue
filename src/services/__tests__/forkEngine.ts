@@ -37,6 +37,8 @@ export class ForkEngine {
     clipMs = (_rowId: string) => 60_000;
     /** `PLAY 1-20` of this source is refused. */
     refusedLive = '';
+    /** How long an input needs to open. `PLAY 1-20` answers after that. */
+    liveMs = 0;
     /** `LOADBG` of this row is refused. */
     missingRow = '';
     tell: (report: EngineReport) => void = () => {};
@@ -194,7 +196,7 @@ export class ForkEngine {
         if (/^caspar_(fork_|cg_|clear_layer|send_command|engine_detect)/.test(cmd)) {
             const there = this.random() * this.wayMs;
             const answer = this.wire.then(async () => {
-                await sleep(there);
+                await sleep(there + (String(args.cmd).startsWith('PLAY 1-20') ? this.liveMs : 0));
                 if (this.isDown) throw new Error('connection refused');
                 return this.command(cmd, args);
             });

@@ -37,6 +37,8 @@ const now = () => ({
 });
 const onlyClip = (id: string) => ({ clip: id, live: '', queue: BEHIND[id], badge: ROWS().find((item) => item.id === id).complianceRating, row: id });
 const onlyLive = (id: string) => ({ live: `DECKLINK ${id}`, queue: '', badge: ROWS().find((item) => item.id === id).complianceRating, row: id });
+/** What the viewer has of a live row, whatever row Aether shows. */
+const up = (id: string) => { const { row: _row, ...seen } = onlyLive(id); return { clip: '', ...seen }; };
 const right = (id: string) => (id === id.toUpperCase() ? onlyLive(id) : onlyClip(id));
 
 async function open() {
@@ -239,7 +241,8 @@ describe('a take that fails', () => {
         take('d');
         await pass(3000);
         expect(aether.manualTakeFailure.value?.itemId).toBe('d');
-        expect(now(), engine.log.join(', ')).toMatchObject(right(from));
+        // The operator sees which row failed; what is on air stays as it was.
+        expect(now(), engine.log.join(', ')).toMatchObject(from === 'a' ? right('a') : up('M'));
     });
     for (const [refused, format] of [['another input', 'DECKLINK N'], ['the same input', 'DECKLINK M FORMAT 720p5000']] as const) {
         it(`a live row that is refused after a live row, ${refused}: the first one stays`, async () => {
@@ -249,7 +252,7 @@ describe('a take that fails', () => {
             await pass(1000);
             take('N');
             await pass(3000);
-            expect(now(), engine.log.join(', ')).toMatchObject(right('M'));
+            expect(now(), engine.log.join(', ')).toMatchObject({ ...up('M'), clip: '' });
             take('f');
             await pass(3000);
             expect(now(), engine.log.join(', ')).toMatchObject(right('f'));
@@ -274,16 +277,40 @@ describe('a take that fails', () => {
         }
         expect(now(), engine.log.join(', ')).toMatchObject(right('f'));
     });
-    it('a clip that is not there, taken over a timed live row: the live row still ends', async () => {
-        rows = () => ROWS().map((item) => (item.id === 'M' ? { ...item, plannedDuration: 5 } : item.id === 'N' ? { ...item, path: 'DECKLINK N' } : item));
-        engine.missingRow = 'd';
-        await onAir('M');
-        take('d');
-        await pass(2000);
-        expect(now()).toMatchObject(right('M'));
-        await pass(4000);
-        expect(now()).toMatchObject(right('N'));
-    });
+    for (const gap of [0, 20, 60, 150, 400]) {
+        it(`a clip that is not there, ${gap} ms after a STOP over a live row: nothing goes on air`, async () => {
+            rows = () => ROWS().map((item) => (item.id === 'M' ? { ...item, plannedDuration: 8 } : item));
+            engine.missingRow = 'd';
+            await onAir('M');
+            press('STOP');
+            await pass(gap);
+            take('d');
+            await pass(20_000);
+            expect(now(), engine.log.join(', ')).toMatchObject({ clip: '', live: '', queue: '' });
+        });
+        it(`a clip that is not there, ${gap} ms after a live row over a live row: that one is up`, async () => {
+            rows = () => ROWS().map((item) => (item.id === 'M' ? { ...item, plannedDuration: 8 } : item));
+            engine.missingRow = 'd';
+            engine.liveMs = 300;
+            await onAir('M');
+            take('N');
+            await pass(gap);
+            take('d');
+            await pass(20_000);
+            expect([up('M'), up('N')], engine.log.join(', ')).toContainEqual({ live: engine.live, queue: engine.queue, badge: engine.badge, clip: engine.onAir });
+        });
+        it(`a clip that is not there, ${gap} ms after a live row over a clip`, async () => {
+            engine.missingRow = 'd';
+            engine.liveMs = 300;
+            await onAir('a');
+            take('N');
+            await pass(gap);
+            take('d');
+            await pass(3000);
+            const { row: _row, ...seen } = now();
+            expect([onlyClip('a'), up('N')].map(({ row: _r, ...rest }: any) => rest), engine.log.join(', ')).toContainEqual(seen);
+        });
+    }
     it('a live source that is refused: the clip goes on, and so does its queue', async () => {
         engine.refusedLive = 'DECKLINK L';
         await onAir('a');
@@ -326,6 +353,35 @@ describe('the Live button', () => {
         void aether.casparPlayoutService.cutToLive!();
         await pass(3000);
         expect(engine.live, engine.log.join(', ')).toBe('STUDIO');
+    });
+    it('over a live row and back: the live row is up again', async () => {
+        await studio('M');
+        await pass(1000);
+        void aether.casparPlayoutService.cutToLive!();
+        await pass(1000);
+        expect(engine.live).toBe('STUDIO');
+        void aether.casparPlayoutService.returnFromLive!();
+        await pass(1000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('M'));
+    });
+    it('over a live row, back, and the input of the row is gone: the next row that plays', async () => {
+        await studio('L');
+        await pass(1000);
+        void aether.casparPlayoutService.cutToLive!();
+        await pass(1000);
+        engine.refusedLive = 'DECKLINK L';
+        void aether.casparPlayoutService.returnFromLive!();
+        await pass(4000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('d'));
+    });
+    it('over a live row, and its source is refused: the live row stays', async () => {
+        await studio('M');
+        await pass(1000);
+        engine.refusedLive = 'STUDIO';
+        aether.casparPlayoutService.cutToLive!().catch(() => {});
+        await pass(4000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('M'));
+        expect(aether.isLiveActive.value).toBe(false);
     });
     describe('over a clip', () => {
         beforeEach(() => studio('a'));
