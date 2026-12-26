@@ -119,7 +119,7 @@ fn check_change(graphic: &Graphic) -> Result<()> {
 /// Signs that are not seen but turn the letters around them, or hide between them: the operator
 /// would approve something else than what is read on air.
 fn is_hidden(c: char) -> bool {
-    matches!(c, '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
 }
 
 /// As the page shows it: on one line.

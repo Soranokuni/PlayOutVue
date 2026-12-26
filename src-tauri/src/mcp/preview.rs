@@ -68,7 +68,9 @@ mod browser {
     use windows::Win32::Foundation::{CloseHandle, ERROR_BUSY, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, IStream, COINIT_APARTMENTTHREADED, STREAM_SEEK_END, STREAM_SEEK_SET};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    use windows::Win32::System::Threading::{
+        OpenProcess, SetPriorityClass, TerminateProcess, BELOW_NORMAL_PRIORITY_CLASS, PROCESS_SET_INFORMATION, PROCESS_TERMINATE,
+    };
     use windows::Win32::UI::Shell::SHCreateMemStream;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW, RegisterClassW, TranslateMessage, MSG, PM_REMOVE,
@@ -226,8 +228,8 @@ mod browser {
         let options = CoreWebView2EnvironmentOptions::default();
         // SAFETY: called before the options are shared.
         unsafe {
-            // Nothing leaves this PC, whatever a page tries.
-            options.set_additional_browser_arguments("--host-resolver-rules=\"MAP * ~NOTFOUND\" --disable-background-networking --mute-audio --no-first-run".into());
+            // Nothing leaves this PC, whatever a page tries. And the graphics card is for CasparCG.
+            options.set_additional_browser_arguments("--host-resolver-rules=\"MAP * ~NOTFOUND\" --disable-gpu --disable-background-networking --mute-audio --no-first-run".into());
         }
         let options: ICoreWebView2EnvironmentOptions = options.into();
         let (tell, made) = channel();
@@ -271,7 +273,29 @@ mod browser {
                 controller.SetIsVisible(true)
             };
             set_up()?;
+            if let Err(why) = stand_back(environment) {
+                log::warn!("[Preview] It runs with the priority of other programs: {why}");
+            }
             Ok(browser)
+        }
+    }
+
+    /// What plays goes first on a busy PC.
+    unsafe fn stand_back(environment: &ICoreWebView2Environment) -> windows::core::Result<()> {
+        // SAFETY: the list is ours, and each process is opened and closed here.
+        unsafe {
+            let all = environment.cast::<ICoreWebView2Environment8>()?.GetProcessInfos()?;
+            let mut count = 0;
+            all.Count(&mut count)?;
+            for index in 0..count {
+                let mut pid = 0;
+                all.GetValueAtIndex(index)?.ProcessId(&mut pid)?;
+                let process = OpenProcess(PROCESS_SET_INFORMATION, false, u32::try_from(pid).unwrap_or_default())?;
+                let is_set = SetPriorityClass(process, BELOW_NORMAL_PRIORITY_CLASS);
+                let _ = CloseHandle(process);
+                is_set?;
+            }
+            Ok(())
         }
     }
 

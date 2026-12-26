@@ -118,7 +118,7 @@ fn nothing_is_written_for_somebody_who_left() {
 fn texts_are_one_line_without_hidden_signs() {
     let home = Home::new();
     let bank = home.bank();
-    let made = bank.create_for_client(new("overlay", " a\n<b>\u{202e}x\u{0}\u{200b}</b>  c "), YES).unwrap();
+    let made = bank.create_for_client(new("overlay", " a\n<b>\u{202e}x\u{0}\u{200b}\u{61c}\u{ad}\u{180e}</b>  c "), YES).unwrap();
     assert_eq!((made.name.as_str(), &bank.content_for_client(&made.id, None).unwrap().content.unwrap()["title"]), ("a <b>x </b> c", &json!("a <b>x </b> c")));
     for bad in [json!({ "title": "\u{200b}" }), json!({ "title": "x".repeat(MAX_TEXT_CHARS + 1) }), json!({ "color": "red" }), json!({ "color": "#12345é" })] {
         assert!(bank.change_for_client(change(&made, bad.clone()), YES).is_err(), "{bad}");

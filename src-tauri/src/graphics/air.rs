@@ -685,7 +685,6 @@ fn plain(text: &str, max: usize) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(max).collect()
 }
 
-/// The data of `overlay.html`.
 /// What the page would get if this graphic went on air now. Without a `version`, the current one.
 pub(crate) async fn page_data<R: Runtime>(app: &AppHandle<R>, id: String, version: Option<i64>) -> Result<Value, String> {
     let content = app.content(id, version).await?;
@@ -699,6 +698,7 @@ pub(crate) async fn page_data<R: Runtime>(app: &AppHandle<R>, id: String, versio
     data_for(&content, app.look().await.as_ref())
 }
 
+/// The data of `overlay.html`.
 fn data_for(content: &GraphicContent, look: Option<&Value>) -> Result<Value, String> {
     let text = |from: &Value, key: &str| plain(from[key].as_str().unwrap_or_default(), MAX_TEXT_CHARS);
     let (title, subtitle) = (text(&content.data, "title"), text(&content.data, "subtitle"));
