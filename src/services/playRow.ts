@@ -42,12 +42,12 @@ export async function playRow(visibleIndex?: number, playlistId?: string): Promi
 const BUTTONS_SETTLE_MS = 700;
 let buttonsMovedAt = -Infinity;
 watch([isPlayoutPlaying, isOnAirWithoutRow], ([plays, hasStop], [played, hadStop]) => {
-    if ((played && !plays) || (hasStop && !hadStop)) buttonsMovedAt = Date.now();
+    if ((played && !plays) || (hasStop && !hadStop)) buttonsMovedAt = performance.now();
 }, { flush: 'sync' });
 
 /** PLAY of the control bar. */
 export async function playFromBar(): Promise<void> {
-    if (Date.now() - buttonsMovedAt >= BUTTONS_SETTLE_MS) await playRow();
+    if (performance.now() - buttonsMovedAt >= BUTTONS_SETTLE_MS) await playRow();
 }
 
 /** STOP of the operator. A PLAY right after it is meant. */
