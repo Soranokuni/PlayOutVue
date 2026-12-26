@@ -2140,7 +2140,10 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         void aether.casparPlayoutService.play(store.playlists[0].items, 0);
         await pass(500);
         cut().tell();
-        await pass(1500);
+        // The take has 3 s for its file. Then Aether follows the row that is on air, without a take of it.
+        clean();
+        await pass(3000);
+        expect(engine.log).not.toContain('PLAY 1-10');
         expect(engine.foreground).toMatch(/^b/);
         expect(engine.waiting.map((tag) => tag.split(':')[0])).toEqual(['c', 'd']);
     });
