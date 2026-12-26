@@ -33,10 +33,43 @@ fn a_program_makes_and_changes_a_graphic() {
     // Made on top of the version that was read, or not at all.
     let why = bank.change_for_client(change(&made, json!({ "title": "late" })), YES).unwrap_err().to_string();
     assert!(why.contains("version 2"), "{why}");
+    let why = bank.restore_for_client(&made.id, 1, 1, YES).unwrap_err().to_string();
+    assert!(why.contains("version 2"), "{why}");
     // The old content is a new version.
-    assert_eq!(bank.restore_for_client(&made.id, 1, YES).unwrap().current_version, 3);
+    assert_eq!(bank.restore_for_client(&made.id, 2, 1, YES).unwrap().current_version, 3);
     assert_eq!(bank.content_for_client(&made.id, None).unwrap().content.unwrap()["subtitle"], "");
     assert_eq!(bank.versions(&made.id).unwrap().len(), 3);
+}
+
+/// A name has no versions: one that the operator gave meanwhile would be gone.
+#[test]
+fn a_name_is_given_only_to_what_was_read() {
+    let home = Home::new();
+    let bank = home.bank();
+    let made = bank.create_for_client(new("overlay", "a"), YES).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let now = bank.update_meta(&made.id, &MetaPatch { name: Some("of the operator".into()), ..Default::default() }).unwrap();
+    for read in [json!({ "name": "b" }), json!({ "name": "b", "updatedAt": made.updated_at }), json!({ "folder": "b", "title": "c" })] {
+        assert!(bank.change_for_client(change(&made, read.clone()), YES).is_err(), "{read}");
+    }
+    let next = bank.change_for_client(change(&now, json!({ "name": "b", "updatedAt": now.updated_at })), YES).unwrap();
+    assert_eq!((next.name.as_str(), next.current_version), ("b", 1));
+}
+
+#[test]
+fn a_program_cannot_fill_the_bank_with_graphics() {
+    let home = Home::new();
+    let bank = home.bank();
+    let made = bank.create_for_client(new("overlay", "a"), YES).unwrap();
+    for i in 1..MAX_GRAPHICS {
+        bank.create_for_client(new("overlay", &i.to_string()), YES).unwrap();
+    }
+    assert!(bank.create_for_client(new("overlay", "b"), YES).is_err());
+    assert!(bank.copy_for_client(&made.id, YES).is_err());
+    // The operator is not held back, and what was deleted makes room.
+    bank.duplicate(&made.id).unwrap();
+    bank.delete(&made.id).unwrap();
+    bank.create_for_client(new("overlay", "b"), YES).unwrap();
 }
 
 #[test]
@@ -50,7 +83,7 @@ fn what_the_station_keeps_for_itself_can_only_be_copied() {
         let kept = bank.update_meta(&made.id, &patch).unwrap();
         assert!(Seen::from(&kept).read_only.is_some());
         assert!(bank.change_for_client(change(&kept, json!({ "title": "b" })), YES).is_err());
-        assert!(bank.restore_for_client(&kept.id, 1, YES).is_err());
+        assert!(bank.restore_for_client(&kept.id, 1, 1, YES).is_err());
         let copy = bank.copy_for_client(&kept.id, YES).unwrap();
         assert_eq!((copy.locked, copy.favorite, Seen::from(&copy).read_only), (false, None, None));
         bank.change_for_client(change(&copy, json!({ "title": "b" })), YES).unwrap();

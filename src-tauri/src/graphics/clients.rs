@@ -18,6 +18,8 @@ pub const TEMPLATE: &str = "playout/overlay";
 pub const MAX_TEXT_CHARS: usize = 300;
 /// Pictures that programs may leave in the bank, at 10 MB each: a disk must not fill up unseen.
 const MAX_PICTURES: i64 = 300;
+/// The same for the list that the operator looks through.
+const MAX_GRAPHICS: i64 = 500;
 const PICTURE_SOURCE: &str = "MCP: ";
 
 #[derive(Debug, Deserialize)]
@@ -50,6 +52,9 @@ pub struct Change {
     color: Option<String>,
     name: Option<String>,
     folder: Option<String>,
+    /// Goes with a name or a folder: those have no versions.
+    #[serde(rename = "updatedAt")]
+    updated_at: Option<i64>,
     #[serde(default)]
     note: String,
 }
@@ -168,6 +173,16 @@ impl Bank {
         Ok(seen)
     }
 
+    fn check_room(&self) -> Result<()> {
+        let kept: i64 = self.with(|conn| {
+            Ok(conn.query_row("SELECT count(*) FROM graphic WHERE created_by = ?1 AND deleted_at IS NULL", [BY], |r| r.get(0))?)
+        })?;
+        if kept >= MAX_GRAPHICS {
+            return refuse(format!("The bank holds {MAX_GRAPHICS} graphics from here already. Change one of those."));
+        }
+        Ok(())
+    }
+
     pub fn create_for_client(&self, new: NewGraphic, still_wanted: StillWanted<'_>) -> Result<Graphic> {
         if !KINDS.contains(&new.kind.as_str()) {
             return refuse(format!("The kind must be one of: {}.", KINDS.join(", ")));
@@ -182,12 +197,16 @@ impl Bank {
             id: None, kind: new.kind, name, folder: one_line(&new.folder), tags: Vec::new(), template_id: TEMPLATE.into(), data, style,
             note: one_line(&new.note), thumb_asset: None,
         };
+        self.check_room()?;
         self.save_if(&graphic, BY, |_| still_wanted())
     }
 
     pub fn change_for_client(&self, change: Change, still_wanted: StillWanted<'_>) -> Result<Graphic> {
         let GraphicContent { graphic, data, style, .. } = self.get(&change.id, None)?;
         check_change(&graphic)?;
+        if (change.name.is_some() || change.folder.is_some()) && change.updated_at != Some(graphic.updated_at) {
+            return refuse("A new name or folder needs the updatedAt of the graphic as it is now. Read it again.");
+        }
         let or = |new: Option<String>, old: &Value| new.unwrap_or_else(|| old.as_str().unwrap_or_default().into());
         let (new_data, new_style) =
             content(&or(change.title, &data["title"]), &or(change.subtitle, &data["subtitle"]), &or(change.color, &style["color"]))?;
@@ -221,6 +240,7 @@ impl Bank {
     }
 
     pub fn copy_for_client(&self, id: &str, still_wanted: StillWanted<'_>) -> Result<Graphic> {
+        self.check_room()?;
         self.duplicate_as(id, BY, |from| {
             if !is_of_the_bar(from) {
                 return refuse("Only graphics of the bar can be copied from here.");
@@ -231,15 +251,15 @@ impl Bank {
 
     /// The old content becomes the newest version: whoever read or approved another one sees that
     /// the graphic has changed.
-    pub fn restore_for_client(&self, id: &str, version: i64, still_wanted: StillWanted<'_>) -> Result<Graphic> {
-        let GraphicContent { graphic, data, style, .. } = self.get(id, Some(version))?;
+    pub fn restore_for_client(&self, id: &str, version: i64, restore: i64, still_wanted: StillWanted<'_>) -> Result<Graphic> {
+        let GraphicContent { graphic, data, style, .. } = self.get(id, Some(restore))?;
         check_change(&graphic)?;
         let next = SaveGraphic {
             id: Some(graphic.id.clone()), kind: graphic.kind.clone(), name: graphic.name.clone(), folder: graphic.folder.clone(),
             tags: graphic.tags.clone(), template_id: graphic.template_id.clone(), data, style,
-            note: format!("As in version {version}."), thumb_asset: None,
+            note: format!("As in version {restore}."), thumb_asset: None,
         };
-        self.save_over(&graphic, graphic.current_version, &next, still_wanted)
+        self.save_over(&graphic, version, &next, still_wanted)
     }
 
     /// The same checks as for a picture that the operator chose. It comes with the request, never

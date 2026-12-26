@@ -52,6 +52,11 @@ it('says what plays, what is next and how long, and never where a file is', () =
   expect(JSON.stringify([status, rundown])).not.toMatch(/secret|D:|DECKLINK/);
   expect(JSON.stringify(store.playlists)).toBe(before);
 
+  playlist.items = [row('a'), row('14:00', { type: 'gap' }), row('gone', { ingestorStatus: 'error' }), row('c')];
+  playlist.currentPlayingIndex = 0;
+  expect(ask('status').next).toMatchObject({ id: 'c' });
+  expect(ask('rundown').rows.map((r: any) => [r.state, r.cannotPlay])).toEqual([['on_air', undefined], ['waiting', undefined], ['waiting', true], ['next', undefined]]);
+
   isCasparPlaying.value = false;
   expect(ask('status')).toMatchObject({ onAir: null, next: null });
   expect(ask('rundown').rows[0]).toMatchObject({ id: 'a', state: 'waiting' });

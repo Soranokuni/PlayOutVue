@@ -42,7 +42,9 @@ struct Copy {
 #[serde(deny_unknown_fields)]
 struct Restore {
     id: String,
+    /// The one that the client has read.
     version: i64,
+    restore: i64,
 }
 
 #[derive(Deserialize)]
@@ -122,8 +124,8 @@ impl<R: Runtime> Aether<R> {
                 self.saved(caller, move |bank, still_wanted| bank.copy_for_client(&id, still_wanted)).await
             }
             "restore_version" => {
-                let Restore { id, version } = read(arguments)?;
-                self.saved(caller, move |bank, still_wanted| bank.restore_for_client(&id, version, still_wanted)).await
+                let Restore { id, version, restore } = read(arguments)?;
+                self.saved(caller, move |bank, still_wanted| bank.restore_for_client(&id, version, restore, still_wanted)).await
             }
             "import_asset" => {
                 let Picture { name, base64 } = read(arguments)?;

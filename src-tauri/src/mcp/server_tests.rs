@@ -1,6 +1,6 @@
 use super::door::{Door, Permission};
 use super::server::{start, Limits, Running, LIMITS};
-use super::tools::{Actions, Answer, Backend, Caller, Handler, ToolInfo};
+use super::tools::{Action, Actions, Answer, Backend, Caller, Handler, ToolInfo};
 use crate::secrets::OwnKey;
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
@@ -88,6 +88,17 @@ impl Bench {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         false
+    }
+
+    /// The work ends a moment before the operator sees it.
+    async fn seen(&self, times: u32) -> Vec<Action> {
+        for _ in 0..200 {
+            if self.actions.all().first().is_some_and(|action| action.times == times) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        self.actions.all()
     }
 
     /// Writes `head` and nothing more. The status of the answer, or 0 when the connection just closed.
@@ -206,7 +217,7 @@ async fn work_has_a_limit_in_number_and_in_time() {
     codes.sort_unstable();
     assert_eq!(codes, [429, 429, 504, 504, 504, 504]);
     assert!(bench.has_ended().await, "nobody works on for a client that was sent away");
-    assert_eq!(bench.actions.all()[0].times, 4, "and the operator sees that they asked");
+    assert_eq!(bench.seen(4).await[0].times, 4, "and the operator sees that they asked");
     bench.backend.gate.add_permits(9);
     assert_eq!(call().await.0, 200, "and there is room again");
 }
@@ -246,8 +257,7 @@ async fn what_writes_is_done_whole_or_not_at_all_and_is_seen() {
         tokio::time::sleep(Duration::from_millis(50)).await;
         bench.backend.gate.add_permits(1);
         assert!(bench.has_ended().await);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let seen = bench.actions.all();
+        let seen = bench.seen(1).await;
         assert_eq!((seen.len(), seen[0].tool, seen[0].error.is_none()), (1, "create_graphic", is_written), "{is_written} {off}");
         assert_eq!(bench.backend.written.load(Ordering::SeqCst), usize::from(is_written));
         bench.server = server;

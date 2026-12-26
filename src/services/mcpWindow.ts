@@ -21,8 +21,14 @@ function rowOf(item: RundownItem, state: 'on_air' | 'next' | 'waiting' | 'played
     state,
     seconds: item.type === 'live' ? null : seconds(end - (item.trim_in_ms ?? 0)),
     rating: item.complianceRating,
+    // PLAY goes past it.
+    ...(item.ingestorStatus === 'error' && { cannotPlay: true }),
   };
 }
+
+/** The row that comes after the one at `at`: not a time of day, and not one that cannot play. */
+const nextAfter = (items: RundownItem[], at: number) =>
+  at < 0 ? -1 : items.findIndex((item, i) => i > at && item.type !== 'gap' && item.ingestorStatus !== 'error');
 
 function onAirRundown() {
   const store = useRundownStore();
@@ -35,7 +41,7 @@ function onAirRundown() {
 function status() {
   const { playlist, at } = onAirRundown();
   const row = at >= 0 ? playlist?.items[at] : undefined;
-  const next = at >= 0 ? playlist?.items[at + 1] : undefined;
+  const next = playlist?.items[nextAfter(playlist.items, at)];
   return {
     engineConnected: isCasparConnected.value,
     onAir: row
@@ -56,10 +62,11 @@ function rundown() {
   if (!playlist) return { name: null, rows: [], more: 0 };
   const from = Math.max(0, at);
   const rows = playlist.items.slice(from, from + MAX_ROWS);
+  const next = nextAfter(playlist.items, at) - from;
   return {
     name: playlist.name,
     playedRows: from,
-    rows: rows.map((item, i) => rowOf(item, at < 0 ? 'waiting' : i === 0 ? 'on_air' : i === 1 ? 'next' : 'waiting')),
+    rows: rows.map((item, i) => rowOf(item, at < 0 ? 'waiting' : i === 0 ? 'on_air' : i === next ? 'next' : 'waiting')),
     more: Math.max(0, playlist.items.length - from - rows.length),
   };
 }

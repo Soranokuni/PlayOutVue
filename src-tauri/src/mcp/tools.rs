@@ -86,18 +86,20 @@ pub static TOOLS: &[ToolInfo] = &[
         "folder": { "type": "string", "maxLength": 120 },
         "note": { "type": "string", "maxLength": 500 },
     }), &["kind", "title"]),
-    tool("update_graphic", Prepare, "Saves a new version of a graphic. What is on air does not change. What is left out stays as it is.", || json!({
+    tool("update_graphic", Prepare, "Saves a new version of a graphic. What is on air does not change. What is left out stays as it is. A new name or folder alone makes no version.", || json!({
         "id": id(),
         "version": version("The version you have read. If the graphic changed since, nothing is saved."),
         "title": text("The large text."), "subtitle": text("The small text."), "color": color(),
         "name": { "type": "string", "maxLength": 120 },
         "folder": { "type": "string", "maxLength": 120 },
+        "updatedAt": { "type": "integer", "description": "Only for a new name or folder: the updatedAt that you have read." },
         "note": { "type": "string", "maxLength": 500 },
     }), &["id", "version"]),
     tool("duplicate_graphic", Prepare, "Makes a copy of a graphic, which can then be changed.", || json!({ "id": id() }), &["id"]),
     tool("restore_version", Prepare, "Makes an older version the current one. Nothing is lost.", || json!({
-        "id": id(), "version": version("The version to go back to."),
-    }), &["id", "version"]),
+        "id": id(), "version": version("The current version that you have read. If the graphic changed since, nothing is saved."),
+        "restore": version("The version to go back to."),
+    }), &["id", "version", "restore"]),
     tool("import_asset", Prepare, "Puts a PNG, WebP or SVG picture in the bank. It is checked first.", || json!({
         "name": { "type": "string", "maxLength": 200 },
         "base64": { "type": "string", "description": "The file itself, up to 10 MB. Paths and addresses are not taken." },
@@ -147,6 +149,21 @@ pub struct Action {
 }
 
 const ACTIONS_KEPT: usize = 100;
+const MAX_ERROR_CHARS: usize = 300;
+
+/// An error can repeat what the client sent, at any length, or name a file of this PC. It goes to
+/// the client, into the list and into the log, on one line.
+fn short(why: &str) -> String {
+    let is_path = |(at, _): &(usize, char)| {
+        let rest = &why.as_bytes()[*at..];
+        matches!(rest, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()) || rest.starts_with(br"\\")
+    };
+    let path = why.char_indices().take(MAX_ERROR_CHARS + 1).find(is_path).map(|(at, _)| at);
+    let end = path.or_else(|| why.char_indices().nth(MAX_ERROR_CHARS).map(|(at, _)| at));
+    let said = why[..end.unwrap_or(why.len())].replace(char::is_control, " ");
+    if end.is_some() { format!("{said}…") } else { said }
+}
+
 /// Lines about clients in the log. What went on air is in the same log and must not be pushed out.
 const LINES_A_MINUTE: u32 = 30;
 
@@ -264,7 +281,8 @@ impl Handler {
             }
         } else {
             self.backend.call(tool, arguments, &caller).await
-        };
+        }
+        .map_err(|why| short(&why));
         let action =
             Action { at: crate::graphics::now_ms(), client: caller.client, tool: tool.name, error: outcome.as_ref().err().cloned(), times: 1 };
         let said = action.error.clone().unwrap_or_else(|| "done".into());
@@ -283,6 +301,17 @@ impl Handler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_error_is_short_on_one_line_and_names_no_file() {
+        assert_eq!(short("Read it again: ναι"), "Read it again: ναι");
+        assert_eq!(short("a\nb\u{1b}[0m"), "a b [0m");
+        let long = short(&"ω".repeat(10_000_000));
+        assert_eq!((long.chars().count(), long.ends_with('…')), (MAX_ERROR_CHARS + 1, true));
+        assert_eq!(short(r"unable to open: C:\Users\Name\bank.db"), "unable to open: …");
+        assert_eq!(short(r"no \\server\share\x"), "no …");
+        assert_eq!(short("at D:/media/x.mov (3)"), "at …");
+    }
 
     #[test]
     fn clients_in_turn_fill_neither_the_list_nor_the_log() {
