@@ -463,6 +463,120 @@ describe('the rundown ends under the Live button', () => {
     });
 });
 
+describe('a clip that is taken over the source of the Live button', () => {
+    /** `a` plays under it, or the rundown has ended. */
+    const under = async (id: 'a' | 'end') => {
+        engine.clipMs = (row) => (row === 'g' ? 5_000 : 60_000);
+        await onAir(id === 'a' ? 'a' : 'g');
+        await studio();
+        void aether.casparPlayoutService.cutToLive!();
+        await pass(8000);
+        expect([engine.live, aether.isLiveActive.value]).toEqual(['STUDIO', true]);
+        engine.log = [];
+    };
+    /** What the viewer saw, and how the button was, every 10 ms. */
+    const watch = async (ms: number) => {
+        const seen: string[] = [];
+        for (let at = 0; at < ms; at += 10) {
+            await pass(10);
+            const view = `${engine.live || engine.onAir || 'black'}${aether.isLiveActive.value ? ' lit' : ''}`;
+            if (seen.at(-1) !== view) seen.push(view);
+        }
+        return seen;
+    };
+    let store: ReturnType<typeof import('../../stores/rundown')['useRundownStore']>;
+    const takeBy = {
+        play: take,
+        take: (id: string) => {
+            store.selectedItemId = id;
+            aether.casparPlayoutService.take!().catch(() => {});
+        },
+    };
+    for (const id of ['a', 'end'] as const) for (const hasFallback of [false, true]) for (const by of ['play', 'take'] as const) {
+        describe(`${id === 'a' ? 'a clip plays under it' : 'the rundown has ended'}${hasFallback ? ', with a fallback' : ''}, ${by}()`, () => {
+            beforeEach(async () => { engine.hasFallback = hasFallback; await under(id); store = (await import('../../stores/rundown')).useRundownStore(); });
+
+            it('it goes on the first frame, with nothing between', async () => {
+                takeBy[by]('f');
+                // `onair` is on its way for a moment.
+                expect(await watch(3000), engine.log.join(', ')).toEqual(['STUDIO lit', 'f lit', 'f']);
+                expect(now()).toMatchObject(right('f'));
+            });
+            for (const why of ['is not there', 'never shows a frame']) it(`the file ${why}: the source stays, and the button lit`, async () => {
+                engine[why === 'is not there' ? 'missingRow' : 'stuckRow'] = 'd';
+                takeBy[by]('d');
+                expect(await watch(12_000), engine.log.join(', ')).toEqual(['STUDIO lit']);
+                // Our engine goes on by itself from a clip that never shows a frame.
+                if (why !== 'is not there') expect(now(), engine.log.join(', ')).toMatchObject({ clip: 'e', row: 'e' });
+                else if (id === 'a') expect(now(), engine.log.join(', ')).toMatchObject({ clip: 'a', queue: 'b,c', row: 'a' });
+                takeBy[by]('f');
+                await pass(3000);
+                expect(now(), engine.log.join(', ')).toMatchObject(right('f'));
+            });
+            for (const gap of [0, 20, 60, 100, 150]) {
+                it(`STOP ${gap} ms later: nothing stays`, async () => {
+                    takeBy[by]('f');
+                    await pass(gap);
+                    press('STOP');
+                    await pass(3000);
+                    expect([engine.live, engine.onAir, aether.isLiveActive.value], engine.log.join(', ')).toEqual(['', '', false]);
+                });
+                it(`the way back ${gap} ms later: the clip comes all the same`, async () => {
+                    takeBy[by]('f');
+                    await pass(gap);
+                    void aether.casparPlayoutService.returnFromLive!();
+                    await pass(3000);
+                    expect(now(), engine.log.join(', ')).toMatchObject(right('f'));
+                    expect(aether.isLiveActive.value).toBe(false);
+                });
+            }
+        });
+    }
+    for (const hasFallback of [false, true]) it(`it fails as the clip under it ends${hasFallback ? ', with a fallback' : ''}: the source stays, and the way back goes on with the rundown`, async () => {
+        engine.hasFallback = hasFallback;
+        engine.missingRow = 'd';
+        engine.clipMs = (row) => (row === 'a' ? 12_000 : 60_000);
+        await onAir('a');
+        await studio();
+        void aether.casparPlayoutService.cutToLive!();
+        await pass(engine.endsAt - Date.now() - 300);
+        take('d');
+        expect(await watch(6000), engine.log.join(', ')).toEqual(['STUDIO lit']);
+        void aether.casparPlayoutService.returnFromLive!();
+        await pass(6000);
+        expect(engine.onAir, engine.log.join(', ')).toMatch(/^[be]$/);
+        expect(now()).toMatchObject(right(engine.onAir));
+    });
+    it('the report of the clip is lost: the button goes dark all the same', async () => {
+        engine.lost = ['f'];
+        await under('end');
+        take('f');
+        await pass(3000);
+        expect([engine.onAir, engine.live, aether.isLiveActive.value], engine.log.join(', ')).toEqual(['f', '', false]);
+    });
+    for (const gap of [20, 400, 1500, 2500]) it(`pressed again ${gap} ms after a take that still waits: that source stays`, async () => {
+        await under('end');
+        engine.liveMs = 3000;
+        void aether.casparPlayoutService.cutToLive!();
+        await pass(190);
+        take('e');
+        await pass(gap);
+        void aether.casparPlayoutService.cutToLive!();
+        await pass(12_000);
+        expect([engine.live, aether.isLiveActive.value], engine.log.join(', ')).toEqual(['STUDIO', true]);
+    });
+    // As it always was: a row that waits in the engine goes on under the source.
+    it('a clip that comes by itself plays under it', async () => {
+        engine.clipMs = (row) => (row === 'a' ? 5_000 : 60_000);
+        await onAir('a');
+        await studio();
+        void aether.casparPlayoutService.cutToLive!();
+        await pass(500);
+        expect(await watch(8000), engine.log.join(', ')).toEqual(['STUDIO lit']);
+        expect(now()).toMatchObject({ clip: 'b', queue: 'c', row: 'b' });
+    });
+});
+
 describe('the Live button right after a take over a live row', () => {
     for (const gap of [0, 70, 200]) it(`${gap} ms later, and the engine reports the clip late: the button stays lit`, async () => {
         await onAir('M');
