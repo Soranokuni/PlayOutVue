@@ -440,6 +440,63 @@ describe('the Live button', () => {
             expect(aether.isLiveActive.value).toBe(false);
         });
     }
+    for (const input of ['opens', 'is refused'] as const) for (const [liveMs, startMs] of [[0, 80], [0, 300], [300, 80], [300, 300]] as const) {
+        it(`back, right after a take over a live row: the take is up, alone (M ${input}, ${liveMs} ms, first frame ${startMs} ms)`, async () => {
+            for (let gap = 0; gap <= 420; gap += 20) {
+                engine = new ForkEngine();
+                engine.liveMs = liveMs;
+                engine.startMs = startMs;
+                await studio('M');
+                await pass(1000);
+                await button('cutToLive');
+                if (input === 'is refused') engine.refusedLive = 'DECKLINK M';
+                take('d');
+                await pass(gap);
+                if (aether.isLiveActive.value) aether.casparPlayoutService.returnFromLive!().catch(() => {});
+                await pass(3000);
+                expect(now(), `${gap}: ${engine.log.join(', ')}`).toMatchObject(right('d'));
+                take('f');
+                await pass(3000);
+                expect(now(), `${gap}: ${engine.log.join(', ')}`).toMatchObject(right('f'));
+                aether.isCasparConnected.value = false;
+                vi.clearAllTimers();
+            }
+        });
+    }
+    it('right after a STOP: its source is up, and the next takes take it off', async () => {
+        for (let gap = 0; gap <= 120; gap += 6) {
+            engine = new ForkEngine();
+            engine.random = seeded(gap + 1);
+            await studio('a');
+            press('STOP');
+            await pass(gap);
+            await button('cutToLive');
+            await pass(1000);
+            expect([engine.live, aether.isLiveActive.value], `${gap}: ${engine.log.join(', ')}`).toEqual(['STUDIO', true]);
+            for (const id of ['a', 'f']) {
+                take(id);
+                await pass(3000);
+                expect(now(), `${gap}: ${engine.log.join(', ')}`).toMatchObject(right(id));
+                expect(aether.isLiveActive.value).toBe(false);
+            }
+            aether.isCasparConnected.value = false;
+            vi.clearAllTimers();
+        }
+    });
+    it('and an engine that starts again: the button is off', async () => {
+        await studio('a');
+        press('STOP');
+        await pass(2000);
+        await button('cutToLive');
+        engine.crash();
+        engine.isDown = false;
+        aether.__forkTestHooks.engineInstanceChanged('test');
+        await pass(3000);
+        expect(aether.isLiveActive.value).toBe(false);
+        take('d');
+        await pass(3000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('d'));
+    });
     for (const id of ['d', 'L'] as const) it(`and ${id} from a slow disk: no black between`, async () => {
         await studio('a');
         take('M');
@@ -604,7 +661,7 @@ describe('at random', () => {
         expect(wrong.slice(0, 5)).toEqual([]);
     }, 300_000);
     // d is not there, N is refused, and somebody uses the Live button.
-    const FAULTY = ['a', 'b', 'd', 'f', 'L', 'M', 'N', 'LIVE', 'BACK'] as const;
+    const FAULTY = ['a', 'b', 'd', 'f', 'L', 'M', 'N', 'LIVE', 'BACK', 'STOP'] as const;
     for (const part of [0, 1, 2]) it(`${RUNS / 3} runs with faults, part ${part + 1}`, async () => {
         const wrong: string[] = [];
         for (let seed = part; seed < RUNS; seed += 3) {
@@ -623,19 +680,27 @@ describe('at random', () => {
                 if (key === 'LIVE') aether.casparPlayoutService.cutToLive!().catch(() => {});
                 // The way back is there only while the source of the button is up.
                 else if (key === 'BACK') { if (aether.isLiveActive.value) aether.casparPlayoutService.returnFromLive!().catch(() => {}); }
-                else take(key);
+                else press(key);
                 await pass(random() < 0.3 ? 0 : random() < 0.7 ? random() * 250 : random() * 3000);
             }
             await pass(8000);
             const is = now();
             const seen = is.live.replace('DECKLINK ', '') || is.clip;
             const rating = ROWS().find((item) => item.id === seen)?.complianceRating;
-            const bad = [
-                !seen && 'black',
+            const bad: unknown[] = [
+                // After a STOP nothing comes by itself.
+                !seen && !keys.includes('STOP') && 'black',
+                seen && keys.at(-1) === 'STOP' && `${seen} after STOP`,
                 rating && is.badge !== rating && `rating ${is.badge} on ${seen}`,
                 !is.live && rating && is.queue !== BEHIND[seen] && `queue ${is.queue} behind ${seen}`,
                 (is.live === 'STUDIO') !== aether.isLiveActive.value && `button ${aether.isLiveActive.value} on ${seen}`,
-            ].filter(Boolean);
+            ];
+            // Whatever happened, the next good take is up alone.
+            take('f');
+            await pass(3000);
+            bad.push(...Object.entries(right('f')).filter(([name, value]) => (now() as any)[name] !== value).map(([name]) => `then f: ${name} ${(now() as any)[name]}`));
+            if (aether.isLiveActive.value) bad.push('then f: button');
+            bad.splice(0, bad.length, ...bad.filter(Boolean));
             if (bad.length) wrong.push(`#${seed} ${keys.join(' ')}: ${bad.join('; ')} | ${engine.log.join(', ')}`);
             aether.isCasparConnected.value = false;
             vi.clearAllTimers();

@@ -1093,7 +1093,7 @@ async function forkTake(
     forkTakeCounter += 1;
     const tag = takeTag(item.id, forkForegroundTag, forkTakeCounter);
     // No live row can come from here on: it is older than this take, or this take is over.
-    const clearsLive = forkLiveOnAir;
+    const clearsLive = forkLiveOnAir || isLiveActive.value;
     const extra: OnairAction[] = clearsLive
         ? [{ kind: 'command', cmd: `CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}` }]
         : [];
@@ -1133,6 +1133,8 @@ async function forkTake(
     forkForegroundTag = tag;
     try {
         await sendRawCommand(`PLAY ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.video}`);
+        // The ones before it do not start any more. This one is there if a newer take came meanwhile.
+        for (const before of forkReplacedTakes) if (before !== tag) forkReplacedTakes.delete(before);
     } catch (error) {
         if (forkForegroundTag === tag) forkForegroundTag = before;
         throw error;
@@ -1203,6 +1205,9 @@ async function followEngine({ ended, isAirEmpty }: TakeHold): Promise<void> {
     if (forkLiveSource) await untilTakeIsOnAir(() => token !== playToken, undefined, SLOW_START_MS);
     if (token !== playToken) return;
     if (forkLiveSource?.row) {
+        // One that did not start by now goes with what is under the live row.
+        forkPendingTakeTag = null;
+        forkReplacedTakes.clear();
         // The live row is still up. The take may have changed its rating, and what is under it is over.
         clearUnderLive(() => token !== playToken || !forkLiveSource);
         await casparPlayoutService.applyComplianceForItem?.(forkLiveSource.row);
@@ -1303,6 +1308,8 @@ async function clearTheWayForLive(isStale: () => boolean): Promise<void> {
     // It never says so if it is off the layer before its first frame.
     forkPendingTakeTag = null;
     forkReplacedTakes.clear();
+    // If the source is refused, the rundown goes on.
+    if (forkTakeInWork) forkTakeInWork.isAirEmpty = true;
     await sendRawCommand(`CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.video}`);
 }
 /** A file on a slow disk. */
@@ -3043,7 +3050,8 @@ async function adoptForkOnAir(): Promise<boolean> {
     const foreground = info?.foreground;
     const tag = foreground?.tag || '';
     // An engine that restarted meanwhile also changes the token, and still has to be recovered.
-    if (isTakeOnItsWay() || stopsUnderWay.size || (askedAt !== playToken && !engineLoss)) {
+    const isOvertaken = () => isTakeOnItsWay() || stopsUnderWay.size > 0 || (askedAt !== playToken && !engineLoss);
+    if (isOvertaken()) {
         // The operator took a row or pressed STOP meanwhile. All a take needs from here is the name of what it replaces.
         if (!forkPendingTakeTag) forkForegroundTag ??= tag || null;
         return true;
@@ -3077,6 +3085,15 @@ async function adoptForkOnAir(): Promise<boolean> {
     const item = findLiveItemById(rowId) ?? queuedItems[index]!;
     const hydrated = hydratePlayoutItem(item);
     const trimInMs = hydrated.trim_in_ms || 0;
+    let path = '';
+    try {
+        path = (await prepareCasparMediaPath(hydrated.path)).replace(/\\/g, '/').replace(/"/g, '');
+    } catch { /* the clock works without it */ }
+    // From here to its graphics nothing is awaited: a take cannot come between them.
+    if (isOvertaken()) {
+        if (!forkPendingTakeTag) forkForegroundTag ??= tag;
+        return true;
+    }
     // `frame`/`frames` count from the clip's SEEK point: they are the
     // position into, and the length of, the trimmed window.
     const ticks = channelTicksPerSecond();
@@ -3092,10 +3109,6 @@ async function adoptForkOnAir(): Promise<boolean> {
     fenceForkNaturalCuts();
     forkForegroundTag = tag;
     forkPendingTakeTag = null;
-    let path = '';
-    try {
-        path = (await prepareCasparMediaPath(hydrated.path)).replace(/\\/g, '/').replace(/"/g, '');
-    } catch { /* the clock works without it */ }
     forkClips.set(tag, {
         path,
         seek: null,
@@ -3179,6 +3192,7 @@ function onEngineInstanceChanged(reason: string) {
     engineRestartSuspected = true;
     const taking = forkTakeInWork;
     resetForkState();
+    isLiveActive.value = false;
     if (taking?.isConnecting) forkTakeInWork = taking;
     if (!isCasparPlaying.value || !currentKey) {
         if (reconnectInFlight || !isCasparConnected.value) return;
@@ -3806,6 +3820,8 @@ async function isEngineIdle(): Promise<boolean> {
     if (live === 'present') forkLiveOnAir = true;
     if (live !== 'empty') return false;
     if (isForkMode()) {
+        // Another engine: the source of the button went with the one before it.
+        if (!forkLiveSource) isLiveActive.value = false;
         const info = await invoke<ForkQueueInfo | null>('caspar_fork_probe', { channel: PROGRAM_CHANNEL, layer: CASPAR_LAYERS.video }).catch(() => null);
         if (info) return !info.foreground || isFallbackTag(info.foreground.tag);
     }
@@ -5226,6 +5242,7 @@ export const casparPlayoutService: PlayoutService = {
         liveOrders += 1;
         liveStops += 1;
         forkLiveSource = null;
+        const order = liveOrders;
         const clears = expectStopClears();
         fenceForkNaturalCuts();
         forkPendingTakeTag = null;
@@ -5269,7 +5286,13 @@ export const casparPlayoutService: PlayoutService = {
             await clears.send();
             // A take that started meanwhile owns everything below, the graphics too.
             if (token !== playToken) return;
+            // The Live button was pressed after it: its source stays, and the next take has to clear it.
+            const live = order === liveOrders ? null : { isOnAir: forkLiveOnAir, source: forkLiveSource };
             resetForkState();
+            if (live) {
+                forkLiveOnAir = live.isOnAir;
+                forkLiveSource = live.source;
+            }
             fallbackHealth.onAir = null;
             fallbackHealth.rundownFinished = false;
 
@@ -5419,8 +5442,11 @@ export const casparPlayoutService: PlayoutService = {
             throw new Error('No CasparCG live source configured. Set a DeckLink Input Device or Live Route in Settings.');
         }
         const order = ++liveOrders;
-        // A clip on its way may clear layer 20 on its first frame.
-        await untilTakeIsOnAir(() => order !== liveOrders, isTakeOnItsWay);
+        if (isForkMode()) {
+            // A clip on its way may clear layer 20 on its first frame, and so does a STOP.
+            await untilTakeIsOnAir(() => order !== liveOrders, isTakeOnItsWay);
+            await letStopClearFirst();
+        }
         // A take, a STOP or the way back came after it.
         if (order !== liveOrders) return;
         if (isForkMode()) {
@@ -5443,12 +5469,21 @@ export const casparPlayoutService: PlayoutService = {
 
     async returnFromLive() {
         const order = ++liveOrders;
+        if (isForkMode() && (isTakeOnItsWay() || isTakeStarting())) {
+            // That take clears layer 20 itself. If it fails, the source of the button is still there.
+            await untilTakeIsOnAir(() => order !== liveOrders, isTakeOnItsWay);
+            if (order !== liveOrders || !isLiveActive.value || isTakeOnItsWay() || isTakeStarting()) return;
+        }
         // Not always the row that Aether shows: a take over it may have failed.
         const row = isForkMode() && isCasparPlaying.value ? forkLiveSource?.row ?? forkLiveSource?.covers ?? liveRowOnAir() : undefined;
         const command = row && buildLiveCommand(row.path);
         if (isCasparConnected.value && command) {
             // The source of the button covered a live row, and nothing is under that one.
-            await forkPlayLive({ command, row }, () => order !== liveOrders).catch(async (error) => {
+            await forkPlayLive({ command, row }, () => order !== liveOrders).then(async () => {
+                // A take that failed meanwhile may have brought another rating.
+                if (order !== liveOrders || !lastAppliedComplianceItem || queueKey(lastAppliedComplianceItem) === queueKey(row)) return;
+                await casparPlayoutService.applyComplianceForItem?.(row);
+            }, async (error) => {
                 console.error('[CasparCG] The live row did not come back', error);
                 if (order !== liveOrders) return;
                 await sendRawCommand(`CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}`);
@@ -5458,6 +5493,7 @@ export const casparPlayoutService: PlayoutService = {
         } else if (isCasparConnected.value) {
             await sendRawCommand(`CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}`);
             forkLiveSource = null;
+            isLiveActive.value = false;
         }
         // A take or the button came after it: that one knows what is up.
         if (order === liveOrders || !isForkMode()) isLiveActive.value = false;
