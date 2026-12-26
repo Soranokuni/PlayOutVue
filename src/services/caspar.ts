@@ -3307,6 +3307,7 @@ function onEngineInstanceChanged(reason: string) {
         forgetPage(badgePage);
         forgetPage(logoPage);
         if (graphicsWanted) void drawGraphics(idleStationIdItem());
+        void restoreCrawl(true);
         return;
     }
     enterEngineOutage(`CasparCG restarted (${reason})`);
@@ -3314,6 +3315,7 @@ function onEngineInstanceChanged(reason: string) {
     // Its layers are empty: the resumed row loads its pages, on its first frame.
     forgetPage(badgePage);
     forgetPage(logoPage);
+    void restoreCrawl(true);
     const loss = engineLoss;
     engineLoss = null;
     if (loss) void runEngineRecovery(loss);
@@ -3975,24 +3977,33 @@ async function reconcileGraphicsLayers(freshEngine: boolean): Promise<{ isBadgeU
         }
     }
 
-    const settings = getSettingsSnapshot();
-    if (settings.cgCrawlActive) {
-        const crawl = await probeLayerOccupancy(CASPAR_LAYERS.crawl);
-        if (crawl === 'empty' || (freshEngine && crawl !== 'present')) {
-            console.info('[CasparCG] Restoring the crawl on layer', CASPAR_LAYERS.crawl);
-            crawlTold = crawlPayload(settings);
-            await invoke('caspar_cg_add', {
-                channel: PROGRAM_CHANNEL,
-                layer: CASPAR_LAYERS.crawl,
-                template: settings.cgCrawlTemplate || 'playout/crawl',
-                play: true,
-                data: crawlTold
-            }).catch((error: unknown) => console.warn('[CasparCG] Failed to restore the crawl', error));
-        }
-        // It was on air before this Aether opened, with the settings as they were saved.
-        crawlTold ??= crawlPayload(settings);
-    }
+    await restoreCrawl(freshEngine);
     return { isBadgeUnknown: badge.occupancy === 'unknown' && !isIdle };
+}
+
+/**
+ * The crawl does not belong to a row: no `ONAIR` line and no graphics page brings it back. After a
+ * connect, and after the engine restarted under a connected session.
+ */
+async function restoreCrawl(isFreshEngine: boolean): Promise<void> {
+    if (!getSettingsSnapshot().cgCrawlActive) return;
+    const crawl = await probeLayerOccupancy(CASPAR_LAYERS.crawl);
+    const settings = getSettingsSnapshot();
+    // Switched off while the engine answered.
+    if (!settings.cgCrawlActive) return;
+    if (crawl === 'empty' || (isFreshEngine && crawl !== 'present')) {
+        console.info('[CasparCG] Restoring the crawl on layer', CASPAR_LAYERS.crawl);
+        crawlTold = crawlPayload(settings);
+        await invoke('caspar_cg_add', {
+            channel: PROGRAM_CHANNEL,
+            layer: CASPAR_LAYERS.crawl,
+            template: settings.cgCrawlTemplate || 'playout/crawl',
+            play: true,
+            data: crawlTold
+        }).catch((error: unknown) => console.warn('[CasparCG] Failed to restore the crawl', error));
+    }
+    // It was on air before this Aether opened, with the settings as they were saved.
+    crawlTold ??= crawlPayload(settings);
 }
 
 /// The graphics of the bar (36 to 38) belong to Rust (`graphics/air.rs`), which puts back what a new
