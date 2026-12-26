@@ -249,6 +249,7 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
                 throw new Error('AMCP command timed out');
             }
             if (info) {
+                meet(args.cmd);
                 return wholeChannel();
             }
             if (args.cmd.startsWith('INFO')) return '201 INFO OK';
@@ -1548,6 +1549,21 @@ describe('a restart', () => {
         await pass(2000);
         clean();
         await restartEngine();
+        expect(engine.layers.has(33)).toBe(false);
+    });
+
+    it('of the engine, and the crawl is switched off before the engine answers what is on 33: it stays off', async () => {
+        await start();
+        settings.updateSettings({ cgCrawlText: 'ΕΚΤΑΚΤΟ' });
+        await aether.toggleCrawlTicker();
+        engine.layers.clear();
+        clean();
+        const off = vi.fn(() => void aether.toggleCrawlTicker());
+        engine.hook = { at: /^INFO 1-33$/, run: off };
+        aether.__forkTestHooks.engineInstanceChanged('test');
+        await pass(3000);
+        expect(off).toHaveBeenCalledTimes(1);
+        expect(sent().filter((line) => /^ADD 33/.test(line)), sent().join(', ')).toEqual([]);
         expect(engine.layers.has(33)).toBe(false);
     });
 
