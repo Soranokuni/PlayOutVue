@@ -1,3 +1,4 @@
+import type { PlayoutService } from './playout';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { computed, ref } from 'vue';
@@ -95,12 +96,19 @@ export async function startCasparServer(): Promise<void> {
 }
 
 /**
- * Stop the CasparCG server process.
+ * Stop the CasparCG server process. `service` disconnects before it, with `isStopping` already set: a
+ * Restart that ends in the meantime then knows that it must not connect. It has 3 s: each command to an
+ * engine that hangs waits longer than that, and this Stop is the way out.
  */
-export async function stopCasparServer(force = false): Promise<void> {
+export async function stopCasparServer(force = false, service?: Pick<PlayoutService, 'disconnect' | 'engineEnds'>): Promise<void> {
   if (isStopping.value) return;
   isStopping.value = true;
   try {
+    if (service) {
+      const isLeft = service.disconnect().catch(() => {});
+      await Promise.race([isLeft, new Promise((resolve) => setTimeout(resolve, 3_000))]);
+      service.engineEnds?.();
+    }
     await invoke('caspar_process_stop', { force });
     await refreshProcessStatus();
   } finally {

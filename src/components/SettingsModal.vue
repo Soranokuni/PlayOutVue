@@ -529,6 +529,7 @@ const onExecutableInput = (e: Event) => {
 const handleStartServerFromSettings = async () => {
     try {
         await startCasparServer();
+        if (isStopping.value || processState.value === 'stopped') return; // Stop was pressed meanwhile.
         await getActivePlayoutService().connect().catch(() => {});
     } catch (e) {
         await message(describeErrorMessage(e, 'Could not start the CasparCG server.'), {
@@ -545,9 +546,8 @@ const handleStopServerFromSettings = async () => {
     });
     if (!confirmed) return;
     try {
-        await getActivePlayoutService().disconnect().catch(() => {});
         // Not forced: EXIT first, so the outputs close cleanly.
-        await stopCasparServer(false);
+        await stopCasparServer(false, getActivePlayoutService());
     } catch (e) {
         await message(describeErrorMessage(e, 'Could not stop the CasparCG server.'), {
             title: 'CasparCG Server Error',
@@ -564,6 +564,7 @@ const handleRestartServerFromSettings = async () => {
     if (!confirmed) return;
     try {
         await restartCasparServer();
+        if (isStopping.value || processState.value === 'stopped') return; // Stop was pressed meanwhile.
         const service = getActivePlayoutService();
         await service.connect().catch((err) => console.warn('[Settings] Connect after restart:', err));
     } catch (e) {
@@ -1205,7 +1206,7 @@ const openTemplateDir = async () => {
                 variant="danger"
                 icon="stop"
                 :loading="isStopping"
-                :disabled="!isPrimaryInstance || processState === 'stopped' || processState === 'unconfigured'"
+                :disabled="!isPrimaryInstance || (!isStarting && (processState === 'stopped' || processState === 'unconfigured'))"
                 @click="handleStopServerFromSettings"
               >Stop Server</BaseButton>
               <BaseButton

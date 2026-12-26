@@ -743,6 +743,8 @@ const LATE_CUT_REPORT_MS = 2_000;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectAttempt = 0;
 let reconnectRequested = false;
+/** Engines that Aether ended. A STOP that hung with one of them sends nothing to the next one. */
+let enginesEnded = 0;
 let reconnectInFlight: Promise<void> | null = null;
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -3582,6 +3584,7 @@ const isGraphicsMissing = () => graphicsWanted && !arePagesLoaded();
 /// when it does not (first run, after a deploy, or when the update found nothing).
 async function drawPage(draw: PageDraw, isWanted: () => boolean): Promise<void> {
     const page = pageOf(draw);
+    const engine = enginesEnded;
     if (page.loaded) {
         try {
             await invoke('caspar_cg_update', { channel: PROGRAM_CHANNEL, layer: draw.layer, data: draw.data });
@@ -3589,6 +3592,7 @@ async function drawPage(draw: PageDraw, isWanted: () => boolean): Promise<void> 
         } catch (e) {
             console.warn(`[CasparCG] Failed to update CG on layer ${draw.layer}, attempting re-add:`, e);
             page.loaded = false;
+            if (engine !== enginesEnded) return;
         }
     }
 
@@ -3871,6 +3875,7 @@ const staysLogoAtStop = () => getSettingsSnapshot().cg?.stationIdEnabled !== fal
 async function takeBadgeOff(): Promise<void> {
     graphicsOrders += 1;
     lastAppliedComplianceItem = null;
+    const engine = enginesEnded;
     const staysLogo = staysLogoAtStop();
     if (graphicsMode === 'split' || !badgePage.loaded || !staysLogo) {
         forgetPage(badgePage);
@@ -3882,6 +3887,7 @@ async function takeBadgeOff(): Promise<void> {
     // this is the first to need the logo. Then it is as long as a disk that answers takes.
     let svgs = advisorySvgCache.now(settings);
     if (svgs.keepLogo && !svgs.customLogoSvg) ({ svgs } = await advisorySvgCache.getSoon(settings));
+    if (engine !== enginesEnded) return;
     if (svgs.keepLogo && !svgs.customLogoSvg && graphicsMode === 'combined' && badgePage.loaded) {
         // An older page would draw its own logo instead. One with the badge on it goes.
         forgetPage(badgePage);
@@ -5287,12 +5293,19 @@ export const casparPlayoutService: PlayoutService = {
         await runReconnectAttempt(true);
     },
 
+    engineEnds() {
+        enginesEnded += 1;
+        isCasparConnected.value = false;
+    },
+
     async disconnect() {
         reconnectRequested = false;
         clearReconnectTimer();
         stopHeartbeat();
         reconnectAttempt = 0;
         await this.stop({ lowerGraphics: true });
+        // It can take long if the engine hangs. A connection that was asked for meanwhile stays.
+        if (reconnectRequested) return;
         isCasparConnected.value = false;
         await disposeFeedbackListener();
     },
@@ -5378,6 +5391,7 @@ export const casparPlayoutService: PlayoutService = {
         liveOrders += 1;
         const clears = expectStopClears();
         const stopped = lastClip;
+        const engine = enginesEnded;
         isOffAir = true;
         fenceForkNaturalCuts();
         forkPendingTakeTag = null;
@@ -5409,7 +5423,7 @@ export const casparPlayoutService: PlayoutService = {
                         expect: null,
                     }).catch((error) => console.warn('[CasparCG] QUEUE CLEAR on stop failed', error));
                 }
-                await takeBadgeOff();
+                if (engine === enginesEnded) await takeBadgeOff();
             }
             if (lowerGraphics) lowerBarGraphics();
             await this.clearOverlays?.();
