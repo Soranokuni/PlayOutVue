@@ -766,6 +766,21 @@ describe('a clip that is not in the rundown any more ends, after a take that fai
     });
 });
 
+for (const isThere of [true, false]) for (const gap of [20, 100, 200, 300]) {
+    it(`a take that ${isThere ? 'is not ready' : 'is not there'}, and ${gap} ms later a good one: the row after that one starts once`, async () => {
+        engine.missingRow = isThere ? '' : 'd';
+        engine.clipMs = (id) => (id === 'b' ? 6000 : 60_000);
+        await onAir('a');
+        edited = ROWS().map((item) => (item.id === 'd' && isThere ? { ...item, ingestorStatus: 'processing' } : item));
+        take('d');
+        await pass(gap);
+        take('b');
+        await pass(12_000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('c'));
+        expect(engine.log.filter((line) => line.startsWith('-- c')), engine.log.join(', ')).toHaveLength(1);
+    });
+}
+
 describe('a filler ends while a take fails', () => {
     const fail = async (after: number) => {
         engine.report('onair', 'fallback:1', 'auto');

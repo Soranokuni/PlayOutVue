@@ -1354,6 +1354,8 @@ async function forkTakeWithRetry(item: PlayoutItem, resumeSeekMs: number, isStal
             if (isHardDispatchError(error) || attempt === DISPATCH_RETRY_ATTEMPTS || isStale()) throw error;
             console.warn(`[CasparCG] fork take attempt ${attempt}/${DISPATCH_RETRY_ATTEMPTS} failed, retrying:`, error);
             await new Promise((resolve) => setTimeout(resolve, DISPATCH_RETRY_DELAY_MS));
+            // A newer take has its own rows waiting by now: `forkTake` would forget them.
+            if (isStale()) return null;
         }
     }
     throw lastError;
