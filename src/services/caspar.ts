@@ -1622,11 +1622,12 @@ function onForkFallbackOnAir(event: EngineEvent) {
 }
 
 function drawFallbackGraphics() {
-    // A live row over it keeps its own badge.
-    if (liveLayer.last()?.by === 'row') return;
-    isLiveRatingLost = true;
-    casparPlayoutService.applyComplianceForItem?.(idleStationIdItem())?.catch?.((error: any) => {
-        console.warn('[CasparCG] Clearing the graphics for the fallback failed', error);
+    // A live row over it has its own badge. A source whose row is not known, such as the one of the button, has none.
+    const live = liveLayer.last();
+    const row = live?.by === 'row' ? live.item : undefined;
+    if (!row) isLiveRatingLost = true;
+    casparPlayoutService.applyComplianceForItem?.(row ?? idleStationIdItem())?.catch?.((error: any) => {
+        console.warn('[CasparCG] Drawing the graphics for the fallback failed', error);
     });
 }
 

@@ -2166,6 +2166,28 @@ describe('with a fallback, the end of the rundown is never black', () => {
         await pass(5000);
         expect([engine.onAir, engine.live, engine.badge, aether.isCasparPlaying.value], engine.log.join(', ')).toEqual(['', '', 'none', false]);
     });
+    // Only the badge of the live row itself may stay. An Aether that opens again does not know the row.
+    for (const how of ['the way back without a connection', 'an engine that is new', 'an Aether that opens again'] as const) for (const over of ['the button', 'L'] as const) it(`${how}, over ${over}, and then b ends: its badge does not stay`, async () => {
+        await setUp('b');
+        engine.clipMs = (row) => (row === 'fallback' ? 60_000 : 30_000);
+        await edit((rows) => rows.filter((item) => 'abL'.includes(item.id)).sort((x, y) => 'Lab'.indexOf(x.id) - 'Lab'.indexOf(y.id)));
+        take('b');
+        await pass(1000);
+        await studio();
+        if (over === 'L') take('L'); else void aether.casparPlayoutService.cutToLive!();
+        await pass(2000);
+        expect(engine.live).toBe(over === 'L' ? 'DECKLINK L' : 'STUDIO');
+        if (how === 'an Aether that opens again') { await connected(); await edit(() => edited!); }
+        else {
+            if (how === 'an engine that is new') aether.casparPlayoutService.handleProcessStateEvent!({ state: 'crashed', exitCode: 1 } as any);
+            aether.isCasparConnected.value = false;
+            if (how === 'the way back without a connection' && over === 'the button') void aether.casparPlayoutService.returnFromLive!();
+            await pass(500);
+            void aether.casparPlayoutService.connect();
+        }
+        await pass(45_000);
+        expect([engine.onAir, engine.badge], engine.log.join(', ')).toEqual(['fallback', over === 'L' && how !== 'an Aether that opens again' ? '18' : 'none']);
+    });
     it('without a fallback it ends as before', async () => {
         await setUp('N');
         engine.hasFallback = false;
