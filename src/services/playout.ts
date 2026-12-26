@@ -1,5 +1,6 @@
 import { computed } from 'vue';
 import type { RundownItem } from '../stores/rundown';
+import { fallbackHealth } from '../lib/fallbackHealth';
 import { casparPlayoutService, currentCasparDurationMs, currentCasparMs, currentCasparTime, isCasparConnected, isCasparPlaying, isLiveActive } from './caspar';
 
 export type PlayoutEngine = 'casparcg';
@@ -65,6 +66,8 @@ export const activePlayoutCapabilities = computed(() => getActivePlayoutService(
 export const isPlayoutConnected = computed(() => isCasparConnected.value);
 export const isPlayoutPlaying = computed(() => isCasparPlaying.value);
 export const isPlayoutLive = computed(() => isLiveActive.value);
+/** No row plays, but the fallback or the source of the Live button is on air: STOP takes it off. */
+export const isOnAirWithoutRow = computed(() => !isCasparPlaying.value && isCasparConnected.value && (isLiveActive.value || !!fallbackHealth.onAir));
 export const currentPlayoutTime = computed(() => currentCasparTime.value);
 export const currentPlayoutMs = computed(() => currentCasparMs.value);
 export const currentTotalPlayoutMs = computed(() => currentCasparDurationMs.value);
