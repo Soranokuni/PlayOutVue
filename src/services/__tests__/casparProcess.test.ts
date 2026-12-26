@@ -131,6 +131,17 @@ describe('casparProcess service', () => {
     expect(isStopping.value).toBe(false);
   });
 
+  it('is stopping from the start, also while the window still disconnects', async () => {
+    let done!: () => void;
+    const stop = stopCasparServer(false, () => new Promise<void>((r) => { done = r; }));
+    expect(isStopping.value).toBe(true);
+    expect(invoke).not.toHaveBeenCalledWith('caspar_process_stop', expect.anything());
+    done();
+    await stop;
+    expect(invoke).toHaveBeenCalledWith('caspar_process_stop', { force: false });
+    expect(isStopping.value).toBe(false);
+  });
+
   it('restartCasparServer invokes caspar_process_restart and refreshes status', async () => {
     (invoke as any).mockResolvedValue(undefined);
     await restartCasparServer();

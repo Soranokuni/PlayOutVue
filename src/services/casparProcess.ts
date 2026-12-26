@@ -95,12 +95,14 @@ export async function startCasparServer(): Promise<void> {
 }
 
 /**
- * Stop the CasparCG server process.
+ * Stop the CasparCG server process. `first` runs before it, with `isStopping` already set: a
+ * Restart that ends in the meantime then knows that it must not connect.
  */
-export async function stopCasparServer(force = false): Promise<void> {
+export async function stopCasparServer(force = false, first?: () => Promise<unknown>): Promise<void> {
   if (isStopping.value) return;
   isStopping.value = true;
   try {
+    await first?.();
     await invoke('caspar_process_stop', { force });
     await refreshProcessStatus();
   } finally {

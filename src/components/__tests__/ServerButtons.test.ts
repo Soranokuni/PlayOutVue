@@ -50,7 +50,7 @@ it('Stop can be pressed for the whole length of a Restart, and Aether does not c
   state.value = 'stopped'; await flushPromises();
   expect(button('Stop Server').disabled).toBe(false);
   button('Stop Server').click(); await flushPromises();
-  expect(engine.stopCasparServer).toHaveBeenCalledWith(false);
+  expect(engine.stopCasparServer).toHaveBeenCalledWith(false, expect.any(Function));
   done(); await flushPromises();
   expect(connect).not.toHaveBeenCalled();
   expect(button('Stop Server').disabled).toBe(true);
