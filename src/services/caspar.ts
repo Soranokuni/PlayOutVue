@@ -5470,7 +5470,7 @@ export const casparPlayoutService: PlayoutService = {
             if (order !== liveOrders) return;
             await liveLayer.play(liveCommand, { by: 'button' });
         } catch (error) {
-            liveOnItsWay = 0;
+            if (liveOnItsWay === order) liveOnItsWay = 0;
             // Refused, and the row that it took off can come back.
             if (order === liveOrders && isCasparConnected.value && !liveLayer.last()) await bringLiveRowBack();
             throw error;
