@@ -18,6 +18,8 @@ export class ForkEngine {
     /** The logical foreground: a take that starts counts. */
     foreground: Clip | null = null;
     waiting: Clip[] = [];
+    /** What layer 10 shows: the row before, until a take has its first frame. */
+    picture = '';
     /** What plays on layer 20, over the clip. */
     live = '';
     /** The rating on layer 32. */
@@ -45,6 +47,9 @@ export class ForkEngine {
     liveMs = 0;
     /** `LOADBG` of this row is refused. */
     missingRow = '';
+    /** A take of this row never shows a frame. The engine gives it up after `stallMs`. */
+    stuckRow = '';
+    stallMs = 2_000;
     tell: (report: EngineReport) => void = () => {};
 
     /** When the clip on air ends. */
@@ -65,7 +70,7 @@ export class ForkEngine {
 
     /** Everything it had is gone. */
     crash() {
-        Object.assign(this, { isDown: true, foreground: null, waiting: [], live: '', badge: '' });
+        Object.assign(this, { isDown: true, foreground: null, waiting: [], picture: '', live: '', badge: '' });
     }
 
     private clip(tag: string, auto = false): Clip {
@@ -92,12 +97,14 @@ export class ForkEngine {
         if (layer !== 10) return;
         const gone = this.foreground;
         this.foreground = null;
+        this.picture = '';
         this.waiting = [];
         if (gone?.shown) this.report('offair', gone.tag, 'clear');
     }
 
     private firstFrame(clip: Clip, reason: string, isTold = true) {
         clip.shown = true;
+        this.picture = clip.tag.split(':')[0]!;
         this.log.push(`-- ${clip.tag}`);
         for (const line of clip.lines) this.runLine(line);
         if (isTold) this.report('onair', clip.tag, reason);
@@ -110,6 +117,7 @@ export class ForkEngine {
         if (this.foreground !== clip) return;
         this.report('ended', clip.tag, 'ended');
         this.foreground = null;
+        this.picture = '';
         if (!this.cut('auto') && this.hasFallback) {
             this.foreground = this.clip('fallback');
             this.firstFrame(this.foreground, 'ended');
@@ -127,8 +135,20 @@ export class ForkEngine {
         const clip = this.waiting.shift();
         if (!clip) return;
         this.foreground = clip;
+        if (clip.tag.split(':')[0] === this.stuckRow) {
+            setTimeout(() => this.giveUp(clip), this.stallMs);
+            return;
+        }
         // Replaced before its first frame, it never went on air and its lines do not run.
         setTimeout(() => { if (this.foreground === clip) this.firstFrame(clip, 'take'); }, this.startMs);
+    }
+
+    private giveUp(clip: Clip) {
+        if (this.foreground !== clip) return;
+        this.report('stalled', clip.tag, 'start');
+        if (this.cut('stall') || !this.hasFallback) return;
+        this.foreground = this.clip('fallback');
+        this.firstFrame(this.foreground, 'stall');
     }
 
     private command(cmd: string, args: any): unknown {
