@@ -1837,12 +1837,18 @@ async function forgetMissingPages(reason: string): Promise<void> {
  * deleted. The engine already shows its fallback or its fillers, and they stay. Without one: `stop`.
  */
 async function endRundown(): Promise<void> {
-    if (shouldFinishOnFallback()) {
+    const token = playToken;
+    let isFallbackLeft = shouldFinishOnFallback();
+    if (isFallbackLeft && !isFallbackTag(forkForegroundTag)) {
         // The operator skipped what is behind a clip that still plays: it goes on, and its own end comes here again.
         const isPlaying = () => !!lastClip && !lastClip.ended && lastClip.tag === forkForegroundTag;
         if (isPlaying() && await adoptForkOnAir() && isPlaying()) return;
-        await finishRundownOnFallback();
-    } else await casparPlayoutService.stop();
+        // The fallback does not come by itself over an empty layer, for example after a STOP.
+        isFallbackLeft = await isLiveUp() || await probeLayerOccupancy(CASPAR_LAYERS.video) !== 'empty';
+        if (token !== playToken) return;
+    }
+    if (isFallbackLeft) await finishRundownOnFallback();
+    else await casparPlayoutService.stop();
     onAdvanceCallback?.(null);
 }
 
@@ -5271,6 +5277,8 @@ export const casparPlayoutService: PlayoutService = {
         claimCurrentKey(startIndex >= 0 && startIndex < items.length
             ? queueKey(items[startIndex]!)
             : null);
+        // Its Skip and Retry are about the take before this one.
+        manualTakeFailure.value = null;
         fenceForkNaturalCuts();
 
         await whileTaking(token, async (hold) => {
@@ -5543,6 +5551,8 @@ export const casparPlayoutService: PlayoutService = {
             await liveLayer.clear();
             // A take over it failed, and nothing of the rundown was left under it.
             if (order === liveOrders && waitsForWayBack?.token === playToken) await followEngine(waitsForWayBack.ended, waitsForWayBack.before ?? (lastClip?.ended && !queueContainsKey(queuedItems, tagBase(lastClip.tag)) ? lastClip.tag : ''));
+            // The rundown ended under the button: nothing else takes the badge of its last row off.
+            else if (order === liveOrders && isOffAir && fallbackHealth.rundownFinished) drawFallbackGraphics();
         }
     },
 

@@ -1887,7 +1887,7 @@ describe('with a fallback, the end of the rundown is never black', () => {
         await pass(300);
     };
     const over = (what: string) => {
-        expect([black.length, engine.onAir, engine.live], `${what}: ${engine.log.join(', ')}`).toEqual([0, 'fallback', '']);
+        expect([black.length, engine.onAir, engine.live, engine.badge], `${what}: ${engine.log.join(', ')}`).toEqual([0, 'fallback', '', 'none']);
     };
     for (const [id, status, what] of [['g', 'ready', 'a file that is not there'], ['g', 'processing', 'a file that is not ready'], ['g', 'error', 'a marked file'], ['N', 'ready', 'a refused live row']] as const) {
         it(`${what} comes by itself as the last row`, async () => {
@@ -1953,7 +1953,7 @@ describe('with a fallback, the end of the rundown is never black', () => {
         if (button) { await studio(); void aether.casparPlayoutService.cutToLive!(); }
         await watch(30_000);
         if (button) { expect(engine.live).toBe('STUDIO'); void aether.casparPlayoutService.returnFromLive!(); await watch(3000); }
-        expect([black.length, engine.onAir, engine.live], engine.log.join(', ')).toEqual([0, 'fallback', button ? '' : 'DECKLINK L']);
+        expect([black.length, engine.onAir, engine.live, engine.badge], engine.log.join(', ')).toEqual([0, 'fallback', button ? '' : 'DECKLINK L', button ? 'none' : '18']);
         press('STOP');
         await pass(1000);
         expect([engine.onAir, engine.live]).toEqual(['', '']);
@@ -2007,6 +2007,61 @@ describe('with a fallback, the end of the rundown is never black', () => {
         await edit((rows) => rows.filter((item) => 'abe'.includes(item.id)));
         await watch(engine.endsAt - Date.now() + 2000);
         expect([engine.onAir, aether.__forkTestHooks.state().currentKey, black.length], engine.log.join(', ')).toEqual(['e', 'e', 0]);
+    });
+    // The fallback does not come by itself over an empty layer. The badge of a row that is gone must not stay.
+    for (const how of ['after a live row', 'taken after a live row', 'and the operator skips it']) it(`nothing is under a refused live row after a STOP, ${how}: no badge stays`, async () => {
+        await setUp('b');
+        await edit((rows) => rows.filter((item) => 'aLN'.includes(item.id)).map((item) => (item.id === 'L' ? { ...item, plannedDuration: 20 } : item)));
+        press('STOP');
+        await pass(1000);
+        if (how !== 'and the operator skips it') { take('L'); await pass(2000); expect([engine.live, engine.badge]).toEqual(['DECKLINK L', '18']); }
+        if (how !== 'after a live row') { take('N'); await pass(2000); }
+        if (how === 'and the operator skips it') void aether.advanceNext(false);
+        await pass(25_000);
+        expect([engine.onAir, engine.live, engine.badge, aether.isCasparPlaying.value], engine.log.join(', ')).toEqual(['', '', 'none', false]);
+    });
+    for (const isEmpty of [false, true]) it(`the rundown ends under the Live button${isEmpty ? ' after a STOP' : ''}: the button stays, and no badge after the way back`, async () => {
+        await setUp('b');
+        await edit((rows) => rows.filter((item) => 'aLg'.includes(item.id)).map((item) => (item.id === 'L' ? { ...item, plannedDuration: 20 } : item)));
+        await studio();
+        if (isEmpty) { press('STOP'); await pass(1000); }
+        take('L');
+        await pass(8000);
+        void aether.casparPlayoutService.cutToLive!();
+        await pass(25_000);
+        expect([engine.live, aether.isLiveActive.value], engine.log.join(', ')).toEqual(['STUDIO', true]);
+        void aether.casparPlayoutService.returnFromLive!();
+        await pass(3000);
+        expect([engine.onAir, engine.live, engine.badge], engine.log.join(', ')).toEqual([isEmpty ? '' : 'fallback', '', 'none']);
+    });
+    it('the Skip of a take that failed is gone with the next take, also while its source still opens', async () => {
+        await setUp('g');
+        take('g');
+        await pass(4000);
+        expect(aether.manualTakeFailure.value?.itemId).toBe('g');
+        await edit((rows) => rows.filter((item) => 'bL'.includes(item.id)));
+        engine.liveMs = 3000;
+        take('L');
+        await pass(1000);
+        expect([engine.live, aether.manualTakeFailure.value], engine.log.join(', ')).toEqual(['', null]);
+        await pass(4000);
+        expect([engine.live, engine.badge]).toEqual(['DECKLINK L', '18']);
+    });
+    // The end asks the engine first. What the operator orders meanwhile wins.
+    for (const from of ['a', 'STOP']) for (const gap of [0, 5, 10, 20, 40, 80]) for (const id of ['a', 'L', 'STOP']) it(`${id} ${gap} ms after the skip at the end, ${from === 'a' ? 'over a clip' : 'after a STOP'}`, async () => {
+        await setUp('b');
+        engine.clipMs = (row) => (row === 'fallback' ? 60_000 : 40_000);
+        await edit((rows) => rows.filter((item) => 'aLg'.includes(item.id)).sort((x, y) => 'Lag'.indexOf(x.id) - 'Lag'.indexOf(y.id)));
+        if (from === 'STOP') press('STOP');
+        await pass(1000);
+        take('g');
+        await pass(4000);
+        void aether.advanceNext(false);
+        await pass(gap);
+        press(id);
+        await pass(4000);
+        const want = { a: ['a', '', '16', true], L: [from === 'a' ? 'fallback' : '', 'DECKLINK L', '18', true], STOP: ['', '', 'none', false] }[id];
+        expect([engine.onAir.split(':')[0], engine.live, engine.badge, aether.isCasparPlaying.value], engine.log.join(', ')).toEqual(want);
     });
     it('without a fallback it ends as before', async () => {
         await setUp('N');
