@@ -249,6 +249,7 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
                 throw new Error('AMCP command timed out');
             }
             if (info) {
+                meet(args.cmd);
                 return wholeChannel();
             }
             if (args.cmd.startsWith('INFO')) return '201 INFO OK';
@@ -1533,6 +1534,56 @@ describe('a restart', () => {
         await start();
         expect(on(30)).toEqual(['picture']);
         expect(screen()).toEqual({ logos: 1, tag: 'movie', rating: '16' });
+    });
+
+    for (const plays of [true, false]) it(`of the engine while ${plays ? 'a row' : 'nothing'} plays: the crawl comes back, once`, async () => {
+        await start();
+        if (plays) await take('a');
+        settings.updateSettings({ cgCrawlText: 'ΕΚΤΑΚΤΟ' });
+        await aether.toggleCrawlTicker();
+        clean();
+        await restartEngine();
+        expect(engine.layers.get(33)?.data).toMatchObject({ text: 'ΕΚΤΑΚΤΟ' });
+        expect(sent().filter((line) => /^ADD 33/.test(line))).toHaveLength(1);
+        await aether.toggleCrawlTicker();
+        await pass(2000);
+        clean();
+        await restartEngine();
+        expect(engine.layers.has(33)).toBe(false);
+    });
+
+    it('of the engine, and the crawl is switched off before the engine answers what is on 33: it stays off', async () => {
+        await start();
+        settings.updateSettings({ cgCrawlText: 'ΕΚΤΑΚΤΟ' });
+        await aether.toggleCrawlTicker();
+        engine.layers.clear();
+        clean();
+        const off = vi.fn(() => void aether.toggleCrawlTicker());
+        engine.hook = { at: /^INFO 1-33$/, run: off };
+        aether.__forkTestHooks.engineInstanceChanged('test');
+        await pass(3000);
+        expect(off).toHaveBeenCalledTimes(1);
+        expect(sent().filter((line) => /^ADD 33/.test(line)), sent().join(', ')).toEqual([]);
+        expect(engine.layers.has(33)).toBe(false);
+    });
+
+    for (const isNoticedFirst of [true, false]) it(`of the engine, and the connection goes too, ${isNoticedFirst ? 'after' : 'before'} Aether hears of it: one crawl`, async () => {
+        await start();
+        await take('a');
+        settings.updateSettings({ cgCrawlText: 'ΕΚΤΑΚΤΟ' });
+        await aether.toggleCrawlTicker();
+        clean();
+        engine.layers.clear();
+        engine.lines.clear();
+        engine.foreground = '';
+        engine.waiting = [];
+        if (isNoticedFirst) aether.__forkTestHooks.engineInstanceChanged('test');
+        aether.isCasparConnected.value = false;
+        void aether.casparPlayoutService.connect();
+        if (!isNoticedFirst) aether.__forkTestHooks.engineInstanceChanged('test');
+        await pass(8000);
+        expect(engine.layers.get(33)?.data).toMatchObject({ text: 'ΕΚΤΑΚΤΟ' });
+        expect(sent().filter((line) => /^ADD 33/.test(line)), sent().join(', ')).toHaveLength(1);
     });
 
     const restartEngine = async () => {
