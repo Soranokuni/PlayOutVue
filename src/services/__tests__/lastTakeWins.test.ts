@@ -2102,6 +2102,35 @@ describe('with a fallback, the end of the rundown is never black', () => {
         const want = { a: ['a', '', '16', true], L: ['fallback', 'DECKLINK L', '18', true], STOP: ['', '', 'none', false] }[id];
         expect([engine.onAir, engine.live, engine.badge, aether.isCasparPlaying.value], engine.log.join(', ')).toEqual(want);
     });
+    for (const prepareMs of [8, 100, 400]) for (const left of [-40, 0, 5, 10, 20, 40, 80, 120, 200, 400, 600]) for (const id of ['g', 'N']) it(`${id} is skipped ${left} ms before the end of b, a path needs ${prepareMs} ms: no badge of b on the fallback`, async () => {
+        await setUp('b');
+        engine.clipMs = (row) => (row === 'fallback' ? 60_000 : 8000);
+        await edit((rows) => rows.filter((item) => 'ab'.includes(item.id) || item.id === id));
+        take('b');
+        await pass(1000);
+        take(id);
+        await pass(4500);
+        engine.prepareMs = prepareMs;
+        await pass(engine.endsAt - Date.now() - left);
+        void aether.advanceNext(false);
+        await pass(10_000);
+        expect([engine.onAir, engine.live, engine.badge, aether.__forkTestHooks.state().currentKey], engine.log.join(', ')).toEqual(['fallback', '', 'none', null]);
+    });
+    for (const left of [4000, 300, 60, 20]) it(`a marked last row is taken ${left} ms before the end of b: b stays the row on air, and c follows`, async () => {
+        await setUp('b');
+        engine.clipMs = (row) => (row === 'fallback' ? 60_000 : 8000);
+        await edit((rows) => rows.filter((item) => 'abcg'.includes(item.id)).map((item) => (item.id === 'g' ? { ...item, ingestorStatus: 'error' } : item)));
+        take('b');
+        await pass(1000);
+        await pass(engine.endsAt - Date.now() - left);
+        take('g');
+        const shown = () => [engine.onAir.split(':')[0], engine.badge, aether.__forkTestHooks.state().currentKey, aether.isCasparPlaying.value];
+        if (left > 1000) { await pass(1000); expect(shown(), engine.log.join(', ')).toEqual(['b', '12', 'b', true]); }
+        await pass(left + 2000 - (left > 1000 ? 1000 : 0));
+        expect(shown(), engine.log.join(', ')).toEqual(['c', '8', 'c', true]);
+        await pass(10_000);
+        expect(shown(), engine.log.join(', ')).toEqual(['fallback', 'none', null, false]);
+    });
     it('without a fallback it ends as before', async () => {
         await setUp('N');
         engine.hasFallback = false;
