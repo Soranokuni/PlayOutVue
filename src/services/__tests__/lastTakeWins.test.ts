@@ -1793,6 +1793,40 @@ describe('the sound of the clip under a live source', () => {
         await pass(2000);
         expect([engine.live, engine.volume]).toEqual(['', 1]);
     });
+    it('the row after a live row comes by itself under the Live button: that stays, and the clip is not heard', async () => {
+        await edit((rows) => rows.map((item) => (item.id === 'L' ? { ...item, plannedDuration: 5 } : item)));
+        take('L');
+        await pass(1000);
+        cut();
+        await pass(6000);
+        expect(now()).toMatchObject({ clip: 'd', live: 'STUDIO', row: 'd', queue: 'e' });
+        expect([aether.isLiveActive.value, engine.volume]).toEqual([true, 0]);
+        back();
+        await pass(500);
+        expect(now()).toMatchObject(onlyClip('d'));
+        expect(aether.isLiveActive.value).toBe(false);
+        isRight();
+    });
+    it('the row after a live row takes off the source of that row', async () => {
+        await edit((rows) => rows.map((item) => (item.id === 'L' ? { ...item, plannedDuration: 5 } : item)));
+        take('L');
+        await pass(7000);
+        expect(now()).toMatchObject(onlyClip('d'));
+        isRight();
+    });
+    it('Skip of a take that failed is an order: it takes the source of the button off', async () => {
+        engine.missingRow = 'a';
+        cut();
+        await pass(1000);
+        take('a');
+        await pass(4000);
+        expect(engine.live).toBe('STUDIO');
+        const { skipFailedTake } = await import('../playRow');
+        void skipFailedTake();
+        await pass(3000);
+        expect([engine.onAir, engine.live]).toEqual(['b', '']);
+        isRight();
+    });
     it('without a live source nothing about sound is sent with a take', async () => {
         const { invoke } = await import('@tauri-apps/api/core');
         vi.mocked(invoke).mockClear();

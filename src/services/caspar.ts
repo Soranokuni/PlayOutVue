@@ -1133,7 +1133,8 @@ async function forkTake(
     }
     if (isStale()) return null;
     // No live row can come from here on: it is older than this take, or this take is over.
-    const clearsLive = !!liveLayer.last() && hold.order === liveOrders && liveLayer.nextTurn();
+    const live = liveLayer.last();
+    const clearsLive = !!live && !(hold.isAutomatic && live.by === 'button') && hold.order === liveOrders && liveLayer.nextTurn();
     const extra: OnairAction[] = clearsLive
         ? [{ kind: 'command', cmd: `CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}` }]
         : [];
@@ -1182,6 +1183,8 @@ interface TakeHold {
     ended?: EngineEvent;
     hasFailed?: boolean;
     endsRundown?: boolean;
+    /** It came by itself. The source of the Live button stays up over it. */
+    isAutomatic?: boolean;
     /** `liveOrders` as it began. The source of a Live button that was pressed later stays. */
     order: number;
 }
@@ -4460,7 +4463,7 @@ function preloadNextItemAfterVerifiedStart(index: number, token: number) {
 /// Play a single queued item by its array index. Registers it with the Rust
 /// state machine (uuid + duration) so Rust owns the advance. No JS advance timer
 /// is set — advance fires from `caspar://advance` (OSC EOF or watchdog deadline).
-async function playItemAt(index: number, token: number, isManual: boolean = false) {
+async function playItemAt(index: number, token: number, isManual: boolean = false, isAsked = isManual) {
     try {
         const snapshotItem = queuedItems[index];
         if (!snapshotItem || token !== playToken) return;
@@ -4484,7 +4487,7 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
         if (item.ingestorStatus === 'error') {
             console.warn(`[CasparCG] Skipping item ${item.filename} because it is flagged with error status.`);
             if (index + 1 < queuedItems.length) {
-                await playItemAt(index + 1, token, isManual);
+                await playItemAt(index + 1, token, isManual, isAsked);
             } else {
                 await endRundown();
             }
@@ -4641,7 +4644,10 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
             // The clock, the progress bar and the checkpoint start on the
             // take's `onair` event; the queue behind it fills at once
             // (`EXPECT` counts a starting take as the foreground).
-            const record = await whileTaking(token, (hold) => forkTakeWithRetry(item, resumeSeekMs, () => token !== playToken, hold), order);
+            const record = await whileTaking(token, (hold) => {
+                hold.isAutomatic = !isAsked;
+                return forkTakeWithRetry(item, resumeSeekMs, () => token !== playToken, hold);
+            }, order);
             if (!record || token !== playToken) return;
             isCasparPlaying.value = true;
             consecutiveSkips = 0;
@@ -4802,7 +4808,7 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
 /// Advance to the next queued item by re-resolving the current key's position in
 /// the (possibly reordered) queue. Identity-based, so edits mid-playback cannot
 /// advance the wrong item (plan §2.2 / §A fix).
-async function advanceToNext(token: number, natural: boolean) {
+async function advanceToNext(token: number, natural: boolean, isAsked: boolean) {
     if (token !== playToken) return;
     if (advanceInFlight) return;
     advanceInFlight = true;
@@ -5024,14 +5030,15 @@ async function advanceToNext(token: number, natural: boolean) {
                 }, 100);
             }
         } else {
-            await playItemAt(nextIndex, playToken);
+            await playItemAt(nextIndex, playToken, false, isAsked);
         }
     } finally {
         advanceInFlight = false;
     }
 }
 
-export async function advanceNext(natural = false, sourceUuid?: string | null) {
+/** `isAsked`: the operator wants it now, as with Skip. */
+export async function advanceNext(natural = false, sourceUuid?: string | null, isAsked = false) {
     // Nothing advances while the engine is lost: an end-guard or watchdog
     // advance would PLAY into a dead server and skip through the rundown.
     if (engineLoss) return;
@@ -5064,7 +5071,7 @@ export async function advanceNext(natural = false, sourceUuid?: string | null) {
     }
 
     const token = playToken;
-    await advanceToNext(token, natural);
+    await advanceToNext(token, natural, isAsked);
 }
 
 export type QualifiedAdvanceEvent = {
@@ -5266,7 +5273,8 @@ async function bringLiveRowBack(): Promise<boolean> {
     if (!isForkMode() || !isOnAirLiveSource()) return false;
     returningLiveSince = playStartTime.value;
     const token = ++playToken;
-    await whileTaking(token, () => playItemAt(queuedItems.findIndex((it) => queueKey(it) === currentKey), token));
+    // If it cannot play, the row after it takes the source off: Return is an order.
+    await whileTaking(token, () => playItemAt(queuedItems.findIndex((it) => queueKey(it) === currentKey), token, false, true));
     return true;
 }
 
