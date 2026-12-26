@@ -17,6 +17,8 @@ const engine = {
     files: 'new' as Files,
     layers: new Map<number, Page>(),
     foreground: '',
+    /** Something plays on layer 20. */
+    live: false,
     waiting: [] as string[],
     lines: new Map<string, any[]>(),
     log: [] as string[],
@@ -51,6 +53,11 @@ const engine = {
     /** How long each call takes. */
     delay: 0,
     slowCall: {} as Record<string, number>,
+    /** The worker in Rust: one command at a time, each this long. */
+    worker: 0,
+    line: Promise.resolve() as Promise<unknown>,
+    /** The connection is lost at this command, once, before the engine has it. */
+    lost: null as null | RegExp,
     /** Commands that the engine refuses for as long as this is set. */
     refuse: null as null | RegExp,
     bootInfo: null as any,
@@ -234,6 +241,10 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
                 if (info?.[1] === '30') return wholeChannel().split('<layer_30>')[0];
                 throw new Error('Error (code 500)');
             }
+            if (engine.lost?.test(args.cmd)) {
+                engine.lost = null;
+                throw new Error('AMCP command timed out');
+            }
             if (info) {
                 return wholeChannel();
             }
@@ -244,7 +255,16 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
                 engine.foreground = engine.waiting.shift() ?? '';
                 if (!engine.slow) firstFrame(engine.foreground);
             }
-            if (args.cmd === 'CLEAR 1-10') engine.foreground = '';
+            const clip = /^PLAY 1-10 "(.+?)\.mp4"/.exec(args.cmd);
+            if (clip) engine.foreground = clip[1]!;
+            if (args.cmd === 'CLEAR 1-10') {
+                // The whole layer, with what is loaded behind it.
+                engine.foreground = '';
+                engine.waiting = [];
+                engine.lines.clear();
+            }
+            if (args.cmd === 'CLEAR 1-20') engine.live = false;
+            if (args.cmd.startsWith('PLAY 1-20')) engine.live = true;
             return '202 OK';
         }
         case 'graphics_reconcile':
@@ -279,6 +299,10 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (cmd: string, args?
     if (cmd === 'caspar_graphics_templates' && engine.hang) await engine.hang;
     if (cmd === 'read_svg_file') await engine.disk;
     if (cmd === 'prepare_caspar_media_path' && engine.hangFile === args.path) await new Promise(() => {});
+    if (engine.worker && /^caspar_(send|cg|clear_layer|fork)_?/.test(cmd)) {
+        engine.line = engine.line.then(() => new Promise((done) => setTimeout(done, engine.worker)));
+        await engine.line;
+    }
     if (engine.delay) await new Promise((done) => setTimeout(done, engine.delay));
     const slow = engine.slowCall[`${cmd} ${args?.path ?? ''}`.trim()];
     if (slow) await new Promise((done) => setTimeout(done, slow));
@@ -352,7 +376,7 @@ beforeEach(async () => {
     setActivePinia(createPinia());
     vi.spyOn(console, 'info').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    Object.assign(engine, { refuse: null, noPicture: false, noSvg: false, slowRead: {}, failRead: '', hangFile: '', delay: 0, slowCall: {},
+    Object.assign(engine, { refuse: null, noPicture: false, noSvg: false, slowRead: {}, failRead: '', hangFile: '', delay: 0, slowCall: {}, worker: 0, line: Promise.resolve(), live: false, lost: null,
         mode: 'fork', files: 'new', layers: new Map(), foreground: '', waiting: [], lines: new Map(), log: [], screens: [], fail: [], slow: false, missed: [], down: false, hang: null, disk: null, picture: null, late: null, hook: null, bootInfo: null, checkpoint: null, bar: [], seen: 0,
     });
 });
@@ -519,7 +543,8 @@ describe('the logo on its own layer', () => {
         const stopping = stop();
         await pass(50);
         const playing = aether.casparPlayoutService.play(show(), 1);
-        await pass(50);
+        // A take waits a second for the clears of the STOP, not longer.
+        await pass(1050);
         await playing;
         expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
         clean();
@@ -2215,6 +2240,164 @@ describe('a disk that does not answer when the SVGs of the station are read', ()
         // One page for both has to go, the logo on its own stays.
         expect(screen().logos).toBe(files === 'new' ? 1 : 0);
         if (files === 'new') expect(drawnLogo()).toBe('<svg>first.svg</svg>');
+    });
+});
+
+describe('a take right behind a STOP', () => {
+    /** Row `a` is on air, and the drawing of the logo, which was never read, takes `disk` ms. */
+    const onAir = async (disk: number, { files = 'new' as Files, mode = 'fork' as 'fork' | 'stock' } = {}) => {
+        engine.files = files;
+        engine.mode = mode;
+        await start();
+        await take('a');
+        engine.slowRead = { 'logo.svg': disk };
+        engine.worker = 20;
+        settings.updateSettings({ cgAdvisoryConfig: { ...settings.cgAdvisoryConfig, customLogoSvgPath: 'logo.svg' } });
+        clean();
+    };
+    const play = (id: string) => {
+        const items = show();
+        store.playlists[0].items = items;
+        void aether.casparPlayoutService.play(items, items.findIndex((it) => it.id === id));
+    };
+    /** Everything about the video since the row went on air: what loads or plays, and the two clears. */
+    const video = () => engine.log.filter((line) => /^(CLEAR 1-|LOADBG [a-d]|PLAY)/.test(line)).map((line) => line.replace(/:t\d+$/, ''));
+    const settle = async () => {
+        await pass(3500);
+        if (engine.mode === 'fork' && engine.foreground) event('onair', engine.foreground, 'take');
+        await pass(1500);
+    };
+    /** Row `b` is on air with its own graphics, and nothing of the STOP came behind it. */
+    const isOnAir = (id = 'b') => {
+        const [tag, rating] = id === 'b' ? ['news', '12'] : ['', '18'];
+        expect(screen()).toEqual({ logos: 1, tag, rating });
+        expect(engine.foreground).toBe(id);
+        if (engine.mode === 'fork') expect(engine.waiting).toEqual(id === 'b' ? ['c', 'd'] : []);
+        const clears = engine.log.lastIndexOf('CLEAR 1-20');
+        const loads = engine.log.findIndex((line, at) => at > engine.log.indexOf('CLEAR 1-10') && /^(LOADBG|PLAY)/.test(line));
+        expect(clears).toBeGreaterThan(engine.log.indexOf('CLEAR 1-10'));
+        expect(loads).toBeGreaterThan(clears);
+    };
+    const cases = [50, 300, 2000].flatMap((disk) => (['new', 'old'] as const)
+        .flatMap((files) => (['fork', 'stock'] as const).map((mode) => [disk, files, mode] as const)));
+
+    it.each(cases)('STOP and a take, the drawing takes %i ms (%s files, %s)', async (disk, files, mode) => {
+        await onAir(disk, { files, mode });
+        void stop();
+        await pass(10);
+        play('b');
+        await settle();
+        expect(video().slice(0, 2)).toEqual(['CLEAR 1-10', 'CLEAR 1-20']);
+        isOnAir();
+    });
+
+    it.each(cases)('STOP and two takes, the drawing takes %i ms (%s files, %s)', async (disk, files, mode) => {
+        await onAir(disk, { files, mode });
+        void stop();
+        await pass(10);
+        play('d');
+        await pass(20);
+        play('b');
+        await settle();
+        expect(video().slice(0, 2)).toEqual(['CLEAR 1-10', 'CLEAR 1-20']);
+        isOnAir();
+    });
+
+    it.each(cases)('a take, STOP and a take, the drawing takes %i ms (%s files, %s)', async (disk, files, mode) => {
+        await onAir(disk, { files, mode });
+        play('d');
+        await pass(10);
+        void stop();
+        await pass(10);
+        play('b');
+        await settle();
+        isOnAir();
+    });
+
+    it.each((['new', 'old'] as const).flatMap((files) => (['fork', 'stock'] as const).map((mode) => [files, mode] as const)))('STOP and a live row: the clear of layer 20 comes before it (%s files, %s)', async (files, mode) => {
+        await onAir(50, { files, mode });
+        const items = [row('live', '12', 'news', { type: 'live', path: 'route://2-1' })];
+        void stop();
+        store.playlists[0].items = items;
+        void aether.casparPlayoutService.play(items, 0);
+        await settle();
+        expect(engine.live).toBe(true);
+        expect(engine.foreground).toBe('');
+        expect(screen()).toEqual({ logos: 1, tag: 'live', rating: '12' });
+    });
+
+    it.each(cases)('STOP and a take that is tried again, the drawing takes %i ms (%s files, %s)', async (disk, files, mode) => {
+        await onAir(disk, { files, mode });
+        void stop();
+        store.selectedItemId = 'b';
+        void aether.casparPlayoutService.take!();
+        await settle();
+        isOnAir();
+    });
+
+    it.each(['fork', 'stock'] as const)('the connection is lost at the first clear and the second goes through: the reconnect still runs (%s)', async (mode) => {
+        await onAir(0, { mode });
+        await pass(500);
+        const { invoke } = await import('@tauri-apps/api/core');
+        const handshakes = () => vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'caspar_engine_detect').length;
+        const before = handshakes();
+        engine.lost = /^CLEAR 1-10$/;
+        void stop().catch(() => {});
+        await pass(5000);
+        expect(engine.log).toContain('CLEAR 1-20');
+        expect(handshakes()).toBeGreaterThan(before);
+    });
+
+    it('a STOP whose graphics fail takes the video off all the same', async () => {
+        await onAir(0);
+        await pass(500);
+        const service = aether.casparPlayoutService;
+        vi.spyOn(service, 'clearOverlays').mockRejectedValueOnce(new Error('no'));
+        await expect(Promise.all([service.stop(), pass(1000)])).rejects.toThrow('no');
+        expect(engine.foreground).toBe('');
+    });
+
+    it('STOP itself does not wait for the take', async () => {
+        await onAir(2000);
+        const from = Date.now();
+        let off = -1;
+        engine.hook = { at: /^CLEAR 1-10$/, run: () => { off = Date.now() - from; } };
+        void stop();
+        await pass(10);
+        play('b');
+        await settle();
+        expect(off).toBeGreaterThanOrEqual(0);
+        expect(off).toBeLessThanOrEqual(400);
+    });
+
+    it('a STOP that the engine holds up: the take waits a second, clears the layers itself, and the STOP does not do it again', async () => {
+        await onAir(0);
+        engine.slowCall = { caspar_clear_layer: 1500 };
+        const from = Date.now();
+        void stop();
+        await pass(10);
+        play('b');
+        let out = -1;
+        engine.hook = { at: /^PLAY 1-10$/, run: () => { out = Date.now() - from; } };
+        await pass(1300);
+        expect(out).toBeGreaterThan(1000);
+        engine.slowCall = {};
+        event('onair', engine.foreground, 'take');
+        await pass(6000);
+        expect(video().filter((line) => line === 'CLEAR 1-10')).toHaveLength(1);
+        expect(engine.foreground).toBe('b');
+    });
+
+    it('a take without a STOP before it waits for nothing', async () => {
+        await onAir(0);
+        await pass(500);
+        const from = Date.now();
+        let out = -1;
+        engine.hook = { at: /^PLAY 1-10$/, run: () => { out = Date.now() - from; } };
+        play('b');
+        await settle();
+        expect(out).toBeLessThanOrEqual(100);
+        expect(video()).toEqual(['LOADBG b', 'PLAY 1-10']);
     });
 });
 

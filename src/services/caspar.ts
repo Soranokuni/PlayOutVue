@@ -1057,6 +1057,7 @@ async function forkTake(
     const clip = await prepareForkClip(hydratePlayoutItem(item), 'take', resumeSeekMs);
     // Before the queue is touched. When the row needs it again, it does not wait a second time.
     await artworkForRow(getSettingsSnapshot());
+    await letStopClearFirst();
     if (isStale()) return null;
     forkTakeCounter += 1;
     const tag = takeTag(item.id, forkForegroundTag, forkTakeCounter);
@@ -3441,6 +3442,62 @@ async function clearBadge(): Promise<void> {
     }
 }
 
+/** The two `CLEAR` of a STOP. They go out once, whoever asks first. */
+interface StopClears { sent: Promise<void> | null; send: () => Promise<void>; isOver: Promise<void> }
+const stopsUnderWay = new Set<StopClears>();
+/** Longer than a STOP waits for the logo, which is the only file that it waits for. */
+const TAKE_WAITS_FOR_STOP_MS = 1_000;
+
+function expectStopClears(): StopClears {
+    let end = () => {};
+    const mine: StopClears = {
+        sent: null,
+        isOver: new Promise((resolve) => { end = resolve; }),
+        send: () => mine.sent ??= clearVideoAndLive().finally(() => {
+            stopsUnderWay.delete(mine);
+            end();
+        }),
+    };
+    stopsUnderWay.add(mine);
+    return mine;
+}
+
+/** Both at once: with one after the other, a take that no longer waits could come between them. */
+async function clearVideoAndLive(): Promise<void> {
+    if (!isCasparConnected.value) return;
+    const commands = [CASPAR_LAYERS.video, CASPAR_LAYERS.live].map((layer) => `CLEAR ${PROGRAM_CHANNEL}-${layer}`);
+    const replies = await Promise.allSettled(commands.map(sendRawCommandCore));
+    // Only what failed counts: the second can go through on a new connection, and the
+    // reconnect that the first one asks for has to run all the same.
+    await Promise.all(replies.map((reply, at) => reply.status === 'rejected'
+        ? followReply(commands[at]!, Promise.reject(reply.reason))
+        : null));
+}
+
+/**
+ * Before a take loads anything: the `CLEAR` of a STOP that came before it would take
+ * the new clip off again. A STOP that is held up does not hold the take for long:
+ * the take sends them itself then.
+ */
+async function letStopClearFirst(): Promise<void> {
+    if (!stopsUnderWay.size) return;
+    const stops = [...stopsUnderWay];
+    const waitForAll = async () => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+            Promise.all(stops.map((stop) => stop.isOver)),
+            new Promise<void>((resolve) => { timer = setTimeout(resolve, TAKE_WAITS_FOR_STOP_MS); }),
+        ]);
+        clearTimeout(timer);
+    };
+    await waitForAll();
+    const unsent = stops.filter((stop) => stopsUnderWay.has(stop) && !stop.sent);
+    if (!unsent.length) return;
+    // The STOP reports what fails.
+    for (const stop of unsent) stop.send().catch(() => {});
+    await waitForAll();
+}
+
 /// A template of the station's own is cleared at STOP, as ever: what it would do is not known.
 const staysLogoAtStop = () => getSettingsSnapshot().cg?.stationIdEnabled !== false
     && (graphicsMode === 'split' || usesOwnTemplate());
@@ -3835,8 +3892,13 @@ function scheduleReconnect() {
 }
 
 async function sendRawCommand(cmd: string): Promise<string> {
+    return followReply(cmd, sendRawCommandCore(cmd));
+}
+
+/** What the answer to a command says about the connection. */
+async function followReply(cmd: string, reply: Promise<string>): Promise<string> {
     try {
-        const response = await sendRawCommandCore(cmd);
+        const response = await reply;
         if (!isCasparConnected.value) {
             isCasparConnected.value = true;
             reconnectAttempt = 0;
@@ -4042,7 +4104,10 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
 
         onAdvanceCallback?.(key);
         const forkVideo = isForkMode() && item.type !== 'live';
-        if (!forkVideo && !await applyComplianceForPlayback(item, token)) return;
+        if (!forkVideo) {
+            await letStopClearFirst();
+            if (token !== playToken || !await applyComplianceForPlayback(item, token)) return;
+        }
 
         // Synchronously persist playback state immediately at dispatch start
         savePlaybackState(key, Date.now() - resumeSeekMs, durationMs, {
@@ -4682,6 +4747,7 @@ export async function playItemWithIntent(
             }
         }
 
+        await letStopClearFirst();
         assertPlaybackIntent(intent);
         if (requestToken !== playToken) return false;
 
@@ -4863,6 +4929,7 @@ export const casparPlayoutService: PlayoutService = {
 
     async stop({ lowerGraphics = false } = {}) {
         const token = ++playToken;
+        const clears = expectStopClears();
         fenceForkNaturalCuts();
         forkPendingTakeTag = null;
         invalidatePreloads();
@@ -4880,25 +4947,28 @@ export const casparPlayoutService: PlayoutService = {
         cancelEngineRecovery();
         if (resumeEvalTimer) clearTimeout(resumeEvalTimer);
         resumeEvalTimer = null;
-        if (isCasparConnected.value) {
-            // The queue first: a row that the engine cuts to meanwhile brings its own graphics.
-            if (isForkMode()) {
-                await invoke('caspar_fork_queue_clear', {
-                    channel: PROGRAM_CHANNEL,
-                    layer: CASPAR_LAYERS.video,
-                    after: null,
-                    expect: null,
-                }).catch((error) => console.warn('[CasparCG] QUEUE CLEAR on stop failed', error));
-            }
-            await takeBadgeOff();
-        }
-        if (lowerGraphics) lowerBarGraphics();
-        await this.clearOverlays?.();
         try {
             if (isCasparConnected.value) {
-                await sendRawCommand(`CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.video}`);
-                await sendRawCommand(`CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}`);
+                // The queue first: a row that the engine cuts to meanwhile brings its own graphics.
+                if (isForkMode()) {
+                    await invoke('caspar_fork_queue_clear', {
+                        channel: PROGRAM_CHANNEL,
+                        layer: CASPAR_LAYERS.video,
+                        after: null,
+                        expect: null,
+                    }).catch((error) => console.warn('[CasparCG] QUEUE CLEAR on stop failed', error));
+                }
+                await takeBadgeOff();
             }
+            if (lowerGraphics) lowerBarGraphics();
+            await this.clearOverlays?.();
+        } catch (error) {
+            // The video goes off all the same.
+            await clears.send().catch(() => {});
+            throw error;
+        }
+        try {
+            await clears.send();
             // A take that started meanwhile owns everything below, the graphics too.
             if (token !== playToken) return;
             resetForkState();
