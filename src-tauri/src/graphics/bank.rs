@@ -178,7 +178,7 @@ pub(super) fn refuse<T>(why: impl Into<String>) -> Result<T> {
     Err(BankError::Refused(why.into()))
 }
 
-pub(super) fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 

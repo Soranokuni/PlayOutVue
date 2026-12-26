@@ -30,6 +30,7 @@ pub(crate) use bank::KINDS;
 pub use upload::{Imported, Refusal, StationLogo};
 
 use bank::Bank;
+pub(crate) use bank::now_ms;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};

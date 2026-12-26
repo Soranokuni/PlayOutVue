@@ -219,6 +219,31 @@ pub fn get<R: Runtime>(app: &AppHandle<R>, secret: Secret) -> String {
     app.try_state::<SecretsState>().map(|s| s.get(secret)).unwrap_or_default()
 }
 
+/// A key that Aether makes itself, for a program that talks to it. It has no name in `Secret`: the
+/// window can neither set nor delete it with the commands below.
+pub(crate) struct OwnKey {
+    vault: Box<dyn Vault>,
+    target: String,
+}
+
+impl OwnKey {
+    pub fn named(name: &str) -> Self {
+        Self { vault: Box::new(platform::vault()), target: format!("{}/{}", crate::app_identity::identifier(), name) }
+    }
+
+    pub fn read(&self) -> Result<Option<String>, String> {
+        self.vault.read(&self.target)
+    }
+
+    pub fn write(&self, value: &str) -> Result<(), String> {
+        write_and_verify(self.vault.as_ref(), &self.target, value)
+    }
+
+    pub fn delete(&self) -> Result<(), String> {
+        self.vault.delete(&self.target)
+    }
+}
+
 #[tauri::command]
 pub fn secrets_status(state: State<'_, SecretsState>) -> SecretsStatus {
     state.status()
@@ -410,6 +435,18 @@ mod tests {
         fn delete(&self, target: &str) -> Result<(), String> {
             self.0.kept.lock().remove(target);
             Ok(())
+        }
+    }
+
+    impl OwnKey {
+        pub fn in_memory() -> Self {
+            Self { vault: Box::new(Fake(Arc::default())), target: "own".into() }
+        }
+
+        /// The second makes it refuse to save.
+        pub fn that_can_fail() -> (Self, impl Fn()) {
+            let shelf = Arc::<Shelf>::default();
+            (Self { vault: Box::new(Fake(shelf.clone())), target: "own".into() }, move || *shelf.refuses.lock() = true)
         }
     }
 

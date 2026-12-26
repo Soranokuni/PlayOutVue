@@ -45,6 +45,17 @@ base64 = "0.23"
 rand = "0.10"
 # The name of a picture in the graphics bank (already in the tree via tauri).
 sha2 = "0.10"
+# MCP: another program on this PC talks to Aether over HTTP on 127.0.0.1 (src/mcp). No default
+# features: they add `chrono` (RUSTSEC-2026-0543, unmaintained). Nearly all the rest is already in
+# the tree via reqwest.
+rmcp = { version = "3.17", default-features = false, features = ["server", "transport-streamable-http-server"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false }
+tokio-util = "0.7"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
