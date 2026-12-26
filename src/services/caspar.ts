@@ -853,6 +853,13 @@ export const isLiveActive = liveLayer.isButtonOn;
 let isLiveRatingLost = false;
 /** No row went on air since STOP or the end of the rundown: a take that fails leaves it so. */
 let isOffAir = true;
+/**
+ * The last clip of ours that went on air, and its end. It may still play where nothing else tells:
+ * under a live row, or after its row was deleted.
+ */
+let lastClip: { tag: string; ended?: EngineEvent } | null = null;
+/** With this `playToken` a take failed over a clip that has nothing behind it: its end moves the rundown on. */
+let waitsForEnd: number | null = null;
 /** The `playToken` under which Aether, with nothing on air, looks for the next row that plays. */
 let searchToken: number | null = null;
 let forkLiveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -961,6 +968,7 @@ function resetForkState() {
     forkWaitingTags = [];
     forkOldTags = [];
     forkForegroundTag = null;
+    lastClip = null;
     forkOnAirEndsAt = 0;
     forkPendingTakeTag = null;
     forkStartingTag = null;
@@ -1209,7 +1217,7 @@ let liveOnItsWay = 0;
  * follow it, and queue behind it again. If that row ended with nothing behind it, or a live source
  * was taken off with nothing under it, take the next.
  */
-async function followEngine(ended?: EngineEvent, before = forkForegroundTag, isWayBack = false): Promise<void> {
+async function followEngine(ended?: EngineEvent, before = forkForegroundTag): Promise<void> {
     if (!isForkMode() || !isCasparConnected.value) return;
     const token = playToken;
     const live = liveLayer.last();
@@ -1224,8 +1232,7 @@ async function followEngine(ended?: EngineEvent, before = forkForegroundTag, isW
         console.warn('[CasparCG] The row on air was not picked up again', error);
         return false;
     });
-    if (isFollowed || token !== playToken) return;
-    if (isFallbackTag(forkForegroundTag)) drawFallbackGraphics();
+    if (token !== playToken) return;
     const isUnderLive = () => {
         if (!liveLayer.last() && liveOnItsWay !== liveOrders) return false;
         // A second take that failed over the fallback: still the row before the first one.
@@ -1233,22 +1240,47 @@ async function followEngine(ended?: EngineEvent, before = forkForegroundTag, isW
         else waitsForWayBack = { token, before, ended };
         return true;
     };
+    if (isFollowed) {
+        // It ended with nothing behind it, and its last frame stays up. On the way back it may be from before other live rows.
+        if (!lastClip?.ended || lastClip.tag !== forkForegroundTag || before === '') return;
+        ended = lastClip.ended;
+        if (!isUnderLive()) await goOnAfter(ended);
+        return;
+    }
+    if (isFallbackTag(forkForegroundTag)) drawFallbackGraphics();
     if (isOffAir || isUnderLive()) return;
     // Only the engine knows that: a clip that is not in the rundown any more plays on, and an answer can be lost.
-    if (!ended && !isFallbackTag(forkForegroundTag) && await probeLayerOccupancy(CASPAR_LAYERS.video) !== 'empty') return;
+    if (!isFallbackTag(forkForegroundTag)) {
+        waitsForEnd = token;
+        if (await probeLayerOccupancy(CASPAR_LAYERS.video) !== 'empty') {
+            if (!await isLastClipOver()) return;
+            ended ??= lastClip?.ended;
+        }
+    }
     if (token !== playToken || isUnderLive()) return;
     // The row before it is gone, and the report of its end is still on its way.
     if (before && !isFallbackTag(before)) ended ??= { seq: 0, kind: 'ended', tag: before, frame: 0, timeMs: 0, reason: 'ended' };
-    const endedRow = ended && tagBase(ended.tag);
-    // It was deleted while the rundown waited: on from the row that failed.
-    const isGone = isWayBack && !!endedRow && !queuedItems.some((it) => queueKey(it) === endedRow);
-    if (ended && !isGone) {
-        claimCurrentKey(tagBase(ended.tag));
-        onForkEnded(ended);
-    } else if (isGone || !isFallbackTag(forkForegroundTag)) {
+    if (ended) {
+        await goOnAfter(ended);
+    } else if (!isFallbackTag(forkForegroundTag)) {
         searchToken = token;
-        await advanceNext(isGone, currentKey);
+        await advanceNext(false);
     }
+}
+/** Without a fallback the last frame of a clip that ended stays up. */
+async function isLastClipOver(): Promise<boolean> {
+    if (!lastClip?.ended) return false;
+    const info = await invoke<ForkQueueInfo | null>('caspar_fork_probe', { channel: PROGRAM_CHANNEL, layer: CASPAR_LAYERS.video }).catch(() => null);
+    return !!info?.foreground && info.foreground.tag === lastClip?.tag && !!lastClip.ended;
+}
+/** The next row after a clip that ended. If its row was deleted meanwhile: after the one that failed. */
+async function goOnAfter({ tag }: EngineEvent): Promise<void> {
+    const token = playToken;
+    // A refill in flight may still queue the next row, as in `onForkEnded`.
+    await forkSyncIdle;
+    if (token !== playToken || forkWaitingTags.length > 0) return;
+    if (queueContainsKey(queuedItems, tagBase(tag))) claimCurrentKey(tagBase(tag));
+    await advanceNext(true, currentKey);
 }
 /** A take that is part of a longer one (`play`) shares its hold. */
 async function whileTaking<T>(token: number, take: (hold: TakeHold) => Promise<T>, order = liveOrders): Promise<T> {
@@ -1329,6 +1361,8 @@ async function forkTakeWithRetry(item: PlayoutItem, resumeSeekMs: number, isStal
             if (isHardDispatchError(error) || attempt === DISPATCH_RETRY_ATTEMPTS || isStale()) throw error;
             console.warn(`[CasparCG] fork take attempt ${attempt}/${DISPATCH_RETRY_ATTEMPTS} failed, retrying:`, error);
             await new Promise((resolve) => setTimeout(resolve, DISPATCH_RETRY_DELAY_MS));
+            // A newer take has its own rows waiting by now: `forkTake` would forget them.
+            if (isStale()) return null;
         }
     }
     throw lastError;
@@ -1655,6 +1689,7 @@ function onForkOnAir(event: EngineEvent) {
     searchToken = null;
     if (tag === forkPendingTakeTag) {
         forkPendingTakeTag = null;
+        lastClip = { tag };
         const { clearsLive } = forkClips.get(tag) ?? {};
         // Late, or its frame came after a newer source and took that off.
         if (clearsLive && !liveLayer.isCleared(clearsLive)) void isLiveUp();
@@ -1667,6 +1702,7 @@ function onForkOnAir(event: EngineEvent) {
             return;
         }
         forkWaitingTags = forkWaitingTags.slice(at + 1);
+        lastClip = { tag };
         natural = true;
     }
     forkForegroundTag = tag;
@@ -1731,8 +1767,18 @@ function onForkOnAir(event: EngineEvent) {
  */
 function onForkEnded(event: EngineEvent) {
     const tag = event.tag;
-    if (!tag) return;
+    // Between two fillers no row ends.
+    if (!tag || isFallbackTag(tag)) return;
     const rowId = tagBase(tag);
+    if (tag === lastClip?.tag) {
+        lastClip.ended = event;
+        if (waitsForEnd === playToken && !isTakeOnItsWay()) {
+            if (liveLayer.last() || liveOnItsWay === liveOrders) waitsForWayBack = { token: playToken, before: tag, ended: event };
+            // The engine may have gone on by itself, with a row that waited there. Without its answer: nothing.
+            else followEngine(event).catch((error) => console.error('[CasparCG] advance after a clip that is not in the rundown failed', error));
+            return;
+        }
+    }
     // The fallback can reach air first, also while a refill is in flight.
     const overNow = () => tag === forkForegroundTag
         || (isFallbackTag(forkForegroundTag) && !forkPendingTakeTag && rowId === currentKey);
@@ -3102,6 +3148,7 @@ async function adoptForkOnAir(): Promise<boolean> {
     } catch { /* the clock works without it */ }
     if (isOvertaken()) return true;
     claimCurrentKey(rowId);
+    if (lastClip?.tag !== tag) lastClip = { tag };
     // The waiting items carry tags this session did not queue: the refill
     // below replaces them (EXPECT keeps that safe against a cut).
     fenceForkNaturalCuts();
@@ -5495,7 +5542,7 @@ export const casparPlayoutService: PlayoutService = {
         else if (!isLiveActive.value || !await bringLiveRowBack()) {
             await liveLayer.clear();
             // A take over it failed, and nothing of the rundown was left under it.
-            if (order === liveOrders && waitsForWayBack?.token === playToken) await followEngine(waitsForWayBack.ended, waitsForWayBack.before, true);
+            if (order === liveOrders && waitsForWayBack?.token === playToken) await followEngine(waitsForWayBack.ended, waitsForWayBack.before ?? (lastClip?.ended && !queueContainsKey(queuedItems, tagBase(lastClip.tag)) ? lastClip.tag : ''));
         }
     },
 

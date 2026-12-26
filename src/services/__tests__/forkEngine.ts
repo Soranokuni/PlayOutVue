@@ -47,6 +47,8 @@ export class ForkEngine {
     liveMs = 0;
     /** `QUEUE INFO` gets no answer. */
     losesInfo = () => false;
+    /** Without a fallback the last frame of a clip that ended stays up, as in the real engine. */
+    holdsLastFrame = false;
     /** `LOADBG` of this row is refused. */
     missingRow = '';
     /** A take of this row never shows a frame. The engine gives it up after `stallMs`. */
@@ -57,6 +59,8 @@ export class ForkEngine {
     /** When the clip on air ends. */
     endsAt = 0;
 
+    /** The clip on air has shown its last frame. */
+    private isOver = false;
     private seq = 0;
     private wire: Promise<unknown> = Promise.resolve();
     private lastTold = 0;
@@ -106,6 +110,7 @@ export class ForkEngine {
 
     private firstFrame(clip: Clip, reason: string, isTold = true) {
         clip.shown = true;
+        this.isOver = false;
         this.picture = clip.tag.split(':')[0]!;
         this.log.push(`-- ${clip.tag}`);
         for (const line of clip.lines) this.runLine(line);
@@ -118,8 +123,11 @@ export class ForkEngine {
     private end(clip: Clip) {
         if (this.foreground !== clip) return;
         this.report('ended', clip.tag, 'ended');
-        this.foreground = null;
-        this.picture = '';
+        this.isOver = true;
+        if (!this.holdsLastFrame || this.hasFallback) {
+            this.foreground = null;
+            this.picture = '';
+        }
         if (!this.cut('auto') && this.hasFallback) {
             this.foreground = this.clip('fallback');
             this.firstFrame(this.foreground, 'ended');
@@ -137,6 +145,7 @@ export class ForkEngine {
         const clip = this.waiting.shift();
         if (!clip) return;
         this.foreground = clip;
+        this.isOver = false;
         if (clip.tag.split(':')[0] === this.stuckRow) {
             setTimeout(() => this.giveUp(clip), this.stallMs);
             return;
@@ -179,7 +188,7 @@ export class ForkEngine {
                 const clip = this.clip(item.tag, !!item.auto);
                 if (verb === 'loadbg') this.waiting = [clip, ...this.waiting.slice(1)];
                 else this.waiting.push(clip);
-                if (!this.foreground || this.foreground.tag === 'fallback') this.cut('auto');
+                if (!this.foreground || this.isOver || this.foreground.tag === 'fallback') this.cut('auto');
                 return { code: 202, body: '202 OK' };
             }
             case 'caspar_fork_onair': {
