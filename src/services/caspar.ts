@@ -3575,7 +3575,9 @@ async function probeLayer(layer: number): Promise<{ occupancy: LayerOccupancy; i
         // An AMCP application error (404: no such layer) means nothing is
         // there; a transport error means we do not know.
         const message = String((error as any)?.message || error || '');
-        return { occupancy: /code 4\d\d/i.test(message) ? 'empty' : 'unknown', info: '' };
+        // On the live layer only a sure answer counts: a source that is still opening is there.
+        const isEmpty = layer === CASPAR_LAYERS.live ? /code 404/i : /code 4\d\d/i;
+        return { occupancy: isEmpty.test(message) ? 'empty' : 'unknown', info: '' };
     }
 }
 /// Once more when the answer was cut off: taking it for "nothing there" would put a second logo on air.

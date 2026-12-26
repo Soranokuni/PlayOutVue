@@ -149,8 +149,8 @@ function firstFrame(tag: string): string[] {
     const failed: string[] = [];
     for (const action of engine.lines.get(tag) ?? []) {
         if (action.kind === 'command') {
-            const cleared = /^CLEAR 1-(\d+)$/.exec(action.cmd)!;
-            run('CLEAR', Number(cleared[1]));
+            const cleared = /^CLEAR 1-(\d+)$/.exec(action.cmd);
+            if (cleared) run('CLEAR', Number(cleared[1]));
         } else {
             const verb = action.kind === 'cgAdd' ? 'ADD' : 'UPDATE';
             if (!run(verb, action.layer, action.data, action.template)) failed.push(`CG ${verb} 404`);

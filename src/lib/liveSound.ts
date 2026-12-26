@@ -20,9 +20,14 @@ export function createLiveSound(engine: {
 }) {
     const started = Date.now().toString(36);
     let sources = 0, turn = 0;
-    /** It may be off. */
+    /** It is off, or may go off with a first frame that is still to come. */
     let isOff = false;
-    let tag: string | null = null;
+    /** The engine took a source, and no sure end of that is known. */
+    let isUp = false;
+    /** The source that is up, and whether the engine has its line about the sound. */
+    let tag: string | null = null, isTold = false;
+    /** The last one that was asked for. */
+    let asked: string | null = null;
     let last: Promise<unknown> = Promise.resolve();
     /** One after the other, and not at all if something newer came meanwhile. */
     const inOrder = (mine: number, send: () => Promise<unknown>) => {
@@ -30,26 +35,49 @@ export function createLiveSound(engine: {
         last = done.catch(() => {});
         return done;
     };
-    const back = async () => {
-        const mine = ++turn;
-        while (isOff && mine === turn) {
+    const restore = async (mine: number) => {
+        while (mine === turn) {
             try {
-                if (engine.isConnected()) {
-                    await inOrder(mine, engine.restore);
-                    if (mine === turn) isOff = false;
-                    return;
-                }
+                if (engine.isConnected()) return await inOrder(mine, engine.restore);
             } catch (error) {
                 console.warn('[CasparCG] The sound under the live source is not back yet', error);
             }
             await wait(AGAIN_MS);
         }
     };
+    /** A sure end of the source. */
+    const back = async () => {
+        const mine = ++turn;
+        isUp = false;
+        if (!isOff) return;
+        await restore(mine);
+        if (mine === turn) isOff = false;
+    };
+    const mute = async (mine: number, source: string) => {
+        isTold = true;
+        await inOrder(mine, () => engine.mute(source)).catch((error) => {
+            // The next look asks again.
+            if (tag === source) isTold = false;
+            console.warn('[CasparCG] The clip under the live source keeps its sound', error);
+        });
+    };
     const watch = async (mine: number, isFirstAtOnce: boolean) => {
+        let isBack = false;
         for (let at = 0; mine === turn; at += 1) {
             if (at || !isFirstAtOnce) await wait(LOOK_MS);
             if (mine !== turn) return;
-            if (engine.isConnected() && await engine.isLayerEmpty() && mine === turn) return back();
+            if (!engine.isConnected()) continue;
+            const isEmpty = await engine.isLayerEmpty();
+            if (mine !== turn) return;
+            if (!isEmpty) {
+                isBack = false;
+                if (tag && !isTold) void mute(mine, tag);
+            } else if (!isUp) return void back();
+            else if (!isBack) {
+                // The answer can be wrong, and the first frame still to come: a sure end sends it again.
+                await restore(mine);
+                [isBack, isTold] = [true, false];
+            }
         }
     };
     /** Not known whether a source is up: asks, and goes on asking. */
@@ -60,14 +88,19 @@ export function createLiveSound(engine: {
     return {
         isOff: () => isOff,
         /** The tag of a source that is asked for now. */
-        next: () => engine.isAble() ? tag = `live:${started}-${++sources}` : null,
-        /** The engine took the source. Until its first frame the clip is seen and heard. */
+        next: () => engine.isAble() ? asked = `live:${started}-${++sources}` : null,
+        /** The engine took the source, or may have. Until its first frame the clip is seen and heard. */
         follow(source: string) {
-            tag = source;
-            isOff = true;
+            [asked, tag, isTold] = [source, source, false];
+            isOff = isUp = true;
             const mine = ++turn;
-            inOrder(mine, () => engine.mute(source)).catch((error) => console.warn('[CasparCG] The clip under the live source keeps its sound', error));
+            void mute(mine, source);
             void watch(mine, false);
+        },
+        /** The engine did not take the source: the one before it can still be up. */
+        refused(source: string) {
+            if (asked === source) asked = tag;
+            look();
         },
         /** Nothing is on the live layer. */
         back: () => void back(),
@@ -75,8 +108,8 @@ export function createLiveSound(engine: {
         /** The engine says that a source is off. It can be one from before the last. */
         left(source: string) {
             if (!isOff) return;
-            if (source === tag) void back();
-            else if (!tag) look();
+            if (source === asked) void back();
+            else if (!asked) look();
         },
     };
 }

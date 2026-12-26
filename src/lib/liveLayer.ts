@@ -8,7 +8,7 @@ export interface LiveSource<Row> { by: 'button' | 'row'; item?: Row }
  * What is on the live layer. Each change has the number of its turn at the engine. Its answer says
  * what is there from then on, whoever asked, unless a later turn was answered before it.
  */
-export function createLiveLayer<Row>(send: (command: string) => Promise<unknown>, clearCommand: string, isConnected: () => boolean, sound?: Pick<LiveSound, 'next' | 'follow' | 'back' | 'look'>) {
+export function createLiveLayer<Row>(send: (command: string) => Promise<unknown>, clearCommand: string, isConnected: () => boolean, sound?: Pick<LiveSound, 'next' | 'follow' | 'refused' | 'back'>) {
     /** By the last answer: it is up, or may be. */
     const source = shallowRef<LiveSource<Row> | null>(null);
     /** Asked for, not answered yet: what was there before is still seen. */
@@ -48,8 +48,9 @@ export function createLiveLayer<Row>(send: (command: string) => Promise<unknown>
                 if (settle(turn, next) && tag) sound?.follow(tag);
             } catch (error) {
                 // Refused: what was there stays. Without an answer it may be up.
-                if (!isConnected()) settle(turn, next);
-                if (tag) sound?.look();
+                const isAnswered = isConnected();
+                if (!isAnswered) settle(turn, next);
+                if (tag) isAnswered ? sound?.refused(tag) : sound?.follow(tag);
                 throw error;
             } finally {
                 if (opening.value === next) opening.value = null;

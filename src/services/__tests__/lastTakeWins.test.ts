@@ -1807,6 +1807,18 @@ describe('the sound of the clip under a live source', () => {
         expect(aether.isLiveActive.value).toBe(false);
         isRight();
     });
+    it.each([0, 200].flatMap((slow) => [-500, -300, -200, -100, -60, -40, -20, -5, 0, 5, 20, 40, 60, 100, 200, 400].map((when) => [slow, when] as const)))('a refused source of the button (%i ms), %i ms from the end of the live row: that goes, and the clip after it is seen', async (slow, when) => {
+        await edit((rows) => rows.map((item) => (item.id === 'L' ? { ...item, plannedDuration: 5 } : item)));
+        [engine.refusedLive, engine.liveMs, engine.startMs] = ['STUDIO', slow, 120];
+        take('L');
+        const end = await new Promise<number>((done) => { const from = Date.now(); void pass(1).then(() => done(from + 5000)); });
+        await pass(Math.max(0, end + when - Date.now()));
+        cut();
+        await pass(9000);
+        expect(now(), engine.log.join(', ')).toMatchObject(onlyClip('d'));
+        expect(aether.isLiveActive.value).toBe(false);
+        isRight();
+    });
     it('the row after a live row takes off the source of that row', async () => {
         await edit((rows) => rows.map((item) => (item.id === 'L' ? { ...item, plannedDuration: 5 } : item)));
         take('L');
@@ -2006,6 +2018,53 @@ describe('at random', () => {
             vi.clearAllTimers();
         }
         if (process.env.TAKES) process.stdout.write(`\n${wrong.length} ending wrong of ${RUNS / 3}\n${wrong.slice(0, 60).join('\n')}\n`);
+        expect(wrong.slice(0, 5)).toEqual([]);
+    }, 300_000);
+    // Live rows that end by themselves, while the button is used and its source is often refused.
+    for (const part of [0, 1, 2]) it(`${RUNS / 3} runs with live rows that end, part ${part + 1}`, async () => {
+        const wrong: string[] = [];
+        for (let seed = part; seed < RUNS; seed += 3) {
+            const random = seeded(seed * 4001 + 7);
+            engine = new ForkEngine();
+            const seconds = 1 + Math.floor(random() * 5);
+            edited = null;
+            engine.hasFallback = random() < 0.5;
+            await connected();
+            await studio();
+            take('a');
+            await pass(1000);
+            await edit((rows) => rows.map((item) => ('LM'.includes(item.id) ? { ...item, plannedDuration: seconds } : item)));
+            await pass(200);
+            engine.random = random;
+            Object.assign(engine, { startMs: 40 + random() * 300, liveMs: random() * 300, liveStartMs: 40 + random() * 600 });
+            take('L');
+            await pass(seconds * 1000 * (0.7 + random() * 0.5));
+            const keys = Array.from({ length: 1 + Math.floor(random() * 4) }, () => pick(random, ['LIVE', 'LIVE', 'LIVE', 'BACK', 'L', 'b'] as const));
+            for (const key of keys) {
+                engine.refusedLive = random() < 0.6 ? 'STUDIO' : '';
+                if (key === 'LIVE') aether.casparPlayoutService.cutToLive!().catch(() => {});
+                else if (key === 'BACK') { if (aether.isLiveActive.value) aether.casparPlayoutService.returnFromLive!().catch(() => {}); }
+                else press(key);
+                await pass(random() < 0.6 ? random() * 300 : random() * 3000);
+            }
+            await pass(20_000);
+            const is = now();
+            const seen = is.live.replace('DECKLINK ', '') || is.clip;
+            const rating = ROWS().find((item) => item.id === seen)?.complianceRating;
+            const bad = [
+                !seen && 'black',
+                // Its time is long over.
+                is.live.startsWith('DECKLINK') && `${is.live} over ${is.clip}`,
+                rating && is.badge !== rating && `rating ${is.badge} on ${seen}`,
+                engine.volume !== heard().volume && `volume ${engine.volume} on ${seen}`,
+                engine.longestSilence > SILENCE_MS && `silent for ${engine.longestSilence} ms`,
+                (is.live === 'STUDIO') !== aether.isLiveActive.value && `button ${aether.isLiveActive.value} on ${seen}`,
+            ].filter(Boolean);
+            if (bad.length) wrong.push(`#${seed} ${seconds.toFixed(1)} s ${keys.join(' ')}: ${bad.join('; ')} | ${engine.log.join(', ')}`);
+            aether.isCasparConnected.value = false;
+            vi.clearAllTimers();
+        }
+        if (process.env.TAKES) process.stdout.write(`\n${wrong.length} live rows wrong of ${RUNS / 3}\n${wrong.slice(0, 6).join('\n')}\n`);
         expect(wrong.slice(0, 5)).toEqual([]);
     }, 300_000);
     // The row on air is deleted or moved, and the engine sometimes does not say what plays.

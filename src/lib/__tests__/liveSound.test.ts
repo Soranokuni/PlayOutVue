@@ -85,6 +85,56 @@ describe('the sound under a live source', () => {
         await pass(1);
         expect(sent.at(-1)).toBe('on');
     });
+    it('a wrong "nothing there" before the first frame: a sure end still brings it back', async () => {
+        for (const end of ['back', 'left'] as const) {
+            sent = [];
+            const sound = make();
+            const tag = sound.next()!;
+            sound.follow(tag);
+            await pass(1500);
+            isEmpty = true;
+            await pass(1000);
+            isEmpty = false;
+            expect([sent.at(-1), sound.isOff()]).toEqual(['on', true]);
+            // The next look sees it, and says it again.
+            await pass(2000);
+            expect(sent.at(-1)).toBe('off with 1');
+            sound[end](tag);
+            await pass(1);
+            expect([sent.at(-1), sound.isOff()]).toEqual(['on', false]);
+            const count = sent.length;
+            await pass(9000);
+            expect(sent).toHaveLength(count);
+        }
+    });
+    it('gone, and the look that finds it says so once', async () => {
+        const sound = make();
+        sound.follow(sound.next()!);
+        isEmpty = true;
+        await pass(9000);
+        expect(sent).toEqual(['off with 1', 'on']);
+    });
+    it('a refused source: the end of the one that is still up is heard at once', async () => {
+        const sound = make();
+        const first = sound.next()!;
+        sound.follow(first);
+        await pass(1);
+        sound.refused(sound.next()!);
+        await pass(300);
+        expect(sent).toEqual(['off with 1']);
+        sound.left(first);
+        await pass(1);
+        expect([sent, sound.isOff()]).toEqual([['off with 1', 'on'], false]);
+    });
+    it('a line about the sound that is refused is sent again while the source is up', async () => {
+        const sound = make();
+        answers = [no];
+        sound.follow(sound.next()!);
+        await pass(1900);
+        expect(sent).toEqual(['off with 1']);
+        await pass(5000);
+        expect(sent).toEqual(['off with 1', 'off with 1']);
+    });
     it('an Aether that does not know what is up asks', async () => {
         const sound = make();
         sound.look();
