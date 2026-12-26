@@ -420,8 +420,9 @@ async fn amcp_worker(mut rx: mpsc::Receiver<AmcpRequest>, addr: String, connecti
                 } else {
                     Err(format!("The answer of CasparCG to '{name}' {flaw}."))
                 });
-                // This closes the old one, and at once: the engine sends OSC, and with it the clock and the
-                // cuts, only to an address that has a connection. If it fails, the next command tries again.
+                // At once, and in this order: the new connection opens first, and then the old one closes. The
+                // engine counts the connections of each address and stops its OSC, and with it the clock and
+                // the cuts on the screen, when none is left. If this fails, the next command tries again.
                 stream = open(&addr, &connections).await.ok();
             }
             Err(e) => {
