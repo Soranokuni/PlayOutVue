@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { watch } from 'vue';
 import { readFileSync } from 'node:fs';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
@@ -60,6 +61,8 @@ const engine = {
     lost: null as null | RegExp,
     /** Commands that the engine refuses for as long as this is set. */
     refuse: null as null | RegExp,
+    /** The answer to the next command like this stops in the middle. */
+    half: null as null | RegExp,
     bootInfo: null as any,
     checkpoint: null as any,
     /** What Rust was asked about the graphics of the bar. */
@@ -244,6 +247,11 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
                 if (info?.[1] === '30') return wholeChannel().split('<layer_30>')[0];
                 throw new Error('Error (code 500)');
             }
+            if (engine.half?.test(args.cmd)) {
+                engine.half = null;
+                // As `amcp.rs` says it.
+                throw `The answer of CasparCG to '${args.cmd}' stopped in the middle.`;
+            }
             if (engine.lost?.test(args.cmd)) {
                 engine.lost = null;
                 throw new Error('AMCP command timed out');
@@ -380,7 +388,7 @@ beforeEach(async () => {
     setActivePinia(createPinia());
     vi.spyOn(console, 'info').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    Object.assign(engine, { refuse: null, noPicture: false, noSvg: false, slowRead: {}, failRead: '', hangFile: '', delay: 0, slowCall: {}, worker: 0, line: Promise.resolve(), live: false, lost: null,
+    Object.assign(engine, { refuse: null, half: null, noPicture: false, noSvg: false, slowRead: {}, failRead: '', hangFile: '', delay: 0, slowCall: {}, worker: 0, line: Promise.resolve(), live: false, lost: null,
         mode: 'fork', files: 'new', layers: new Map(), foreground: '', waiting: [], lines: new Map(), log: [], screens: [], fail: [], slow: false, missed: [], down: false, hang: null, disk: null, picture: null, late: null, hook: null, bootInfo: null, checkpoint: null, bar: [], seen: 0,
     });
 });
@@ -1584,6 +1592,25 @@ describe('a restart', () => {
         await pass(8000);
         expect(engine.layers.get(33)?.data).toMatchObject({ text: 'ΕΚΤΑΚΤΟ' });
         expect(sent().filter((line) => /^ADD 33/.test(line)), sent().join(', ')).toHaveLength(1);
+    });
+
+    it('half an answer to the heartbeat is no lost connection, and nothing is loaded again', async () => {
+        await start();
+        settings.updateSettings({ cgCrawlText: 'ΕΚΤΑΚΤΟ' });
+        await aether.toggleCrawlTicker();
+        await take('a');
+        await pass(3000);
+        const before = JSON.stringify([...engine.layers]);
+        clean();
+        engine.half = /^INFO$/;
+        const states: boolean[] = [];
+        const stop = watch(aether.isCasparConnected, (is: boolean) => { states.push(is); }, { flush: 'sync' });
+        await pass(12_000);
+        stop();
+        expect(engine.half, 'the answer was cut').toBeNull();
+        expect(states).toEqual([]);
+        expect(JSON.stringify([...engine.layers])).toBe(before);
+        expect(sent().filter((line) => /^(ADD|CLEAR|PLAY)/.test(line)), sent().join(', ')).toEqual([]);
     });
 
     const restartEngine = async () => {
