@@ -3875,6 +3875,7 @@ const staysLogoAtStop = () => getSettingsSnapshot().cg?.stationIdEnabled !== fal
 async function takeBadgeOff(): Promise<void> {
     graphicsOrders += 1;
     lastAppliedComplianceItem = null;
+    const engine = enginesEnded;
     const staysLogo = staysLogoAtStop();
     if (graphicsMode === 'split' || !badgePage.loaded || !staysLogo) {
         forgetPage(badgePage);
@@ -3886,6 +3887,7 @@ async function takeBadgeOff(): Promise<void> {
     // this is the first to need the logo. Then it is as long as a disk that answers takes.
     let svgs = advisorySvgCache.now(settings);
     if (svgs.keepLogo && !svgs.customLogoSvg) ({ svgs } = await advisorySvgCache.getSoon(settings));
+    if (engine !== enginesEnded) return;
     if (svgs.keepLogo && !svgs.customLogoSvg && graphicsMode === 'combined' && badgePage.loaded) {
         // An older page would draw its own logo instead. One with the badge on it goes.
         forgetPage(badgePage);

@@ -1426,19 +1426,31 @@ impl CasparProcessSupervisor {
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
 
-        {
-            let mut inner = self.inner.lock().await;
-            inner.state = CasparProcessState::Stopped;
-            inner.pid = None;
-            inner.leaving = pid_to_terminate.or(inner.leaving);
-            inner.stopped_at = Some(Instant::now());
-            inner.exit_code = None;
-            inner.last_error = None;
-            inner.job_guard = None;
-        }
-
+        let closed = self.note_stopped(pid_to_terminate).await;
         emit_state_change(app, self, settings).await;
-        Ok(stops)
+        closed.map(|()| stops)
+    }
+
+    /// The end of a Stop. `pid` is the engine that was told to close, if it is known.
+    async fn note_stopped(&self, pid: Option<u32>) -> Result<(), String> {
+        // Windows may refuse to end it, for example one that was started as administrator. One that
+        // was ended and still closes has its exit code already, so it does not count.
+        let refused = match pid.filter(|pid| is_process_alive_by_pid(*pid)) {
+            Some(pid) if is_port_listening(self.amcp_port).await => {
+                Some(format!("CasparCG (PID {pid}) did not stop: Windows did not let Aether end it. It is still running."))
+            }
+            _ => None,
+        };
+        let mut inner = self.inner.lock().await;
+        inner.state = CasparProcessState::Stopped;
+        inner.pid = None;
+        inner.leaving = pid.or(inner.leaving);
+        // Without a time it shows as running, and Stop can be pressed again.
+        inner.stopped_at = refused.is_none().then(Instant::now);
+        inner.exit_code = None;
+        inner.last_error = refused.clone();
+        inner.job_guard = None;
+        refused.map_or(Ok(()), Err)
     }
 
     pub async fn restart<H: Host>(
@@ -2534,6 +2546,30 @@ mod tests {
         pc.supervisor.inner.lock().await.stopped_at = Instant::now().checked_sub(LEAVE_LIMIT);
         assert_eq!(pc.state().await, "operational");
         drop(old);
+        assert_eq!(pc.state().await, "stopped");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_engine_that_cannot_be_ended_shows_as_running_and_stop_says_so() {
+        let _one = ONE_ENGINE_TEST.lock().await;
+        let port = 45_676;
+        let pc = FakeInstall::new("refuses", port);
+        let _port = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let mut engine = std::process::Command::new(&pc.settings.casparcg_executable_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        pc.supervisor.inner.lock().await.expected_stop = true;
+        // What a Stop finds after it has tried everything.
+        let why = pc.supervisor.note_stopped(Some(engine.id())).await.unwrap_err();
+        let status = pc.supervisor.get_status(&pc.settings).await;
+        assert_eq!((status.state.as_str(), status.last_error), ("operational", Some(why)));
+        // The same one after it was ended, while its port still answers.
+        engine.kill().unwrap();
+        engine.wait().unwrap();
+        pc.supervisor.note_stopped(Some(engine.id())).await.unwrap();
         assert_eq!(pc.state().await, "stopped");
     }
 }
