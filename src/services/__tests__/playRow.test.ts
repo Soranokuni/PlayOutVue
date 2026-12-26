@@ -187,6 +187,39 @@ it('PLAY of the second playlist while the connection is away: b plays on, and th
     expect(marks()).toEqual(['two']);
 });
 
+describe('nothing of the second playlist can play, and a live row of the first one is on air', () => {
+    const LISTS = {
+        'a marked row': { second: [FIRST['a marked row']], hasSkip: false },
+        'a file that is not there, and Skip': { second: [FIRST['a file that is not there']], hasSkip: true },
+        'a file that is not there, a marked row, and Skip': { second: [FIRST['a file that is not there'], FIRST['a marked row']], hasSkip: true },
+    };
+    for (const [what, { second, hasSkip }] of Object.entries(LISTS)) for (const isOver of [true, false]) it(`${what}, ${isOver ? 'the clip under it ended' : 'a clip plays under it'}: it stays, in its own playlist`, async () => {
+        engine.clipMs = (id) => (id === 'b' && isOver ? 5000 : 60_000);
+        await start([row('b', '12'), live('L', '18', 600)], second, 0);
+        void playing.playRow(1);
+        await pass(8000);
+        const isRight = () => {
+            expect(now()).toEqual({ clip: isOver ? 'fallback' : 'b', live: 'DECKLINK L', badge: '18', playlist: 'one', row: 'L', playing: true });
+            expect(marks()).toEqual(['one']);
+        };
+        playTwo();
+        expect(await black(3000)).toBe(0);
+        if (hasSkip) {
+            void playing.skipFailedTake();
+            expect(await black(3000)).toBe(0);
+        }
+        isRight();
+        // The Live button, and the way back.
+        (await import('../../stores/settings')).useSettingsStore().updateSettings({ liveInputSourceName: 'STUDIO' });
+        void aether.casparPlayoutService.cutToLive!();
+        await pass(2000);
+        expect(engine.live).toBe('STUDIO');
+        void aether.casparPlayoutService.returnFromLive!();
+        await pass(3000);
+        isRight();
+    });
+});
+
 describe('PLAY fails with an error', () => {
     const failWith = async (meanwhile: () => void = () => {}) => {
         const play = vi.spyOn(aether.casparPlayoutService, 'play').mockImplementationOnce(async () => {

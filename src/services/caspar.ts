@@ -1837,9 +1837,26 @@ async function forgetMissingPages(reason: string): Promise<void> {
     }));
 }
 
+/**
+ * `rowId` is on air. If it is not in the queue, as after a PLAY of another playlist that failed,
+ * its own playlist is the one on air. False when no playlist has it.
+ */
+function queueRowsAround(rowId: string): boolean {
+    if (queueContainsKey(queuedItems, rowId)) return true;
+    const store = useRundownStore();
+    const playlistId = pickRecoveryPlaylistId(store, relaunchCandidate?.onAir.playlistId, [rowId], '');
+    if (!playlistId) return false;
+    const queue = store.getPlayableItems(playlistId).map((i: any) => ({ ...i })) as PlayoutItem[];
+    if (!queueContainsKey(queue, rowId)) return false;
+    if (store.onAirPlaylistId !== playlistId) store.setPlaylistOnAir(playlistId, -1);
+    queuedItems = queue;
+    return true;
+}
+
 /** Nothing follows the live row that is up: it stays the row on air. */
 async function keepLiveRow(item: PlayoutItem): Promise<void> {
     const key = queueKey(item);
+    queueRowsAround(key);
     claimCurrentKey(key);
     isOffAir = false;
     isCasparPlaying.value = true;
@@ -3171,15 +3188,7 @@ async function adoptForkOnAir(): Promise<boolean> {
 
     const rowId = tagBase(tag);
     const store = useRundownStore();
-    if (!queueContainsKey(queuedItems, rowId)) {
-        const playlistId = pickRecoveryPlaylistId(store, relaunchCandidate?.onAir.playlistId, [rowId], '');
-        if (!playlistId) return false;
-        const queue = store.getPlayableItems(playlistId).map((i: any) => ({ ...i })) as PlayoutItem[];
-        if (!queueContainsKey(queue, rowId)) return false;
-        // Also after a PLAY of another playlist that failed: its row is not the one on air.
-        if (store.onAirPlaylistId !== playlistId) store.setPlaylistOnAir(playlistId, -1);
-        queuedItems = queue;
-    }
+    if (!queueRowsAround(rowId)) return false;
     const index = queuedItems.findIndex((it) => queueKey(it) === rowId);
     const item = findLiveItemById(rowId) ?? queuedItems[index]!;
     const hydrated = hydratePlayoutItem(item);
