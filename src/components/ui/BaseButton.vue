@@ -77,6 +77,8 @@ if (import.meta.env.DEV) {
 <style scoped>
 .btn-label {
   min-width: 0;
+  /* The line of a button is as high as its letters, and what is cut off here is the tail of ρ, φ and μ. */
+  line-height: var(--lh-tight);
   overflow: hidden;
   text-overflow: ellipsis;
 }

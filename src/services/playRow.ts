@@ -1,6 +1,7 @@
+import { watch } from 'vue';
 import { useRundownStore } from '../stores/rundown';
 import { advanceNext, engineMode, manualTakeFailure } from './caspar';
-import { getActivePlayoutService, isPlayoutPlaying } from './playout';
+import { getActivePlayoutService, isOnAirWithoutRow, isPlayoutPlaying } from './playout';
 
 let lastOrder = 0;
 
@@ -35,6 +36,28 @@ export async function playRow(visibleIndex?: number, playlistId?: string): Promi
         if (before) store.setPlaylistOnAir(before.id, before.index);
         else store.clearOnAirState();
     }
+}
+
+/** The rundown ended by itself, and PLAY came where another button was: the press was meant for that one. */
+const BUTTONS_SETTLE_MS = 700;
+let buttonsMovedAt = -Infinity;
+watch([isPlayoutPlaying, isOnAirWithoutRow], ([plays, hasStop], [played, hadStop]) => {
+    if ((played && !plays) || (hasStop && !hadStop)) buttonsMovedAt = performance.now();
+}, { flush: 'sync' });
+
+/** PLAY of the control bar. */
+export async function playFromBar(): Promise<void> {
+    if (performance.now() - buttonsMovedAt >= BUTTONS_SETTLE_MS) await playRow();
+}
+
+/** STOP of the operator. A PLAY right after it is meant. */
+export async function stopFromScreen(): Promise<void> {
+    const order = lastOrder;
+    const stopping = getActivePlayoutService().stop({ lowerGraphics: true });
+    buttonsMovedAt = -Infinity;
+    await stopping;
+    // Not over the row of a PLAY that came meanwhile.
+    if (order === lastOrder) useRundownStore().clearOnAirState();
 }
 
 /** The row of the take that is held, if its playlist is not the one on air. */

@@ -15,14 +15,15 @@ vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn().mockResolvedValue({})
 }));
 
-vi.mock('../../services/playout', () => ({
+vi.mock('../../services/playout', async () => ({
   currentPlayoutMs: { value: 0 },
   currentTotalPlayoutMs: { value: 0 },
   getActivePlayoutService: vi.fn(() => ({
     stop: vi.fn().mockResolvedValue(undefined),
     refreshQueue: vi.fn().mockResolvedValue(undefined)
   })),
-  isPlayoutPlaying: { value: false },
+  isPlayoutPlaying: (await import('vue')).ref(false),
+  isOnAirWithoutRow: (await import('vue')).ref(false),
   registerPlayoutAdvanceListener: vi.fn()
 }));
 

@@ -269,3 +269,78 @@ for (const mode of ['fork', 'stock'] as const) it(`${mode} mode: a STOP comes be
     expect(play).toHaveBeenCalledTimes(1);
     aether.engineMode.value = 'fork';
 });
+
+describe('STOP after the end of the rundown', () => {
+    /** What the screen shows: the STOP of a row, or the one for what is on air without a row. */
+    const stop = async () => {
+        const { isOnAirWithoutRow, isPlayoutPlaying } = await import('../playout');
+        expect(isOnAirWithoutRow.value && isPlayoutPlaying.value).toBe(false);
+        return isPlayoutPlaying.value ? 'row' : isOnAirWithoutRow.value ? 'no row' : 'none';
+    };
+    const pressStop = async () => {
+        void playing.stopFromScreen();
+        await pass(1000);
+        expect([engine.picture, engine.live]).toEqual(['', '']);
+        expect(store.onAirPlaylistId).toBeNull();
+        expect(await stop()).toBe('none');
+    };
+    beforeEach(async () => {
+        engine.clipMs = (id) => (id === 'fallback' ? 600_000 : 5000);
+        await start([row('a', '16'), row('b', '12')], [row('f', '18')], 1);
+        expect(await stop()).toBe('row');
+    });
+    it('takes the fallback off', async () => {
+        await pass(8000);
+        expect(engine.picture).toBe('fallback');
+        expect(await stop()).toBe('no row');
+        await pressStop();
+    });
+    it('takes the source of the Live button off, also when no fallback is there', async () => {
+        engine.hasFallback = false;
+        (await import('../../stores/settings')).useSettingsStore().updateSettings({ liveInputSourceName: 'STUDIO' });
+        void aether.casparPlayoutService.cutToLive!();
+        await pass(12_000);
+        expect(engine.live).toBe('STUDIO');
+        expect(await stop()).not.toBe('none');
+        await pressStop();
+    });
+    it('is not there without a connection, and not after a STOP', async () => {
+        await pass(8000);
+        aether.isCasparConnected.value = false;
+        expect(await stop()).toBe('none');
+        aether.isCasparConnected.value = true;
+        await pressStop();
+    });
+    it('a press that lands on PLAY just as the rundown ends does nothing, and one after that plays', async () => {
+        store.activePlaylistId = store.playlists[0].id;
+        while ((await stop()) === 'row') await pass(5);
+        for (const wait of [0, 100, 300, 200]) {
+            await pass(wait);
+            void playing.playFromBar();
+            await pass(0);
+            expect(engine.log.at(-1)).not.toBe('PLAY 1-10');
+        }
+        await pass(200);
+        expect(engine.picture).toBe('fallback');
+        void playing.playFromBar();
+        await pass(500);
+        expect(engine.picture).toBe('b');
+    });
+    it('PLAY right after a STOP plays', async () => {
+        store.activePlaylistId = store.playlists[0].id;
+        void playing.stopFromScreen();
+        await pass(50);
+        void playing.playFromBar();
+        await pass(1500);
+        expect(now()).toMatchObject({ clip: 'b', playlist: 'one', row: 'b', playing: true });
+    });
+    it('PLAY from the fallback is a cut, without a STOP first', async () => {
+        await pass(8000);
+        engine.log = [];
+        store.activePlaylistId = store.playlists[0].id;
+        void playing.playRow(0);
+        expect(await black(2000)).toBe(0);
+        expect(engine.log).not.toContain('CLEAR 1-10');
+        expect(await stop()).toBe('row');
+    });
+});
