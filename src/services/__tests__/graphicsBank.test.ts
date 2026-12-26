@@ -30,6 +30,7 @@ describe('graphics bank client', () => {
     await bank.importAsset('C:/logo.png');
     await bank.importAssetBytes('logo.png', 'AAAA');
     await bank.assetInfo('ab');
+    await bank.assetData('ab');
     await bank.setStationLogo('ab');
     await bank.setStationLogo(null);
 
@@ -50,6 +51,7 @@ describe('graphics bank client', () => {
       ['bank_import_asset', { path: 'C:/logo.png' }],
       ['bank_import_asset_bytes', { name: 'logo.png', base64: 'AAAA' }],
       ['bank_asset_info', { sha256: 'ab' }],
+      ['bank_asset_data', { sha256: 'ab' }],
       ['graphics_set_logo', { sha256: 'ab' }],
       ['graphics_set_logo', { sha256: null }],
     ]);

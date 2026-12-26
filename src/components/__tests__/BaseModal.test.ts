@@ -167,6 +167,25 @@ describe('UI F-11 · BaseModal', () => {
     wrapper.unmount();
   });
 
+  it('is not answered by the key that opened it and is still down', async () => {
+    const wrapper = mountModal({ open: false }, { default: '<p>Sure?</p>', footer: '<button class="yes">Delete</button>' });
+    await wrapper.setProps({ open: true });
+    await nextTick();
+    await nextTick();
+    const yes = document.querySelector('.yes')!;
+    expect(document.activeElement).toBe(yes);
+    const press = (repeat: boolean) => {
+      const event = new KeyboardEvent('keydown', { key: 'Enter', repeat, bubbles: true, cancelable: true });
+      yes.dispatchEvent(event);
+      return !event.defaultPrevented;
+    };
+
+    expect(press(true)).toBe(false);
+    window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter' }));
+    expect(press(false)).toBe(true);
+    wrapper.unmount();
+  });
+
   it('traps Tab inside the dialog', async () => {
     const wrapper = mountModal();
     await nextTick();

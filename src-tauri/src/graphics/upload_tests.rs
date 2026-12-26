@@ -1,6 +1,7 @@
 //! The pictures here are made up. The small WebP files are written out because `image` writes
 //! only the lossless kind.
 
+use super::asset_data;
 use super::assets::sha256;
 use super::bank::Bank;
 use super::tests::Home;
@@ -665,6 +666,23 @@ fn only_a_picture_of_the_bank_has_a_name() {
         assert_eq!(choose(&desk.bank, &desk.pages(), Some(sha)).unwrap_err().code, "asset_unknown", "{sha}");
     }
     assert!(!desk.pages().exists());
+}
+
+#[test]
+fn a_screen_gets_the_bytes_of_a_picture_and_none_of_an_unknown_or_damaged_one() {
+    let desk = Desk::new();
+    for (bytes, mime) in [(png(20, 20, 0), "image/png"), (svg("<g/>").into_bytes(), "image/svg+xml")] {
+        let asset = desk.import(&bytes).unwrap().asset;
+        let data = asset_data(&desk.bank, &asset.sha256).unwrap();
+        assert_eq!((data.mime.as_str(), STANDARD.decode(&data.base64).unwrap()), (mime, bytes));
+
+        fs::write(desk.bank.asset_file(&asset.sha256, mime).unwrap(), "damaged").unwrap();
+        let why = asset_data(&desk.bank, &asset.sha256).unwrap_err();
+        assert!(why.code == "bank_unavailable" && why.detail.contains("damaged"), "{why:?}");
+    }
+    for sha in ["", "..", &"0".repeat(64)] {
+        assert_eq!(asset_data(&desk.bank, sha).unwrap_err().code, "asset_unknown", "{sha}");
+    }
 }
 
 #[test]

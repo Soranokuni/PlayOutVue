@@ -389,6 +389,7 @@ pub fn run() {
             graphics::bank_import_asset,
             graphics::bank_import_asset_bytes,
             graphics::bank_asset_info,
+            graphics::bank_asset_data,
             graphics::graphics_set_logo,
             graphics::graphics_logo_image,
             graphics::brand::brand_get,
