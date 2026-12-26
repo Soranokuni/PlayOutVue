@@ -858,6 +858,8 @@ let forkLiveItem: PlayoutItem | null = null;
 let isLiveGone = false;
 /** Nothing is on air, and Aether looks for the next row that plays. */
 let isLeavingBlack = false;
+/** STOP was pressed, and no row went on air since: a take that fails leaves it so. */
+let isStopped = false;
 let forkLiveTimer: ReturnType<typeof setTimeout> | null = null;
 /** The live row that comes back from the Live button started then. */
 let returningLiveSince: number | null = null;
@@ -1218,6 +1220,7 @@ async function followEngine(ended?: EngineEvent): Promise<void> {
     });
     if (isFollowed || token !== playToken) return;
     if (isFallbackTag(forkForegroundTag)) drawFallbackGraphics();
+    if (isStopped) return;
     // The row before it is gone, and the report of its end is still on its way.
     if (!ended && before && !isFallbackTag(before) && (isFallbackTag(forkForegroundTag) || await probeLayerOccupancy(CASPAR_LAYERS.video) === 'empty')) {
         if (token !== playToken) return;
@@ -1649,6 +1652,7 @@ function onForkOnAir(event: EngineEvent) {
         natural = true;
     }
     forkForegroundTag = tag;
+    isStopped = false;
     // A row of ours is on air: the fillers / slate are over.
     fallbackIsOver();
     fallbackHealth.rundownFinished = false;
@@ -3087,6 +3091,7 @@ async function adoptForkOnAir(): Promise<boolean> {
     fenceForkNaturalCuts();
     forkForegroundTag = tag;
     forkPendingTakeTag = null;
+    isStopped = false;
     forkClips.set(tag, {
         path,
         seek: null,
@@ -4388,17 +4393,20 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
             } catch (error) {
                 // Refused. Without an answer it may be up.
                 if (isCasparConnected.value) {
-                    forkLiveOnAir = false;
+                    // The source of the Live button can be there, from a moment ago.
+                    forkLiveOnAir = isForkMode() && await probeLayerOccupancy(CASPAR_LAYERS.live) !== 'empty';
                     if (isForkMode()) await showFallbackInsteadOfLive(token);
                 }
                 throw error;
             } finally {
                 if (forkLiveAskedBy === token) forkLiveAskedBy = null;
             }
-            isLiveGone = isLeavingBlack = false;
+            isLiveGone = isLeavingBlack = isStopped = false;
             forkLiveItem = item;
             if (token !== playToken) return;
             if (isForkMode()) {
+                // It took the place of the source of the button.
+                isLiveActive.value = false;
                 fallbackIsOver();
                 try {
                     if (isTakeWaiting) await dropTakeUnderLive(token);
@@ -5197,6 +5205,8 @@ export const casparPlayoutService: PlayoutService = {
         // (plan §1.4).
         const token = ++playToken;
         liveOrders += 1;
+        // The search for a row that plays is over.
+        isLeavingBlack = false;
         invalidatePreloads();
         activeGuard.clear();
         lastAdvanceUuid = null;
@@ -5269,6 +5279,7 @@ export const casparPlayoutService: PlayoutService = {
         liveOrders += 1;
         const clears = expectStopClears();
         isLiveGone = isLeavingBlack = false;
+        isStopped = true;
         fenceForkNaturalCuts();
         forkPendingTakeTag = null;
         forkStartingTag = null;
@@ -5437,6 +5448,7 @@ export const casparPlayoutService: PlayoutService = {
         manualTakeFailure.value = null;
         playToken += 1;
         liveOrders += 1;
+        isLeavingBlack = false;
         const takeToken = playToken;
         invalidatePreloads();
         activeGuard.clear();
@@ -5484,6 +5496,8 @@ export const casparPlayoutService: PlayoutService = {
             throw error;
         }
         if (order !== liveOrders) return;
+        // A live row on its way said meanwhile that it is off.
+        isLiveActive.value = true;
         isCasparPlaying.value = true;
         updateDisplayedTime(0);
     },
