@@ -9,6 +9,9 @@ import {
   resetShortcutsMountedStateForTesting
 } from '../../composables/useOperatorShortcuts';
 import { commandRegistry } from '../../services/commandRegistry';
+import { mount } from '@vue/test-utils';
+import { nextTick } from 'vue';
+import BaseModal from '../ui/BaseModal.vue';
 
 /**
  * Audit T1-9: text inputs inside modal / trimmer containers must classify as
@@ -100,6 +103,26 @@ describe('T1-9 · shortcut scope precedence for inputs inside dialogs', () => {
     await Promise.resolve();
 
     expect(execSpy).not.toHaveBeenCalledWith('library.appendSelected', expect.anything());
+  });
+
+  it('Escape closes the dialog on top, one at a time, and leaves the selection behind it', async () => {
+    store.selectedItemId = 'row';
+    const open = (title: string) => mount(BaseModal, { props: { open: true, title }, slots: { default: '<button>Go</button>' }, attachTo: document.body });
+    const [below, above] = [open('below'), open('above')];
+    await nextTick();
+    // From inside a dialog, and with focus nowhere.
+    document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    expect(above.emitted('close')).toHaveLength(1);
+    expect(below.emitted('close')).toBeUndefined();
+    await above.setProps({ open: false });
+    (document.activeElement as HTMLElement).blur();
+    key({ key: 'Escape' });
+    expect(below.emitted('close')).toHaveLength(1);
+    expect(store.selectedItemId).toBe('row');
+    below.unmount();
+    above.unmount();
+    key({ key: 'Escape' });
+    expect(store.selectedItemId).toBeNull();
   });
 
   it('Escape inside an input blurs it without stopping propagation', () => {

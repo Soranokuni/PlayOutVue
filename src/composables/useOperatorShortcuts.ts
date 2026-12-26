@@ -12,6 +12,9 @@ import { disarmGraphic } from './graphicsBarControl';
 
 export const activeScope = ref<ShortcutScope>('rundown');
 export const activeModalName = ref<string | null>(null);
+/** How to close each dialog that is open now, the one on top last. `BaseModal` fills it. Without it
+ *  Escape reached the list behind a dialog, and its selection was gone. */
+export const openDialogs: Array<() => void> = [];
 export const activeTrimmerContext = ref<TrimmerCommandContext | null>(null);
 export const activeLibraryContext = ref<LibraryCommandContext | null>(null);
 export const requireTakeConfirmation = ref<boolean>(false);
@@ -241,6 +244,11 @@ export function useOperatorShortcuts() {
       }
       if (activeModalName.value) {
         activeModalName.value = null;
+        return;
+      }
+      const dialog = openDialogs.at(-1);
+      if (dialog) {
+        dialog();
         return;
       }
       if (hasDisarmed) return;
