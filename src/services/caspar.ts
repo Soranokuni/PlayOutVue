@@ -1837,8 +1837,12 @@ async function forgetMissingPages(reason: string): Promise<void> {
  * deleted. The engine already shows its fallback or its fillers, and they stay. Without one: `stop`.
  */
 async function endRundown(): Promise<void> {
-    if (shouldFinishOnFallback()) await finishRundownOnFallback();
-    else await casparPlayoutService.stop();
+    if (shouldFinishOnFallback()) {
+        // The operator skipped what is behind a clip that still plays: it goes on, and its own end comes here again.
+        const isPlaying = () => !!lastClip && !lastClip.ended && lastClip.tag === forkForegroundTag;
+        if (isPlaying() && await adoptForkOnAir() && isPlaying()) return;
+        await finishRundownOnFallback();
+    } else await casparPlayoutService.stop();
     onAdvanceCallback?.(null);
 }
 

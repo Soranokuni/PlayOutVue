@@ -1972,18 +1972,41 @@ describe('with a fallback, the end of the rundown is never black', () => {
         await pass(1000);
         expect([engine.onAir, engine.live]).toEqual(['', '']);
     });
-    for (const id of ['g', 'N']) it(`${id} fails as the last row while b plays, and the operator skips it: b is not cut`, async () => {
+    // Aether shows b to its end, and then what comes after it.
+    for (const id of ['g', 'N']) for (const left of [20_000, 5000, 60, 20]) it(`${id} fails as the last row while b plays, and the operator skips it ${left} ms before the end of b`, async () => {
         await setUp('b');
+        engine.clipMs = (row) => (row === 'fallback' ? 60_000 : 26_000);
         await edit((rows) => [rows[0], ...rows.filter((item) => item.id === 'b' || item.id === id)]);
         take('b');
         await watch(1000);
         take(id);
-        await watch(1500);
+        await watch(4000);
+        await watch(engine.endsAt - Date.now() - left);
+        void aether.advanceNext(false);
+        await watch(Math.min(left, 1000) - 15);
+        const shown = () => [engine.onAir.split(':')[0], engine.badge, aether.__forkTestHooks.state().currentKey, aether.isCasparPlaying.value];
+        if (left > 1000) {
+            expect(shown(), engine.log.join(', ')).toEqual(['b', '12', 'b', true]);
+            await watch(left - 1500);
+            expect(shown(), engine.log.join(', ')).toEqual(['b', '12', 'b', true]);
+        }
+        await watch(5000);
+        over('b');
+        expect(shown(), engine.log.join(', ')).toEqual(['fallback', 'none', null, false]);
+    });
+    it('the operator skips the last row that failed while b plays, and puts another there: it comes after b', async () => {
+        await setUp('b');
+        engine.clipMs = (row) => (row === 'fallback' ? 60_000 : 26_000);
+        await edit((rows) => [rows[0], ...rows.filter((item) => item.id === 'b' || item.id === 'g')]);
+        take('b');
+        await watch(1000);
+        take('g');
+        await watch(4000);
         void aether.advanceNext(false);
         await watch(1000);
-        expect(engine.onAir, engine.log.join(', ')).toMatch(/^b\b/);
-        await watch(10_000);
-        over('b');
+        await edit((rows) => rows.filter((item) => 'abe'.includes(item.id)));
+        await watch(engine.endsAt - Date.now() + 2000);
+        expect([engine.onAir, aether.__forkTestHooks.state().currentKey, black.length], engine.log.join(', ')).toEqual(['e', 'e', 0]);
     });
     it('without a fallback it ends as before', async () => {
         await setUp('N');
