@@ -1,0 +1,248 @@
+/**
+ * The program channel of our CasparCG fork for tests about timing, on fake timers: one AMCP
+ * connection that answers in order, a take that needs some frames to start, clips that end by
+ * themselves and cut to the queue, `ONAIR` lines that run on the first frame, and events that
+ * reach Aether later, in order. After `PLAYOUT-FORK.md` §3 and §4.
+ */
+interface Clip { tag: string; auto: boolean; ms: number; lines: any[]; shown: boolean }
+export interface EngineReport { seq: number; kind: string; tag: string; frame: number; timeMs: number; reason: string }
+
+export const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
+/** The same numbers for the same seed. */
+export const seeded = (seed: number) => () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+};
+
+export class ForkEngine {
+    /** The logical foreground: a take that starts counts. */
+    foreground: Clip | null = null;
+    waiting: Clip[] = [];
+    /** What layer 10 shows: the row before, until a take has its first frame. */
+    picture = '';
+    /** What plays on layer 20, over the clip. */
+    live = '';
+    /** The rating on layer 32. */
+    badge = '';
+    log: string[] = [];
+    hasFallback = false;
+    /** The program does not run: no connection. */
+    isDown = false;
+
+    random: () => number = () => 0.5;
+    /** Longest way of a command to the engine and back. */
+    wayMs = 12;
+    /** Longest preparation of a row (path, duration, readiness). */
+    prepareMs = 8;
+    startMs = 80;
+    eventMs = () => 5 + this.random() * 60;
+    clipMs = (_rowId: string) => 60_000;
+    /** Its clock, against the one of Aether. */
+    clockMs = 0;
+    /** `onair` of these rows does not reach Aether. */
+    lost: string[] = [];
+    /** `PLAY 1-20` of this source is refused. */
+    refusedLive = '';
+    /** How long an input needs to open. `PLAY 1-20` answers after that. */
+    liveMs = 0;
+    /** `LOADBG` of this row is refused. */
+    missingRow = '';
+    /** A take of this row never shows a frame. The engine gives it up after `stallMs`. */
+    stuckRow = '';
+    stallMs = 2_000;
+    tell: (report: EngineReport) => void = () => {};
+
+    /** When the clip on air ends. */
+    endsAt = 0;
+
+    private seq = 0;
+    private wire: Promise<unknown> = Promise.resolve();
+    private lastTold = 0;
+
+    get onAir() { return this.foreground?.tag.split(':')[0] ?? ''; }
+    get queue() { return this.waiting.map((clip) => clip.tag.split(':')[0]).join(); }
+
+    put(tag: string, waiting: string[] = []) {
+        this.foreground = this.clip(tag);
+        this.waiting = waiting.map((next) => this.clip(next, true));
+        this.firstFrame(this.foreground, 'take', false);
+    }
+
+    /** Everything it had is gone. */
+    crash() {
+        Object.assign(this, { isDown: true, foreground: null, waiting: [], picture: '', live: '', badge: '' });
+    }
+
+    private clip(tag: string, auto = false): Clip {
+        return { tag, auto, ms: this.clipMs(tag.split(':')[0]!), lines: [], shown: false };
+    }
+
+    report(kind: string, tag: string, reason: string) {
+        const at = Math.max(this.lastTold, Date.now() + this.eventMs());
+        this.lastTold = at;
+        const report = { seq: ++this.seq, kind, tag, frame: this.seq * 10, timeMs: Date.now() + this.clockMs, reason };
+        if (kind === 'onair' && this.lost.includes(tag.split(':')[0]!)) return;
+        setTimeout(() => this.tell(report), at - Date.now());
+    }
+
+    private runLine(line: any) {
+        if (line.kind === 'command') this.clear(Number(/^CLEAR 1-(\d+)$/.exec(line.cmd)![1]));
+        else if (line.layer === 32) this.badge = line.data.rating;
+    }
+
+    private clear(layer: number) {
+        this.log.push(`(clear ${layer})`);
+        if (layer === 20) this.live = '';
+        if (layer === 32) this.badge = '';
+        if (layer !== 10) return;
+        const gone = this.foreground;
+        this.foreground = null;
+        this.picture = '';
+        this.waiting = [];
+        if (gone?.shown) this.report('offair', gone.tag, 'clear');
+    }
+
+    private firstFrame(clip: Clip, reason: string, isTold = true) {
+        clip.shown = true;
+        this.picture = clip.tag.split(':')[0]!;
+        this.log.push(`-- ${clip.tag}`);
+        for (const line of clip.lines) this.runLine(line);
+        if (isTold) this.report('onair', clip.tag, reason);
+        if (clip.tag === 'fallback') return;
+        this.endsAt = Date.now() + clip.ms;
+        setTimeout(() => this.end(clip), clip.ms);
+    }
+
+    private end(clip: Clip) {
+        if (this.foreground !== clip) return;
+        this.report('ended', clip.tag, 'ended');
+        this.foreground = null;
+        this.picture = '';
+        if (!this.cut('auto') && this.hasFallback) {
+            this.foreground = this.clip('fallback');
+            this.firstFrame(this.foreground, 'ended');
+        }
+    }
+
+    private cut(reason: string): boolean {
+        if (!this.waiting[0]?.auto) return false;
+        this.foreground = this.waiting.shift()!;
+        this.firstFrame(this.foreground, reason);
+        return true;
+    }
+
+    private take() {
+        const clip = this.waiting.shift();
+        if (!clip) return;
+        this.foreground = clip;
+        if (clip.tag.split(':')[0] === this.stuckRow) {
+            setTimeout(() => this.giveUp(clip), this.stallMs);
+            return;
+        }
+        // Replaced before its first frame, it never went on air and its lines do not run.
+        setTimeout(() => { if (this.foreground === clip) this.firstFrame(clip, 'take'); }, this.startMs);
+    }
+
+    private giveUp(clip: Clip) {
+        if (this.foreground !== clip) return;
+        this.report('stalled', clip.tag, 'start');
+        if (this.cut('stall') || !this.hasFallback) return;
+        this.foreground = this.clip('fallback');
+        this.firstFrame(this.foreground, 'stall');
+    }
+
+    private command(cmd: string, args: any): unknown {
+        switch (cmd) {
+            case 'caspar_engine_detect':
+                return { mode: 'fork', info: null, restarted: false, replayed: [], replayLost: false };
+            case 'caspar_fork_probe':
+                return {
+                    channel: 1, layer: 10, instance: 1, frame: 0, eventSeq: this.seq,
+                    foreground: this.foreground && { tag: this.foreground.tag, producer: 'ffmpeg', frame: 50, frames: 3000, paused: false, starting: !this.foreground.shown },
+                    waiting: this.waiting.map(({ tag, auto }) => ({ tag, producer: 'ffmpeg', auto })),
+                    fallback: { set: this.hasFallback, tag: 'fallback', active: this.onAir === 'fallback', stall: 0 },
+                };
+            case 'caspar_fork_queue_clear': {
+                this.log.push(`QUEUE CLEAR${args.after ? ` AFTER ${args.after}` : ''}`);
+                if (args.expect && args.expect !== this.foreground?.tag) return { code: 409, body: '409' };
+                this.waiting = args.after ? this.waiting.slice(0, this.waiting.findIndex((clip) => clip.tag === args.after) + 1) : [];
+                return { code: 201, body: '201 QUEUE CLEAR OK' };
+            }
+            case 'caspar_fork_item': {
+                const { verb, item } = args;
+                this.log.push(`${verb.toUpperCase()} ${item.tag}`);
+                if (item.expect && item.expect !== this.foreground?.tag) return { code: 409, body: '409' };
+                if (verb === 'loadbg' && item.tag.split(':')[0] === this.missingRow) return { code: 404, body: '404 LOADBG FAILED' };
+                const clip = this.clip(item.tag, !!item.auto);
+                if (verb === 'loadbg') this.waiting = [clip, ...this.waiting.slice(1)];
+                else this.waiting.push(clip);
+                if (!this.foreground || this.foreground.tag === 'fallback') this.cut('auto');
+                return { code: 202, body: '202 OK' };
+            }
+            case 'caspar_fork_onair': {
+                // The item nearest to air. One that is on air already runs them at once.
+                const clip = [this.foreground, ...this.waiting].find((item) => item?.tag === args.tag);
+                if (clip?.shown) args.actions.forEach((line: any) => this.runLine(line));
+                else clip?.lines.push(...args.actions);
+                return args.actions.map(() => ({ code: clip ? 202 : 404, body: '' }));
+            }
+            case 'caspar_clear_layer':
+                this.clear(args.layer);
+                return null;
+            case 'caspar_cg_add':
+            case 'caspar_cg_update':
+                if (args.layer === 32 && !args.data.logo_only) this.badge = args.data.rating;
+                return null;
+            case 'caspar_send_command': {
+                const text: string = args.cmd;
+                if (text.startsWith('INFO 1-')) {
+                    const layer = text.slice(7);
+                    const producer = layer === '20' && !this.live || layer === '10' && !this.foreground ? 'empty' : 'ffmpeg';
+                    return `201 INFO OK\r\n<channel><stage><layer><layer_${layer}><foreground><producer>${producer}</producer></foreground></layer_${layer}></layer></stage></channel>\r\n`;
+                }
+                if (text.startsWith('INFO')) return '201 INFO OK';
+                this.log.push(text);
+                if (text === 'PLAY 1-10') this.take();
+                else if (text.startsWith('PLAY 1-20 ')) {
+                    // The old source stays when the new one is refused. An input opens once.
+                    const input = (source: string) => source.split(' FORMAT')[0];
+                    if (text.slice(10) === this.refusedLive || (this.live && input(text.slice(10)) === input(this.live))) throw new Error('Error (code 404)');
+                    this.live = text.slice(10);
+                } else if (text.startsWith('CLEAR 1-')) this.clear(Number(text.slice(8)));
+                return '202 OK';
+            }
+            default:
+                return null;
+        }
+    }
+
+    /** `invoke` of Tauri. */
+    invoke = async (cmd: string, args: any = {}): Promise<unknown> => {
+        if (/^caspar_(fork_|cg_|clear_layer|send_command|engine_detect)/.test(cmd)) {
+            const there = this.random() * this.wayMs;
+            const answer = this.wire.then(async () => {
+                await sleep(there + (String(args.cmd).startsWith('PLAY 1-20') ? this.liveMs : 0));
+                if (this.isDown) throw new Error('connection refused');
+                return this.command(cmd, args);
+            });
+            this.wire = answer.catch(() => {});
+            const result = await answer;
+            await sleep(this.random() * this.wayMs);
+            return result;
+        }
+        switch (cmd) {
+            case 'caspar_graphics_templates':
+                return { split: true, reason: '' };
+            case 'verify_playback_ready':
+                await sleep(this.random() * this.prepareMs);
+                return { ready: true, fileExists: true, hasDbEntry: true, hasSidecar: true, qcPassed: true, mezzanineOk: true, warnings: [], durationMs: 60_000, fpsNum: 25, fpsDen: 1, error: '' };
+            case 'prepare_caspar_media_path':
+                await sleep(this.random() * this.prepareMs);
+                return String(args.path).replace('D:/media/', '');
+            case 'compute_frame_trim':
+                return { in_frame: 0, out_frame: 1500, duration_frames: 1500, fps_rational: '25/1' };
+            default:
+                return null;
+        }
+    };
+}

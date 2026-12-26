@@ -466,7 +466,7 @@ describe('fork mode playout', () => {
 
         expect(engine.log.slice(0, 2)).toEqual(['CLEAR EXPECT a', 'QUEUE b AUTO EXPECT a']);
         expect(fork.state().currentKey).toBe('b');
-        expect(engine.foreground).toBe('b');
+        expect(engine.foreground).toMatch(/^b(:t\d+)?$/);
         expect(engine.log.filter((line) => line === 'PLAY 1-10')).toHaveLength(1);
     });
 

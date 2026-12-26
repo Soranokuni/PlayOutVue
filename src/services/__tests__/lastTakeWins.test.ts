@@ -1,0 +1,1079 @@
+// @vitest-environment happy-dom
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createPinia, setActivePinia } from 'pinia';
+import { ForkEngine, seeded } from './forkEngine';
+
+/**
+ * The last take wins, whatever happens around it: a live row before or after it, the end of the
+ * row on air, a connection that is still being made, a report of the engine that comes late.
+ */
+let engine: ForkEngine;
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn((cmd: string, args?: any) => engine.invoke(cmd, args)) }));
+vi.mock('@tauri-apps/api/event', () => ({
+    listen: vi.fn(async () => () => {}),
+    emit: vi.fn().mockResolvedValue(undefined),
+}));
+
+let aether: typeof import('../caspar');
+const row = (id: string, rating: string, extra: Record<string, unknown> = {}) => ({
+    id, playoutvueId: `asset-${id}`, type: 'video', filename: `${id}.mp4`, path: `D:/media/${id}.mp4`,
+    duration_ms: 60_000, trim_in_ms: 0, trim_out_ms: 60_000, ingestorStatus: 'ready', complianceRating: rating, ...extra,
+}) as any;
+const live = (id: string, rating: string) => row(id, rating, { type: 'live', path: `DECKLINK ${id}`, duration_ms: 0, plannedDuration: 600, trim_out_ms: 0 });
+const ROWS = () => [row('a', '16'), row('b', '12'), row('c', '8'), live('L', '18'), row('d', 'k'), row('e', '16'), live('M', '12'), live('N', '8'), row('f', '18'), row('g', '12')];
+/** The clips that wait behind each row. */
+const BEHIND: Record<string, string> = { a: 'b,c', b: 'c', c: '', d: 'e', e: '', f: 'g', g: '' };
+
+const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+const take = (id: string) => {
+    const items = ROWS();
+    aether.casparPlayoutService.play(items, items.findIndex((item) => item.id === id)).catch(() => {});
+};
+const press = (id: string) => { if (id === 'STOP') void aether.casparPlayoutService.stop(); else take(id); };
+/** Everything the viewer and the operator see. */
+const now = () => ({
+    clip: engine.onAir, live: engine.live, queue: engine.queue, badge: engine.badge, row: aether.__forkTestHooks.state().currentKey,
+});
+const onlyClip = (id: string) => ({ clip: id, live: '', queue: BEHIND[id], badge: ROWS().find((item) => item.id === id).complianceRating, row: id });
+const onlyLive = (id: string) => ({ live: `DECKLINK ${id}`, queue: '', badge: ROWS().find((item) => item.id === id).complianceRating, row: id });
+const right = (id: string) => (id === id.toUpperCase() ? onlyLive(id) : onlyClip(id));
+
+async function open() {
+    vi.resetModules();
+    aether = await import('../caspar');
+    const { useRundownStore } = await import('../../stores/rundown');
+    const store = useRundownStore();
+    vi.spyOn(store, 'startPlaybackProgressTimer').mockImplementation(() => {});
+    store.playlists[0]!.items = ROWS();
+    engine.tell = (report) => aether.__forkTestHooks.handleEngineEvent(report);
+}
+/** The source of the Live button. */
+async function studio() {
+    const { useSettingsStore } = await import('../../stores/settings');
+    useSettingsStore().updateSettings({ liveInputSourceName: 'STUDIO' });
+}
+async function connected() {
+    await open();
+    void aether.casparPlayoutService.connect();
+    await pass(3000);
+}
+/** `id` is on air, with its queue. */
+async function onAir(id: string) {
+    await connected();
+    take(id);
+    await pass(2000);
+    expect(now()).toMatchObject(right(id));
+    engine.log = [];
+}
+
+beforeEach(() => {
+    vi.useFakeTimers();
+    localStorage.clear();
+    setActivePinia(createPinia());
+    for (const level of ['info', 'warn', 'error'] as const) vi.spyOn(console, level).mockImplementation(() => {});
+    engine = new ForkEngine();
+});
+afterEach(() => {
+    aether.isCasparConnected.value = false;
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+});
+
+describe('a take next to a live row', () => {
+    for (const [first, second] of [['L', 'd'], ['d', 'L'], ['L', 'M'], ['L', 'L']] as const) {
+        for (const gap of [0, 5, 15, 25, 40, 60, 90, 130, 400]) {
+            it(`${first}, ${gap} ms later ${second}`, async () => {
+                await onAir('a');
+                take(first);
+                await pass(gap);
+                take(second);
+                await pass(3000);
+                expect(now(), engine.log.join(', ')).toMatchObject(right(second));
+            });
+        }
+    }
+    for (const gap of [20, 60, 100, 160]) {
+        it(`a clip between two live rows, ${gap} ms apart`, async () => {
+            await onAir('L');
+            take('d');
+            await pass(gap);
+            take('M');
+            await pass(3000);
+            expect(now(), engine.log.join(', ')).toMatchObject(right('M'));
+        });
+        it(`two clips after a live row, ${gap} ms apart`, async () => {
+            await onAir('L');
+            take('d');
+            await pass(gap);
+            take('a');
+            await pass(3000);
+            expect(now(), engine.log.join(', ')).toMatchObject(right('a'));
+        });
+    }
+    it('the clip under a live row that ends does not touch the live row', async () => {
+        engine.hasFallback = true;
+        engine.clipMs = (id) => (id === 'a' ? 5_000 : 60_000);
+        await onAir('a');
+        take('N');
+        await pass(10_000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('N'));
+    });
+});
+
+describe('a take while the row on air ends', () => {
+    for (const hasFallback of [false, true]) for (const before of [0, 10, 25, 50, 90]) {
+        it(`the same row, ${before} ms before its end${hasFallback ? ', with a fallback' : ''}`, async () => {
+            engine.hasFallback = hasFallback;
+            let isFirst = true;
+            engine.clipMs = (id) => {
+                if (id !== 'c' || !isFirst) return 60_000;
+                isFirst = false;
+                return 5_000;
+            };
+            engine.prepareMs = 80;
+            await onAir('c');
+            await pass(engine.endsAt - Date.now() - before);
+            take('c');
+            await pass(3000);
+            expect(now(), engine.log.join(', ')).toMatchObject(right('c'));
+        });
+    }
+    it('the last row of the rundown, taken while the fallback comes up', async () => {
+        engine.hasFallback = true;
+        engine.prepareMs = 80;
+        engine.clipMs = (id) => (id === 'c' ? 5_000 : 60_000);
+        await onAir('c');
+        await pass(engine.endsAt - Date.now() - 40);
+        take('g');
+        await pass(3000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('g'));
+    });
+});
+
+describe('a take while Aether connects', () => {
+    for (const gap of [0, 10, 20, 40, 60, 80, 100, 130, 160, 200, 260]) {
+        it(`one take after ${gap} ms`, async () => {
+            engine.put('a', ['b', 'c']);
+            await open();
+            void aether.casparPlayoutService.connect();
+            await pass(gap);
+            take('d');
+            await pass(5000);
+            expect(now(), engine.log.join(', ')).toMatchObject(right('d'));
+        });
+        it(`two takes after ${gap} ms`, async () => {
+            engine.put('a', ['b', 'c']);
+            await open();
+            void aether.casparPlayoutService.connect();
+            await pass(gap);
+            take('d');
+            await pass(8);
+            take('b');
+            await pass(5000);
+            expect(now(), engine.log.join(', ')).toMatchObject(right('b'));
+            expect(engine.log.filter((line) => line === 'PLAY 1-10')).toHaveLength(1);
+        });
+    }
+});
+
+describe('STOP while Aether connects', () => {
+    for (const gap of [0, 10, 20, 40, 60, 80, 100, 130, 160, 200, 260]) for (const first of ['', 'd'] as const) {
+        it(`${first ? 'a take and STOP' : 'STOP'} after ${gap} ms`, async () => {
+            engine.put('a', ['b', 'c']);
+            await open();
+            void aether.casparPlayoutService.connect();
+            await pass(gap);
+            if (first) { take(first); await pass(8); }
+            press('STOP');
+            await pass(5000);
+            expect(now(), engine.log.join(', ')).toMatchObject({ clip: '', live: '', queue: '', badge: expect.stringMatching(/^(none)?$/), row: null });
+        });
+        it(`${first ? 'a take, STOP' : 'STOP'} and a take after ${gap} ms`, async () => {
+            engine.put('a', ['b', 'c']);
+            await open();
+            void aether.casparPlayoutService.connect();
+            await pass(gap);
+            if (first) { take(first); await pass(8); }
+            press('STOP');
+            await pass(8);
+            take('b');
+            await pass(5000);
+            expect(now(), engine.log.join(', ')).toMatchObject(right('b'));
+        });
+    }
+});
+
+describe('an engine that restarts while Aether connects to it', () => {
+    for (const away of [50, 3000]) for (let gap = 0; gap <= 200; gap += 8) it(`away for ${away} ms, told after ${gap} ms: the row comes back`, async () => {
+        await onAir('a');
+        engine.crash();
+        aether.isCasparConnected.value = false;
+        await pass(away);
+        engine.isDown = false;
+        void aether.casparPlayoutService.connect();
+        await pass(gap);
+        aether.__forkTestHooks.engineInstanceChanged('new instance');
+        await pass(20_000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('a'));
+    });
+});
+
+describe('a take that fails', () => {
+    for (const from of ['a', 'M'] as const) it(`its file is not there: ${from} goes on as before`, async () => {
+        engine.missingRow = 'd';
+        await onAir(from);
+        take('d');
+        await pass(3000);
+        expect(aether.manualTakeFailure.value?.itemId).toBe('d');
+        if (from === 'a') expect(now(), engine.log.join(', ')).toMatchObject(right('a'));
+        // The rating is still the one of the live row.
+        else expect(now(), engine.log.join(', ')).toMatchObject({ live: 'DECKLINK M', badge: '12' });
+    });
+    it('a live source that is refused over a live row: the next row that plays follows, not black', async () => {
+        engine.refusedLive = 'DECKLINK N';
+        await onAir('L');
+        take('M');
+        await pass(3000);
+        // Nothing of the rundown is left under the live row.
+        press('STOP');
+        await pass(1000);
+        take('M');
+        await pass(3000);
+        take('N');
+        await pass(4000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('f'));
+    });
+    it('after a STOP: nothing comes by itself', async () => {
+        engine.missingRow = 'd';
+        engine.refusedLive = 'DECKLINK N';
+        await onAir('M');
+        press('STOP');
+        await pass(1000);
+        for (const id of ['d', 'N']) {
+            take(id);
+            await pass(6000);
+            expect(engine.live || engine.onAir, engine.log.join(', ')).toBe('');
+        }
+    });
+    it('a live source that is refused: the clip goes on, and so does its queue', async () => {
+        engine.refusedLive = 'DECKLINK L';
+        await onAir('a');
+        take('L');
+        await pass(3000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('a'));
+    });
+    it('its file is not there, and the row on air ends meanwhile: the next one follows', async () => {
+        engine.missingRow = 'g';
+        engine.prepareMs = 200;
+        engine.clipMs = (id) => (id === 'a' ? 5_000 : 60_000);
+        await onAir('a');
+        await pass(engine.endsAt - Date.now() - 60);
+        take('g');
+        await pass(3000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('b'));
+    });
+    for (const early of [0, 40, 80, 150]) it(`its file is not there, and the fallback comes ${early} ms later: it has no rating`, async () => {
+        engine.hasFallback = true;
+        engine.missingRow = 'd';
+        engine.clipMs = (id) => (id === 'c' ? 5_000 : 60_000);
+        await onAir('c');
+        engine.eventMs = () => 60;
+        // The take gives up after its last attempt.
+        await pass(engine.endsAt - Date.now() - 950 + early);
+        take('d');
+        let wrong = 0;
+        for (let t = 0; t < 8000; t += 10) {
+            await pass(10);
+            if (engine.picture === 'fallback' && !engine.live && engine.badge !== 'none') wrong += 10;
+        }
+        expect(wrong, engine.log.join(', ')).toBeLessThanOrEqual(200);
+    });
+    for (const hasFallback of [false, true]) it(`the row on air ends meanwhile, and that is told late: the next one follows${hasFallback ? ', also from the fallback' : ''}`, async () => {
+        engine.hasFallback = hasFallback;
+        engine.missingRow = 'd';
+        engine.clipMs = (id) => (id === 'c' ? 5_000 : 60_000);
+        await onAir('c');
+        engine.eventMs = () => 600;
+        await pass(engine.endsAt - Date.now() - 700);
+        take('d');
+        await pass(5000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('L'));
+    });
+    for (const gap of [5, 100, 400, 800, 900, 1200]) it(`by itself, and M is taken ${gap} ms after it was tried: M stays`, async () => {
+        engine.missingRow = 'd';
+        engine.refusedLive = 'DECKLINK L';
+        await onAir('M');
+        // Refused, and nothing is under it: Aether tries d.
+        take('L');
+        while (!engine.log.some((line) => line === 'LOADBG d')) await pass(1);
+        await pass(gap);
+        take('M');
+        await pass(5000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('M'));
+    });
+    for (const gap of [0, 5, 9, 15, 30]) it(`the Live button took a live row off ${gap} ms before: the next row that plays follows, not black`, async () => {
+        engine.missingRow = 'd';
+        await onAir('M');
+        await studio();
+        take('L');
+        await pass(80);
+        void aether.casparPlayoutService.cutToLive!();
+        await pass(gap);
+        take('d');
+        await pass(6000);
+        expect(engine.live || engine.picture, engine.log.join(', ')).not.toBe('');
+    });
+    for (const gap of [0, 100, 400, 900, 1500, 2500]) it(`a live source, over a live row: the Live button ${gap} ms later stays up`, async () => {
+        engine.refusedLive = 'DECKLINK L';
+        engine.missingRow = 'd';
+        await onAir('M');
+        await studio();
+        take('L');
+        await pass(200 + gap);
+        void aether.casparPlayoutService.cutToLive!();
+        await pass(8000);
+        expect(engine.live, engine.log.join(', ')).toBe('STUDIO');
+        expect(aether.isLiveActive.value).toBe(true);
+        take('f');
+        await pass(3000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('f'));
+    });
+    it('while Aether connects: the row on air is adopted all the same', async () => {
+        engine.missingRow = 'd';
+        engine.put('a', ['b', 'c']);
+        await open();
+        void aether.casparPlayoutService.connect();
+        await pass(30);
+        take('d');
+        await pass(5000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('a'));
+    });
+});
+
+describe('the Live button as a clip ends and a live row follows', () => {
+    const at = [-10, 50, 76, 100, 150, 172, 200, 230, 252, 270, 300, 600];
+    for (const source of ['of that row', 'of its own, and that row is refused']) for (const wayMs of [12, 40]) for (const gap of at) {
+        it(`${gap} ms after the end, the source ${source}, way ${wayMs}: it never stays over the next take`, async () => {
+            const { useSettingsStore } = await import('../../stores/settings');
+            engine.wayMs = wayMs;
+            engine.clipMs = (id) => (id === 'c' ? 5_000 : 60_000);
+            if (source !== 'of that row') engine.refusedLive = 'DECKLINK L';
+            await onAir('c');
+            await studio();
+            if (source === 'of that row') useSettingsStore().updateSettings({ liveInputSourceName: 'DECKLINK L' });
+            await pass(engine.endsAt - Date.now() + gap);
+            aether.casparPlayoutService.cutToLive!().catch(() => {});
+            await pass(4000);
+            expect(engine.live || engine.picture, engine.log.join(', ')).not.toBe('');
+            // Lit only over a source, and never dark over the one of the button.
+            if (engine.live === 'STUDIO' || !engine.live) expect(aether.isLiveActive.value, engine.log.join(', ')).toBe(!!engine.live);
+            take('f');
+            await pass(3000);
+            expect(now(), engine.log.join(', ')).toMatchObject(right('f'));
+        });
+    }
+    for (const [wayMs, gap] of [[12, 85], [12, 100], [40, 200], [40, 240]] as const) it(`${gap} ms after the end, and both sources open, way ${wayMs}: the button is lit only for its own`, async () => {
+        engine.wayMs = wayMs;
+        engine.clipMs = (id) => (id === 'c' ? 5_000 : 60_000);
+        await onAir('c');
+        await studio();
+        await pass(engine.endsAt - Date.now() + gap);
+        aether.casparPlayoutService.cutToLive!().catch(() => {});
+        await pass(4000);
+        expect(engine.live, engine.log.join(', ')).not.toBe('');
+        expect(aether.isLiveActive.value, engine.log.join(', ')).toBe(engine.live === 'STUDIO');
+    });
+    it('and a clip is taken while both are on their way: the clip', async () => {
+        engine.wayMs = 40;
+        engine.clipMs = (id) => (id === 'c' ? 5_000 : 60_000);
+        engine.refusedLive = 'DECKLINK L';
+        await onAir('c');
+        await studio();
+        await pass(engine.endsAt - Date.now() + 214);
+        aether.casparPlayoutService.cutToLive!().catch(() => {});
+        await pass(80);
+        take('f');
+        await pass(4000);
+        take('g');
+        await pass(3000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('g'));
+    });
+});
+
+describe('the rundown ends under the Live button', () => {
+    beforeEach(async () => {
+        engine.clipMs = (id) => (id === 'g' ? 8_000 : 60_000);
+    });
+    /** How long before the end of the last row the button is pressed. */
+    const finish = async (before: number) => {
+        await onAir('g');
+        await studio();
+        await pass(engine.endsAt - Date.now() - before);
+        aether.casparPlayoutService.cutToLive!().catch(() => {});
+        await pass(before + 2000);
+        expect(aether.isCasparPlaying.value).toBe(false);
+        expect(engine.live).toBe('STUDIO');
+        expect(aether.isLiveActive.value).toBe(true);
+    };
+    for (const hasFallback of [false, true]) for (const before of [5000, 600, 100]) for (const next of ['f', 'M', 'back', 'back, then f', 'STOP']) {
+        it(`pressed ${before} ms before the end${hasFallback ? ', with a fallback' : ''}, then ${next}: the source goes`, async () => {
+            engine.hasFallback = hasFallback;
+            await finish(before);
+            if (next.startsWith('back')) {
+                aether.casparPlayoutService.returnFromLive!().catch(() => {});
+                await pass(1000);
+                expect(engine.live, engine.log.join(', ')).toBe('');
+                expect(aether.isLiveActive.value).toBe(false);
+                if (next === 'back') return;
+            }
+            press(next.replace('back, then ', ''));
+            await pass(3000);
+            expect(aether.isLiveActive.value).toBe(false);
+            if (next === 'STOP') expect(engine.live, engine.log.join(', ')).toBe('');
+            else expect(now(), engine.log.join(', ')).toMatchObject(right(next === 'M' ? 'M' : 'f'));
+        });
+    }
+    it('and the engine starts again before Aether loses the connection: the button is dark', async () => {
+        await finish(5000);
+        engine.crash();
+        engine.isDown = false;
+        aether.__forkTestHooks.engineInstanceChanged('test');
+        await pass(3000);
+        expect(aether.isLiveActive.value).toBe(false);
+        take('f');
+        await pass(3000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('f'));
+    });
+    for (const isNew of [true, false]) it(`and Aether connects again${isNew ? ' to an engine that started again: the button is dark' : ': the source is still there, and the button lit'}`, async () => {
+        await finish(5000);
+        if (isNew) engine.crash();
+        aether.isCasparConnected.value = false;
+        await pass(500);
+        engine.isDown = false;
+        aether.casparPlayoutService.connect().catch(() => {});
+        await pass(20);
+        // Rust sees that during the handshake.
+        if (isNew) aether.__forkTestHooks.engineInstanceChanged('queue-info-instance');
+        await pass(5000);
+        expect(aether.isLiveActive.value, engine.log.join(', ')).toBe(!isNew);
+        expect(engine.live).toBe(isNew ? '' : 'STUDIO');
+        take('f');
+        await pass(3000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('f'));
+    });
+});
+
+describe('a take that fails right after a STOP', () => {
+    beforeEach(() => {
+        engine.missingRow = 'd';
+        engine.refusedLive = 'DECKLINK N';
+    });
+    for (const before of ['a', 'c', 'M']) for (const failed of ['d', 'N']) for (const wayMs of [12, 40]) for (const gap of [0, 20, 60, 150, 400]) {
+        it(`${before} on air, ${failed} ${gap} ms after it, way ${wayMs}: nothing comes by itself`, async () => {
+            engine.wayMs = wayMs;
+            await onAir(before);
+            press('STOP');
+            await pass(gap);
+            take(failed);
+            await pass(6000);
+            expect(engine.live + engine.picture, engine.log.join(', ')).toBe('');
+        });
+    }
+    for (const failed of ['d', 'N']) for (const [first, second] of [[300, 300], [300, 900], [900, 300]] as const) {
+        it(`over a live row whose input is still opening, ${failed}, ${first} and ${second} ms: nothing comes by itself`, async () => {
+            await onAir('a');
+            engine.liveMs = 1500;
+            take('L');
+            await pass(first);
+            press('STOP');
+            await pass(second);
+            take(failed);
+            await pass(9000);
+            expect(engine.live + engine.picture, engine.log.join(', ')).toBe('');
+        });
+    }
+    for (const other of ['', 'N']) it(`later, and the report of the first take was lost${other && ', and a take failed over it'}: the rundown goes on`, async () => {
+        const first = other ? 'c' : 'a';
+        engine.lost = [first];
+        engine.clipMs = (id) => ('abc'.includes(id) ? 8_000 : 60_000);
+        await onAir('e');
+        press('STOP');
+        await pass(1500);
+        take(first);
+        await pass(2000);
+        if (other) {
+            take(other);
+            await pass(2500);
+        }
+        while (engine.picture !== 'c') await pass(500);
+        await pass(engine.endsAt - Date.now() + 30);
+        take('d');
+        await pass(5000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('L'));
+    });
+});
+
+describe('a take while Aether looks for a row that plays', () => {
+    for (const by of ['play', 'take'] as const) for (const wait of [1100, 1300, 1600, 2500]) for (const gap of [0, 5, 20]) {
+        it(`${by} after ${wait} ms, the Live button ${gap} ms later, and back: the row that was taken`, async () => {
+            engine.missingRow = 'f';
+            engine.refusedLive = 'DECKLINK N';
+            await onAir('L');
+            await studio();
+            take('N');
+            await pass(wait);
+            if (by === 'play') take('a');
+            else {
+                const { useRundownStore } = await import('../../stores/rundown');
+                useRundownStore().selectedItemId = 'a';
+                aether.casparPlayoutService.take!().catch(() => {});
+            }
+            await pass(gap);
+            aether.casparPlayoutService.cutToLive!().catch(() => {});
+            await pass(3000);
+            aether.casparPlayoutService.returnFromLive!().catch(() => {});
+            await pass(3000);
+            expect(now(), engine.log.join(', ')).toMatchObject(right('a'));
+        });
+    }
+});
+
+describe('a live source that is refused after a clip, with a fallback', () => {
+    /** Until the end: what is seen with a rating that is not its own. */
+    const watch = async (ms: number) => {
+        let wrong = 0;
+        for (let t = 0; t < ms; t += 10) {
+            await pass(10);
+            if (engine.onAir === 'fallback' && !engine.live && engine.badge !== 'none') wrong += 10;
+        }
+        return wrong;
+    };
+    beforeEach(() => {
+        engine.hasFallback = true;
+        engine.refusedLive = 'DECKLINK L';
+        engine.clipMs = (id) => (id === 'c' ? 5_000 : 60_000);
+    });
+    /** c, then the live row L, then the rest. */
+    const rows = (...rest: any[]) => [row('c', '8'), live('L', '18'), ...rest];
+    const playFirst = async (items: any[]) => {
+        await connected();
+        aether.casparPlayoutService.play(items, 0).catch(() => {});
+        await pass(4500);
+        expect(engine.badge).toBe('8');
+    };
+    for (const liveMs of [0, 400, 3000]) {
+        it(`its rating is not left on the fallback, answer after ${liveMs} ms`, async () => {
+            engine.liveMs = liveMs;
+            await playFirst(rows(row('d', 'k'), row('e', '16')));
+            expect(await watch(liveMs + 1400), engine.log.join(', ')).toBeLessThanOrEqual(150);
+            await pass(2000);
+            expect(now(), engine.log.join(', ')).toMatchObject(right('d'));
+        });
+    }
+    it('nor when the fallback is reported late, and the source takes long', async () => {
+        engine.liveMs = 3000;
+        await playFirst(rows(row('d', 'k'), row('e', '16')));
+        const report = engine.tell;
+        engine.tell = (event) => { if (event.tag === 'fallback') setTimeout(() => report(event), 100); else report(event); };
+        expect(await watch(4400), engine.log.join(', ')).toBeLessThanOrEqual(150);
+    });
+    for (const by of ['itself', 'a take']) it(`up by ${by}, and its rating cannot be drawn: it stays on air for its time, and the operator is told`, async () => {
+        engine.refusedLive = '';
+        const items = rows(live('M', '12'), row('f', '18'));
+        await playFirst(items);
+        const { frontendFaults } = await import('../../lib/frontendFaults');
+        const service = aether.casparPlayoutService;
+        const draw = service.applyComplianceForItem!.bind(service);
+        const drawing = vi.spyOn(service, 'applyComplianceForItem').mockImplementation(async (item: any) => {
+            if (engine.live && item.id === 'L') throw new Error('no answer');
+            return draw(item);
+        });
+        if (by === 'a take') {
+            // f still waits for its first frame when the source goes up, so the rating is drawn again.
+            engine.stuckRow = 'f';
+            service.play(items, 3).catch(() => {});
+            await pass(200);
+            service.play(items, 1).catch(() => {});
+        }
+        await pass(4000);
+        drawing.mockRestore();
+        expect(now(), engine.log.join(', ')).toMatchObject({ live: 'DECKLINK L', row: 'L' });
+        expect(aether.currentCasparDurationMs.value).toBe(600_000);
+        expect(frontendFaults.value.map((fault) => fault.message).join()).toContain('The rating of the live row');
+        await pass(300_000);
+        expect(now(), engine.log.join(', ')).toMatchObject({ live: 'DECKLINK L', row: 'L' });
+        // Its ten minutes end, and the next row follows.
+        await pass(302_000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('M'));
+    });
+    it('the last row, and it opens slowly: the rundown is not over', async () => {
+        engine.refusedLive = '';
+        engine.liveMs = 1000;
+        const advanced: Array<string | null> = [];
+        await playFirst(rows());
+        aether.casparPlayoutService.onAdvance((id) => advanced.push(id));
+        // The row is claimed before the fallback is reported.
+        engine.eventMs = () => 5;
+        await pass(3000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('L'));
+        expect(advanced).not.toContain(null);
+    });
+    it('nor when the rows behind it are not there either, and the rundown halts', async () => {
+        await playFirst(rows(live('L2', '18'), live('L3', '18')).map((item) => (item.type === 'live' ? { ...item, path: 'DECKLINK L' } : item)));
+        await watch(6000);
+        expect(await watch(30_000), engine.log.join(', ')).toBe(0);
+        const { fallbackHealth } = await import('../../lib/fallbackHealth');
+        expect(fallbackHealth.onAir).not.toBeNull();
+    });
+    it('nor when it was up before, and is refused on the way back from the Live button', async () => {
+        engine.refusedLive = '';
+        await playFirst(rows(row('d', 'k')));
+        await studio();
+        await pass(3000);
+        expect(now()).toMatchObject({ live: 'DECKLINK L', clip: 'fallback', badge: '18' });
+        void aether.casparPlayoutService.cutToLive!();
+        await pass(1000);
+        engine.refusedLive = 'DECKLINK L';
+        void aether.casparPlayoutService.returnFromLive!();
+        await pass(1000);
+        expect(await watch(1000), engine.log.join(', ')).toBe(0);
+    });
+    for (const liveMs of [0, 400, 3000]) it(`one that opens after ${liveMs} ms has its rating`, async () => {
+        engine.refusedLive = '';
+        engine.liveMs = liveMs;
+        await playFirst(rows(row('d', 'k')));
+        await pass(liveMs + 1500);
+        expect(now(), engine.log.join(', ')).toMatchObject({ live: 'DECKLINK L', badge: '18', row: 'L' });
+        const { fallbackHealth } = await import('../../lib/fallbackHealth');
+        expect(fallbackHealth.onAir).toBeNull();
+    });
+});
+
+describe('a live source after a take that did not start, or did not say so', () => {
+    const up = async (show: () => void) => {
+        engine.log = [];
+        const at = Date.now();
+        let black = 0;
+        show();
+        while (!engine.live && Date.now() - at < 5000) {
+            await pass(10);
+            if (!engine.live && !engine.onAir) black += 10;
+        }
+        const after = Date.now() - at;
+        return { after, black };
+    };
+    const sources = {
+        'a live row': () => take('L'),
+        'the Live button': () => { void aether.casparPlayoutService.cutToLive!(); },
+    };
+    for (const [name, show] of Object.entries(sources)) {
+        it(`${name}, when the engine went on with the fallback`, async () => {
+            engine.hasFallback = true;
+            engine.stuckRow = 'c';
+            engine.liveMs = 400;
+            await onAir('a');
+            await studio();
+            take('c');
+            await pass(10_000);
+            expect(engine.onAir).toBe('fallback');
+            const { after, black } = await up(show);
+            expect(after, engine.log.join(', ')).toBeLessThan(600);
+            expect(black, engine.log.join(', ')).toBe(0);
+            expect(engine.onAir).toBe('fallback');
+        });
+        it(`${name}, when the engine went on with the next clip`, async () => {
+            engine.stuckRow = 'b';
+            engine.liveMs = 400;
+            await onAir('a');
+            await studio();
+            take('b');
+            await pass(10_000);
+            expect(engine.onAir).toBe('c');
+            const { after, black } = await up(show);
+            expect(after, engine.log.join(', ')).toBeLessThan(600);
+            expect(black, engine.log.join(', ')).toBe(0);
+        });
+        for (const gap of [120, 20_000]) it(`${name}, ${gap} ms after a take whose report is lost: the clip stays under it`, async () => {
+            engine.lost = ['d'];
+            engine.liveMs = 400;
+            await onAir('a');
+            await studio();
+            take('d');
+            await pass(gap);
+            const { after, black } = await up(show);
+            expect(after, engine.log.join(', ')).toBeLessThan(800);
+            expect(black, engine.log.join(', ')).toBe(0);
+            await pass(3000);
+            expect(engine.onAir).toBe('d');
+        });
+    }
+    it('a clip that does not start is no reason for black while the source opens', async () => {
+        engine.stuckRow = 'd';
+        engine.liveMs = 3000;
+        await onAir('a');
+        take('d');
+        await pass(300);
+        take('L');
+        let black = 0;
+        while (!engine.live) {
+            await pass(10);
+            if (!engine.live && !engine.picture) black += 10;
+        }
+        expect(black, engine.log.join(', ')).toBe(0);
+        await pass(1000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('L'));
+    });
+    it('a clip that starts while the source opens does not leave its rating', async () => {
+        engine.startMs = 1500;
+        engine.liveMs = 1500;
+        await onAir('a');
+        take('d');
+        await pass(300);
+        take('L');
+        await pass(5000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('L'));
+    });
+    it('a take that still waits is taken off', async () => {
+        engine.stuckRow = 'd';
+        engine.stallMs = 60_000;
+        await onAir('a');
+        take('d');
+        await pass(300);
+        take('L');
+        await pass(3000);
+        expect(now(), engine.log.join(', ')).toMatchObject({ ...right('L'), clip: '' });
+    });
+    it('the late report of the clip does not hide the live source from the next take', async () => {
+        await onAir('M');
+        engine.eventMs = () => 700;
+        take('d');
+        await pass(300);
+        take('L');
+        await pass(3000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('L'));
+        take('a');
+        await pass(3000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('a'));
+    });
+});
+
+it('stock engine: the Live button does not wait for a take', async () => {
+    await onAir('a');
+    await studio();
+    aether.engineMode.value = 'stock';
+    take('d');
+    await pass(100);
+    void aether.casparPlayoutService.cutToLive!();
+    await pass(100);
+    expect(engine.live, engine.log.join(', ')).toBe('STUDIO');
+});
+
+describe('the Live button', () => {
+    beforeEach(async () => {
+        await onAir('a');
+        await studio();
+    });
+    for (const gap of [0, 10, 20, 40, 60, 90]) it(`${gap} ms after a take over a live row`, async () => {
+        take('L');
+        await pass(2000);
+        take('d');
+        await pass(gap);
+        void aether.casparPlayoutService.cutToLive!();
+        await pass(3000);
+        expect(engine.live, engine.log.join(', ')).toBe('STUDIO');
+    });
+    it('over a live row, and back: the live row, to the end it had', async () => {
+        take('M');
+        await pass(300_000);
+        void aether.casparPlayoutService.cutToLive!();
+        await pass(100_000);
+        void aether.casparPlayoutService.returnFromLive!();
+        await pass(1000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('M'));
+        expect(aether.isLiveActive.value).toBe(false);
+        await pass(197_000);
+        expect(now()).toMatchObject(right('M'));
+        await pass(6000);
+        // M has 10 minutes.
+        expect(now(), engine.log.join(', ')).toMatchObject(right('N'));
+    });
+    describe('over a live row, and back', () => {
+        /** M has 10 minutes. */
+        const underButton = async (ms: number) => {
+            take('M');
+            await pass(2000);
+            void aether.casparPlayoutService.cutToLive!();
+            await pass(ms);
+        };
+        it('its row ends meanwhile: the next one follows', async () => {
+            await underButton(601_000);
+            await pass(3000);
+            expect(now(), engine.log.join(', ')).toMatchObject(right('N'));
+            expect(aether.isLiveActive.value).toBe(false);
+        });
+        for (const early of [40, 20, 10, 0, -10, -20, -40]) it(`${early} ms before its row ends`, async () => {
+            take('M');
+            // From the start of the row, not from the click.
+            while (!engine.live) await pass(1);
+            const startedAt = aether.playStartTime.value;
+            void aether.casparPlayoutService.cutToLive!();
+            await pass(startedAt + 600_000 - early - Date.now());
+            if (aether.isLiveActive.value) void aether.casparPlayoutService.returnFromLive!();
+            await pass(4000);
+            expect(now(), engine.log.join(', ')).toMatchObject(right('N'));
+            expect(aether.isLiveActive.value).toBe(false);
+            take('f');
+            await pass(3000);
+            expect(now(), engine.log.join(', ')).toMatchObject(right('f'));
+        });
+        for (const gap of [0, 5, 10, 15, 25, 40, 90]) for (const key of ['STOP', 'd', 'L'] as const) it(`${key} ${gap} ms into the way back`, async () => {
+            engine.liveMs = 30;
+            await underButton(1000);
+            void aether.casparPlayoutService.returnFromLive!();
+            await pass(gap);
+            press(key);
+            await pass(3000);
+            expect(now(), engine.log.join(', ')).toMatchObject(key === 'STOP' ? { clip: '', live: '', row: null } : right(key));
+            expect(aether.isLiveActive.value).toBe(false);
+        });
+    });
+    it('over a live row, and its source is refused: the live row comes back', async () => {
+        take('M');
+        await pass(2000);
+        engine.refusedLive = 'STUDIO';
+        aether.casparPlayoutService.cutToLive!().catch(() => {});
+        await pass(3000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('M'));
+        expect(aether.isLiveActive.value).toBe(false);
+    });
+    it('and a live row: the button is off', async () => {
+        void aether.casparPlayoutService.cutToLive!();
+        await pass(1000);
+        take('L');
+        await pass(3000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('L'));
+        expect(aether.isLiveActive.value).toBe(false);
+    });
+    for (const from of ['a', 'M'] as const) for (const up of [1000, 5000]) it(`on air for ${up} ms over ${from}: the next clip takes its source off`, async () => {
+        take(from);
+        await pass(2000);
+        void aether.casparPlayoutService.cutToLive!();
+        await pass(up);
+        expect(engine.live).toBe('STUDIO');
+        take('d');
+        await pass(3000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('d'));
+        expect(aether.isLiveActive.value).toBe(false);
+    });
+    for (const gap of [0, 5, 10, 15, 25, 40, 90]) {
+        it(`and a take ${gap} ms later`, async () => {
+            void aether.casparPlayoutService.cutToLive!();
+            await pass(gap);
+            take('d');
+            await pass(3000);
+            expect(now(), engine.log.join(', ')).toMatchObject(right('d'));
+        });
+        it(`and STOP ${gap} ms later`, async () => {
+            void aether.casparPlayoutService.cutToLive!();
+            await pass(gap);
+            void aether.casparPlayoutService.stop();
+            await pass(3000);
+            expect(now(), engine.log.join(', ')).toMatchObject({ clip: '', live: '', row: null });
+        });
+        it(`${gap} ms after a take`, async () => {
+            take('d');
+            await pass(gap);
+            void aether.casparPlayoutService.cutToLive!();
+            await pass(3000);
+            expect(now(), engine.log.join(', ')).toMatchObject({ ...right('d'), live: 'STUDIO' });
+        });
+    }
+    it('over a clip and back: the clip and its queue go on', async () => {
+        void aether.casparPlayoutService.cutToLive!();
+        await pass(1000);
+        expect(now()).toMatchObject({ ...right('a'), live: 'STUDIO' });
+        void aether.casparPlayoutService.returnFromLive!();
+        await pass(1000);
+        expect(now()).toMatchObject(right('a'));
+    });
+});
+
+describe('a take while the engine is away', () => {
+    for (const seen of ['nothing', 'its process', 'its new instance'] as const) for (const back of [300, 900]) {
+        it(`goes out when it is back after ${back} ms (Aether saw ${seen})`, async () => {
+            await onAir('a');
+            engine.crash();
+            if (seen === 'its process') aether.casparPlayoutService.handleProcessStateEvent!({ state: 'crashed', exitCode: 1 } as any);
+            aether.isCasparConnected.value = false;
+            await pass(100);
+            take('d');
+            await pass(back);
+            engine.isDown = false;
+            if (seen === 'its new instance') aether.__forkTestHooks.engineInstanceChanged('test');
+            await pass(8000);
+            expect(now(), engine.log.join(', ')).toMatchObject(right('d'));
+            expect(engine.log.filter((line) => line === 'PLAY 1-10')).toHaveLength(1);
+        });
+    }
+    for (const back of [2_000, 20_000, 60_000]) for (const taken of ['d', 'L'] as const) {
+        it(`${taken} comes, from its start, when the engine is back after ${back} ms`, async () => {
+            await onAir('a');
+            engine.crash();
+            aether.casparPlayoutService.handleProcessStateEvent!({ state: 'crashed', exitCode: 1 } as any);
+            aether.isCasparConnected.value = false;
+            await pass(100);
+            take(taken);
+            await pass(back);
+            engine.isDown = false;
+            // The tries come 15 s apart.
+            await pass(25_000);
+            expect(now(), engine.log.join(', ')).toMatchObject(right(taken));
+        });
+    }
+});
+
+describe('the clock of the engine is set while a row is on air', () => {
+    for (const clockMs of [-3_600_000, -5000, -200, 200, 5000]) for (const taken of ['a', 'b', 'd'] as const) {
+        it(`by ${clockMs} ms: a take of ${taken}, and the next cut of the engine`, async () => {
+            await onAir('a');
+            engine.clockMs = clockMs;
+            engine.clipMs = (id) => (id === taken ? 8_000 : 60_000);
+            take(taken);
+            await pass(3000);
+            expect(now(), engine.log.join(', ')).toMatchObject(right(taken));
+            expect(aether.isCasparPlaying.value).toBe(true);
+            expect(aether.currentCasparDurationMs.value).toBe(60_000);
+            await pass(8000);
+            expect(now(), engine.log.join(', ')).toMatchObject(right(BEHIND[taken]!.split(',')[0]!));
+        });
+        it(`by ${clockMs} ms, and the report of the take is lost: the next cut of the engine counts`, async () => {
+            await onAir('a');
+            engine.clockMs = clockMs;
+            engine.lost = [taken];
+            engine.clipMs = (id) => (id === taken ? 8_000 : 60_000);
+            take(taken);
+            await pass(12_000);
+            expect(now(), engine.log.join(', ')).toMatchObject(right(BEHIND[taken]!.split(',')[0]!));
+        });
+    }
+});
+
+describe('a report of the engine from before the take', () => {
+    for (const taken of ['a', 'b', 'e'] as const) for (const late of [100, 200, 350, 600]) {
+        it(`the cut to b, told ${late} ms late, after a take of ${taken}`, async () => {
+            let isFirst = true;
+            engine.clipMs = (id) => {
+                if (id !== 'a' || !isFirst) return 60_000;
+                isFirst = false;
+                return 5_000;
+            };
+            await onAir('a');
+            engine.eventMs = () => late;
+            const seen: Array<string | null> = [];
+            aether.casparPlayoutService.onAdvance((id) => seen.push(id));
+            while (engine.onAir === 'a') await pass(1);
+            await pass(5);
+            take(taken);
+            await pass(4000);
+            expect(now(), engine.log.join(', ')).toMatchObject(right(taken));
+            expect(new Set(seen)).toEqual(new Set([taken]));
+        });
+    }
+});
+
+/** `TAKES=1500 npx vitest run lastTakeWins` for the long run. */
+const RUNS = Number(process.env.TAKES ?? 60);
+const pick = <T,>(random: () => number, from: readonly T[]) => from[Math.floor(random() * from.length)]!;
+describe('at random', () => {
+    const KEYS = ['a', 'b', 'd', 'f', 'L', 'M', 'N', 'STOP'] as const;
+    for (const part of [0, 1, 2]) it(`${RUNS / 3} runs, part ${part + 1}`, async () => {
+        const wrong: string[] = [];
+        for (let seed = part; seed < RUNS; seed += 3) {
+            const random = seeded(seed * 7919 + 1);
+            engine = new ForkEngine();
+            engine.hasFallback = random() < 0.5;
+            if (seed % 2) {
+                engine.put('a', ['b', 'c']);
+                await open();
+                engine.random = random;
+                void aether.casparPlayoutService.connect();
+                await pass(random() * 300);
+            } else {
+                engine.clipMs = (id) => (id === 'a' ? 4_000 + random() * 200 : 60_000);
+                await connected();
+                take('a');
+                await pass(random() < 0.5 ? 2000 : 3900 + random() * 400);
+                engine.random = random;
+            }
+            engine.clipMs = () => 60_000;
+            engine.startMs = 40 + random() * 120;
+            const isLate = random() < 0.3;
+            if (isLate) engine.eventMs = () => 100 + random() * 500;
+            // Late reports of a clock that is ahead cannot be told from new ones.
+            if (random() < 0.3) engine.clockMs = (isLate ? -1 : random() - 0.5) * 10_000 * random();
+            const keys = Array.from({ length: 1 + Math.floor(random() * 3) }, () => pick(random, KEYS));
+            keys.push(pick(random, KEYS.slice(0, -1)));
+            for (const key of keys) {
+                press(key);
+                await pass(random() < 0.3 ? 0 : random() * 250);
+            }
+            await pass(6000);
+            const want = right(keys.at(-1)!);
+            const is = now() as Record<string, unknown>;
+            const bad = Object.entries(want).filter(([name, value]) => is[name] !== value).map(([name, value]) => `${name} ${is[name]} not ${value}`);
+            if (bad.length) wrong.push(`#${seed} ${keys.join(' ')}: ${bad.join('; ')} | ${engine.log.join(', ')}`);
+            // Nothing of this run may reach the next one.
+            aether.isCasparConnected.value = false;
+            vi.clearAllTimers();
+        }
+        if (process.env.TAKES) process.stdout.write(`\n${wrong.length} wrong of ${RUNS / 3}\n${wrong.slice(0, 5).join('\n')}\n`);
+        expect(wrong.slice(0, 5)).toEqual([]);
+    }, 300_000);
+    // d is not there, N is refused, and somebody uses the Live button.
+    const FAULTY = ['a', 'b', 'd', 'f', 'L', 'M', 'N', 'LIVE', 'BACK', 'STOP'] as const;
+    for (const part of [0, 1, 2]) it(`${RUNS / 3} runs with faults, part ${part + 1}`, async () => {
+        const wrong: string[] = [];
+        for (let seed = part; seed < RUNS; seed += 3) {
+            const random = seeded(seed * 6007 + 11);
+            engine = new ForkEngine();
+            engine.hasFallback = random() < 0.5;
+            await connected();
+            await studio();
+            take('a');
+            await pass(2000);
+            engine.random = random;
+            Object.assign(engine, { missingRow: 'd', refusedLive: 'DECKLINK N', startMs: 40 + random() * 400, liveMs: random() < 0.5 ? 0 : random() * 400 });
+            const keys = Array.from({ length: 2 + Math.floor(random() * 4) }, () => pick(random, FAULTY));
+            for (const key of keys) {
+                if (key === 'LIVE') aether.casparPlayoutService.cutToLive!().catch(() => {});
+                // The way back is there only while the source of the button is up.
+                else if (key === 'BACK') { if (aether.isLiveActive.value) aether.casparPlayoutService.returnFromLive!().catch(() => {}); }
+                else press(key);
+                await pass(random() < 0.3 ? 0 : random() < 0.7 ? random() * 250 : random() * 3000);
+            }
+            await pass(8000);
+            const is = now();
+            const seen = is.live.replace('DECKLINK ', '') || is.clip;
+            const rating = ROWS().find((item) => item.id === seen)?.complianceRating;
+            const bad: unknown[] = [
+                // After a STOP nothing comes by itself.
+                !seen && !keys.includes('STOP') && 'black',
+                seen && keys.at(-1) === 'STOP' && `${seen} after STOP`,
+                rating && is.badge !== rating && `rating ${is.badge} on ${seen}`,
+                !is.live && rating && is.queue !== BEHIND[seen] && `queue ${is.queue} behind ${seen}`,
+                (is.live === 'STUDIO') !== aether.isLiveActive.value && `button ${aether.isLiveActive.value} on ${seen}`,
+            ];
+            // Whatever happened, the next good take is up alone.
+            take('f');
+            await pass(3000);
+            bad.push(...Object.entries(right('f')).filter(([name, value]) => (now() as any)[name] !== value).map(([name]) => `then f: ${name} ${(now() as any)[name]}`));
+            if (aether.isLiveActive.value) bad.push('then f: button');
+            bad.splice(0, bad.length, ...bad.filter(Boolean));
+            if (bad.length) wrong.push(`#${seed} ${keys.join(' ')}: ${bad.join('; ')} | ${engine.log.join(', ')}`);
+            aether.isCasparConnected.value = false;
+            vi.clearAllTimers();
+        }
+        if (process.env.TAKES) process.stdout.write(`\n${wrong.length} faulty wrong of ${RUNS / 3}\n${wrong.slice(0, 6).join('\n')}\n`);
+        expect(wrong.slice(0, 5)).toEqual([]);
+    }, 300_000);
+});
