@@ -6,7 +6,7 @@ import { useRundownStore, type ComplianceRating, type RundownItem, type RundownP
 import { draggingItem } from '../composables/useDragState';
 import { registerRundownDropSurface, beginRundownDrag, indicatorGeometry, activeDragSession, refreshGeometrySnapshot, type DropSurface, type DragSession } from '../composables/useDragSession';
 import { playRow } from '../services/playRow';
-import { currentPlayoutMs, currentTotalPlayoutMs, getActivePlayoutService, isPlayoutPlaying, registerPlayoutAdvanceListener } from '../services/playout';
+import { currentPlayoutMs, currentTotalPlayoutMs, getActivePlayoutService, isOnAirWithoutRow, isPlayoutPlaying, registerPlayoutAdvanceListener } from '../services/playout';
 import LiveEntryDialog from './LiveEntryDialog.vue';
 import PlaylistControls from './PlaylistControls.vue';
 import PlaylistTotals from './PlaylistTotals.vue';
@@ -1449,7 +1449,7 @@ onUnmounted(() => {
           Live block
         </BaseButton>
         <BaseButton
-          v-if="isPlayoutPlaying"
+          v-if="isPlayoutPlaying || isOnAirWithoutRow"
           class="btn-stop rw-header-stop-btn"
           variant="ghost"
           size="sm"
