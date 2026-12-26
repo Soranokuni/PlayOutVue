@@ -14,6 +14,7 @@ mod bank;
 pub mod brand;
 #[cfg(test)]
 mod brand_tests;
+mod clients;
 mod looks;
 mod svg_draws;
 #[cfg(test)]
@@ -29,8 +30,8 @@ pub use assets::Asset;
 pub(crate) use bank::KINDS;
 pub use upload::{Imported, Refusal, StationLogo};
 
-use bank::Bank;
-pub(crate) use bank::now_ms;
+pub(crate) use bank::{now_ms, Bank, BankError, Result as BankResult};
+pub(crate) use clients::{Seen, StillWanted, KINDS as CLIENT_KINDS, MAX_TEXT_CHARS};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -50,7 +51,8 @@ fn bank<R: Runtime>(app: &AppHandle<R>) -> &'static Bank {
     })
 }
 
-async fn run<R: Runtime, T: Send + 'static>(
+/// `work` gets the bank, away from the UI thread.
+pub(crate) async fn run<R: Runtime, T: Send + 'static>(
     app: &AppHandle<R>,
     work: impl FnOnce(&Bank) -> bank::Result<T> + Send + 'static,
 ) -> Result<T, String> {
@@ -91,13 +93,34 @@ fn changed<R: Runtime>(app: &AppHandle<R>, id: Option<&str>) {
     }
 }
 
-async fn change<R: Runtime>(
+pub(crate) async fn change<R: Runtime>(
     app: &AppHandle<R>,
     work: impl FnOnce(&Bank) -> bank::Result<Graphic> + Send + 'static,
 ) -> Result<Graphic, String> {
     let graphic = run(app, work).await?;
     changed(app, Some(&graphic.id));
     Ok(graphic)
+}
+
+/// A picture that came with a request of a program.
+pub(crate) async fn picture_for_client<R: Runtime>(
+    app: &AppHandle<R>,
+    name: String,
+    base64: String,
+    still_wanted: impl Fn() -> BankResult<()> + Send + 'static,
+) -> Result<Imported, String> {
+    run_upload(app, move |bank| bank.picture_from_client(&name, &base64, &still_wanted)).await.map_err(|why| why.detail)
+}
+
+/// The Brand Kit without what only the screen needs.
+pub(crate) async fn brand_for_client<R: Runtime>(app: &AppHandle<R>) -> Result<Value, String> {
+    let brand = run_upload(app, |bank| bank.brand()).await.map_err(|why| why.detail)?;
+    let logos: Vec<Value> = brand
+        .logos
+        .iter()
+        .map(|logo| json!({ "name": logo.name, "medium": logo.medium, "note": logo.note, "background": logo.background, "minPx": logo.min_px, "width": logo.asset.width, "height": logo.asset.height }))
+        .collect();
+    Ok(json!({ "version": brand.version, "colors": brand.data.colors, "fonts": brand.data.fonts, "margins": brand.data.positions, "logos": logos }))
 }
 
 /// Records a look that the Studio saved. Returns at once and has no result: the bank can neither

@@ -189,7 +189,7 @@ impl Server {
         }
         let turn = self.at_once.clone().try_acquire_owned().map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
 
-        let caller = Caller { may: pass.may, client: client_name(request.headers()), _turn: Arc::new(turn) };
+        let caller = Caller { may: pass.may, client: client_name(request.headers()), ended: CancellationToken::new(), _turn: Arc::new(turn) };
         tokio::select! {
             biased;
             () = pass.is_revoked() => Err(StatusCode::UNAUTHORIZED),
