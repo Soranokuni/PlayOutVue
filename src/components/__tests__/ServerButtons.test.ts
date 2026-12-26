@@ -51,6 +51,11 @@ it('Stop can be pressed for the whole length of a Restart, and Aether does not c
   expect(button('Stop Server').disabled).toBe(false);
   button('Stop Server').click(); await flushPromises();
   expect(engine.stopCasparServer).toHaveBeenCalledWith(false, expect.any(Function));
+  // What it does first is to disconnect.
+  const { disconnect } = getActivePlayoutService();
+  expect(disconnect).not.toHaveBeenCalled();
+  await vi.mocked(engine.stopCasparServer).mock.lastCall![1]!();
+  expect(disconnect).toHaveBeenCalledTimes(1);
   done(); await flushPromises();
   expect(connect).not.toHaveBeenCalled();
   expect(button('Stop Server').disabled).toBe(true);

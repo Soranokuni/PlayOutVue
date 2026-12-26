@@ -142,6 +142,21 @@ describe('casparProcess service', () => {
     expect(isStopping.value).toBe(false);
   });
 
+  it('stops an engine that hangs, although the window cannot disconnect', async () => {
+    vi.useFakeTimers();
+    try {
+      const stop = stopCasparServer(false, () => new Promise(() => {}));
+      await vi.advanceTimersByTimeAsync(2_900);
+      expect(invoke).not.toHaveBeenCalledWith('caspar_process_stop', expect.anything());
+      await vi.advanceTimersByTimeAsync(200);
+      await stop;
+      expect(invoke).toHaveBeenCalledWith('caspar_process_stop', { force: false });
+      expect(isStopping.value).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('restartCasparServer invokes caspar_process_restart and refreshes status', async () => {
     (invoke as any).mockResolvedValue(undefined);
     await restartCasparServer();
