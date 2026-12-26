@@ -4400,8 +4400,14 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
             if (token !== playToken) return;
             if (isForkMode()) {
                 fallbackIsOver();
-                if (isTakeWaiting) await dropTakeUnderLive(token);
-                if (isLiveRatingLost && !await applyComplianceForPlayback(item, token)) return;
+                try {
+                    if (isTakeWaiting) await dropTakeUnderLive(token);
+                    if (isLiveRatingLost) await applyComplianceForPlayback(item, token);
+                } catch (error) {
+                    // The source is up: the row is on air, and its time runs.
+                    forkFault(`The rating of the live row ${describeForkItem(item)} could not be drawn: ${String((error as any)?.message || error)}`, 'error');
+                }
+                if (token !== playToken) return;
             }
             isCasparPlaying.value = true;
             consecutiveSkips = 0;

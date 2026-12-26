@@ -389,6 +389,35 @@ describe('a live source that is refused after a clip, with a fallback', () => {
         engine.tell = (event) => { if (event.tag === 'fallback') setTimeout(() => report(event), 100); else report(event); };
         expect(await watch(4400), engine.log.join(', ')).toBeLessThanOrEqual(150);
     });
+    for (const by of ['itself', 'a take']) it(`up by ${by}, and its rating cannot be drawn: it stays on air for its time, and the operator is told`, async () => {
+        engine.refusedLive = '';
+        const items = rows(live('M', '12'), row('f', '18'));
+        await playFirst(items);
+        const { frontendFaults } = await import('../../lib/frontendFaults');
+        const service = aether.casparPlayoutService;
+        const draw = service.applyComplianceForItem!.bind(service);
+        const drawing = vi.spyOn(service, 'applyComplianceForItem').mockImplementation(async (item: any) => {
+            if (engine.live && item.id === 'L') throw new Error('no answer');
+            return draw(item);
+        });
+        if (by === 'a take') {
+            // f still waits for its first frame when the source goes up, so the rating is drawn again.
+            engine.stuckRow = 'f';
+            service.play(items, 3).catch(() => {});
+            await pass(200);
+            service.play(items, 1).catch(() => {});
+        }
+        await pass(4000);
+        drawing.mockRestore();
+        expect(now(), engine.log.join(', ')).toMatchObject({ live: 'DECKLINK L', row: 'L' });
+        expect(aether.currentCasparDurationMs.value).toBe(600_000);
+        expect(frontendFaults.value.map((fault) => fault.message).join()).toContain('The rating of the live row');
+        await pass(300_000);
+        expect(now(), engine.log.join(', ')).toMatchObject({ live: 'DECKLINK L', row: 'L' });
+        // Its ten minutes end, and the next row follows.
+        await pass(302_000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('M'));
+    });
     it('the last row, and it opens slowly: the rundown is not over', async () => {
         engine.refusedLive = '';
         engine.liveMs = 1000;
