@@ -839,8 +839,8 @@ describe('the last frame of a row that ended stays up, and a take over it fails:
     });
 });
 
-it('the way back does not go back to a row from before two live rows', async () => {
-    Object.assign(engine, { hasFallback: true, missingRow: 'g' });
+for (const holdsLastFrame of [false, true]) it(`the way back does not go back to a row from before two live rows, ${holdsLastFrame ? 'last frame held' : 'fallback'}`, async () => {
+    Object.assign(engine, { hasFallback: !holdsLastFrame, holdsLastFrame, missingRow: 'g' });
     engine.clipMs = (row) => (row === 'e' ? 4000 : 60_000);
     await onAir('e');
     await studio();
@@ -853,7 +853,26 @@ it('the way back does not go back to a row from before two live rows', async () 
     await pass(3000);
     void aether.casparPlayoutService.returnFromLive!();
     await pass(4000);
-    expect([engine.onAir, engine.live], engine.log.join(', ')).toEqual(['fallback', '']);
+    expect([engine.onAir, engine.live], engine.log.join(', ')).toEqual([holdsLastFrame ? 'e' : 'fallback', '']);
+});
+
+it('a row that was picked up again after lost answers goes on at its end, also when the engine does not answer then', async () => {
+    Object.assign(engine, { holdsLastFrame: true });
+    engine.clipMs = (row) => (row === 'c' ? 8000 : 60_000);
+    await onAir('c');
+    await edit((rows) => rows.map((item) => (item.id === 'd' ? { ...item, ingestorStatus: 'processing' } : item)));
+    await pass(300);
+    engine.losesInfo = () => true;
+    take('d');
+    await pass(2000);
+    engine.losesInfo = () => false;
+    aether.isCasparConnected.value = false;
+    void aether.casparPlayoutService.connect();
+    await pass(3000);
+    expect(now(), engine.log.join(', ')).toMatchObject({ clip: 'c' });
+    engine.losesInfo = () => true;
+    await pass(8000);
+    expect(engine.live, engine.log.join(', ')).toBe('DECKLINK L');
 });
 
 for (const isThere of [true, false]) for (const gap of [20, 100, 200, 300]) {
@@ -861,7 +880,8 @@ for (const isThere of [true, false]) for (const gap of [20, 100, 200, 300]) {
         engine.missingRow = isThere ? '' : 'd';
         engine.clipMs = (id) => (id === 'b' ? 6000 : 60_000);
         await onAir('a');
-        edited = ROWS().map((item) => (item.id === 'd' && isThere ? { ...item, ingestorStatus: 'processing' } : item));
+        await edit((rows) => rows.map((item) => (item.id === 'd' && isThere ? { ...item, ingestorStatus: 'processing' } : item)));
+        await pass(300);
         take('d');
         await pass(gap);
         take('b');

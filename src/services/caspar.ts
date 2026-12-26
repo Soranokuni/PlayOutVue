@@ -1241,8 +1241,8 @@ async function followEngine(ended?: EngineEvent, before = forkForegroundTag): Pr
         return true;
     };
     if (isFollowed) {
-        // It ended with nothing behind it, and its last frame stays up.
-        if (!lastClip?.ended || lastClip.tag !== forkForegroundTag) return;
+        // It ended with nothing behind it, and its last frame stays up. On the way back it may be from before other live rows.
+        if (!lastClip?.ended || lastClip.tag !== forkForegroundTag || before === '') return;
         ended = lastClip.ended;
         if (!isUnderLive()) await goOnAfter(ended);
         return;
@@ -1772,7 +1772,9 @@ function onForkEnded(event: EngineEvent) {
     const rowId = tagBase(tag);
     if (tag === lastClip?.tag) {
         lastClip.ended = event;
-        if (waitsForEnd === playToken && !isTakeOnItsWay()) {
+        // A row that was picked up again meanwhile ends like any other.
+        const isOwned = tag === forkForegroundTag && rowId === currentKey;
+        if (waitsForEnd === playToken && !isTakeOnItsWay() && !isOwned) {
             if (liveLayer.last() || liveOnItsWay === liveOrders) waitsForWayBack = { token: playToken, before: tag, ended: event };
             // The engine may have gone on by itself, with a row that waited there.
             else followEngine(event).catch((error) => console.error('[CasparCG] advance after a clip that is not in the rundown failed', error));
@@ -5542,7 +5544,7 @@ export const casparPlayoutService: PlayoutService = {
         else if (!isLiveActive.value || !await bringLiveRowBack()) {
             await liveLayer.clear();
             // A take over it failed, and nothing of the rundown was left under it.
-            if (order === liveOrders && waitsForWayBack?.token === playToken) await followEngine(waitsForWayBack.ended, waitsForWayBack.before ?? (lastClip?.ended && !queueContainsKey(queuedItems, tagBase(lastClip.tag)) ? lastClip.tag : null));
+            if (order === liveOrders && waitsForWayBack?.token === playToken) await followEngine(waitsForWayBack.ended, waitsForWayBack.before ?? (lastClip?.ended && !queueContainsKey(queuedItems, tagBase(lastClip.tag)) ? lastClip.tag : ''));
         }
     },
 
