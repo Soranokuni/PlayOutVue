@@ -42,6 +42,7 @@ let isEngineAway = false;
 let nextFailure: unknown = '';
 let isStuck = false;
 let airDelay = 0;
+let takeDelay = 0;
 /** Every command that the page sent, for a look at what a click does. */
 export const calls: string[] = [];
 
@@ -108,7 +109,8 @@ const commands: Record<string, (args: any) => unknown> = {
     if (airDelay) await new Promise((resolve) => setTimeout(resolve, airDelay));
     return [...onAir];
   },
-  graphics_take: ({ id, version, requestedBy }) => {
+  graphics_take: async ({ id, version, requestedBy }) => {
+    if (takeDelay) await new Promise((resolve) => setTimeout(resolve, takeDelay));
     order();
     const found = bank.find((graphic) => graphic.id === id);
     const layer = found && graphicLayerOf(found.kind);
@@ -162,6 +164,7 @@ export function start() {
   nextFailure = '';
   isStuck = false;
   airDelay = 0;
+  takeDelay = 0;
   isBankBroken = false;
   ROWS.forEach((row, i) => add(row, i < 4 ? ((i + 1) as 1 | 2 | 3 | 4) : null));
   const page = window as any;
@@ -205,6 +208,13 @@ export function stick() {
 export function delayAir(ms = 1500) {
   airDelay = ms;
 }
+
+/** The answer to a take comes this much later. */
+export function delayTakes(ms = 1500) {
+  takeDelay = ms;
+}
+
+export const onAirNow = () => [...onAir];
 
 /** The bank cannot be read, or can again. */
 export function bankReadable(isReadable: boolean) {

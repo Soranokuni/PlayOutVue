@@ -1,7 +1,7 @@
-import { comesOnLayer, graphicsOnAir, lowerAllGraphics, lowerGraphic, takeGraphic, type TakenGraphic } from '../services/graphicsAir';
-import { isSamePlace, nameOnScreen, type AirGraphic, type GraphicLayer } from '../lib/graphicsAir';
+import { graphicsOnAir, lowerAllGraphics, lowerGraphic, takeGraphic, waitingGraphic, type TakenGraphic } from '../services/graphicsAir';
+import { isSamePlace, nameOnScreen, type AirGraphic } from '../lib/graphicsAir';
 import { rawErrorText } from '../lib/describeError';
-import { showToast, type ToastOptions, type ToastTone } from '../lib/toasts';
+import { dismissToast, showToast, type ToastOptions, type ToastTone } from '../lib/toasts';
 import { t, tn } from '../i18n';
 import { focusGraphicsButton } from './graphicsBarControl';
 
@@ -10,8 +10,9 @@ import { focusGraphicsButton } from './graphicsBarControl';
  * happen. They never reject. What is on air is known only from Rust, never from here.
  */
 const UNDO_MS = 9000;
-/** Until then the next check has put it on air, if the engine answers. */
-const COMES_MS = 30_000;
+type Named = Pick<AirGraphic, 'id' | 'name'>;
+/** By then the next check has put it on air, if the engine answers. */
+const WAITS_MS = 45_000;
 
 /** One message about a graphic at a time: the next one takes its place, and its undo goes too. */
 export const sayAboutGraphic = (message: string, tone: ToastTone, options: Omit<ToastOptions, 'subject'> = {}) =>
@@ -21,12 +22,40 @@ const failed = (message: string, error: unknown, hint?: string) => {
   sayAboutGraphic(message, 'error', { detail: rawErrorText(error), hint });
 };
 
+/** A take that failed. What waits to go on air comes first: that will be seen. */
+const notTaken = (message: string, error: unknown, hint: string, onAir: Named[], id?: string) => {
+  const waiting = waitingGraphic(error);
+  if (!waiting) {
+    failed(message, error, hint);
+    return;
+  }
+  const shown = nameOnScreen(waiting, onAir);
+  waitingToast = sayAboutGraphic(waiting.id === id ? t('air.notYet', { name: shown }) : message, 'warning', {
+    detail: waiting.id === id ? t('air.notYetDetail') : t('air.otherComes', { name: shown }),
+    hint: [hint, rawErrorText(error)].filter(Boolean).join('\n'),
+    timeoutMs: WAITS_MS,
+    action: { label: t('air.notYetCancel'), run: () => void emptyPlace(waiting, shown) },
+  });
+};
+let waitingToast = 0;
+
+/** The one that waits, and what is in its place now. */
+async function emptyPlace(waiting: AirGraphic, shown: string): Promise<void> {
+  try {
+    await lowerGraphic(waiting.layer);
+    for (const up of await graphicsOnAir()) if (isSamePlace(up.layer, waiting.layer)) await lowerGraphic(up.layer);
+    sayAboutGraphic(t('air.lowered', { name: shown }), 'info', { detail: t('air.loweredDetail'), hint: waiting.name });
+  } catch (error) {
+    failed(t('air.notLowered', { name: shown }), error, waiting.name);
+  }
+}
+
 /** An undo that would touch what somebody else put there since then does nothing. */
 const undo = (run: () => Promise<boolean>) => async () => {
   try {
     if (!(await run())) sayAboutGraphic(t('air.undoFailed'), 'info', { detail: t('air.undoTooLate') });
   } catch (error) {
-    failed(t('air.undoFailed'), error);
+    notTaken(t('air.undoFailed'), error, '', []);
   }
 };
 
@@ -71,10 +100,10 @@ const undoLower = (lowered: AirGraphic[]) =>
     return free.length === wanted.length;
   });
 
-type Named = Pick<AirGraphic, 'id' | 'name'>;
-
 /** `onAir` is what the operator sees on air, to tell apart names that begin the same. */
 export async function takeToAir(id: string, version: number, name: string, onAir: Named[]): Promise<void> {
+  // Its button would take off the one that is on its way now.
+  dismissToast(waitingToast);
   try {
     const { graphic, replaced, stillUp } = await takeGraphic(id, version);
     const others = [graphic, ...replaced, ...onAir, ...(stillUp?.graphic ? [stillUp.graphic] : [])];
@@ -93,27 +122,7 @@ export async function takeToAir(id: string, version: number, name: string, onAir
       action: { label: t('common.undo'), run: undoTake(graphic, replaced), pointerOnly: replaced.length > 0 },
     });
   } catch (error) {
-    const shown = nameOnScreen({ id, name }, onAir);
-    const layer = comesOnLayer(error);
-    if (layer === null) {
-      failed(t('air.notTaken', { name: shown }), error, name);
-      return;
-    }
-    sayAboutGraphic(t('air.notYet', { name: shown }), 'warning', {
-      detail: t('air.notYetDetail'),
-      hint: [name, rawErrorText(error)].join('\n'),
-      timeoutMs: COMES_MS,
-      action: { label: t('air.notYetCancel'), run: () => void cancelTake(layer, shown, name) },
-    });
-  }
-}
-
-async function cancelTake(layer: GraphicLayer, shown: string, name: string): Promise<void> {
-  try {
-    await lowerGraphic(layer);
-    sayAboutGraphic(t('air.lowered', { name: shown }), 'info', { detail: t('air.loweredDetail'), hint: name });
-  } catch (error) {
-    failed(t('air.notLowered', { name: shown }), error, name);
+    notTaken(t('air.notTaken', { name: nameOnScreen({ id, name }, onAir) }), error, name, onAir, id);
   }
 }
 

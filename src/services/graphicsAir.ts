@@ -15,9 +15,12 @@ export interface TakenGraphic {
   stillUp: { layer: GraphicLayer; graphic: AirGraphic | null } | null;
 }
 
-/** The answer to a take was lost, and the next check puts it on this layer. Lowering the layer cancels that. */
-export const comesOnLayer = (error: unknown): GraphicLayer | null =>
-  (error as { comesOn?: GraphicLayer | null } | null)?.comesOn ?? null;
+/**
+ * After a take that failed: the answer to the take of this one was lost, now or before, and the next check puts
+ * it on air. Lowering its layer cancels that.
+ */
+export const waitingGraphic = (error: unknown): AirGraphic | null =>
+  (error as { waiting?: AirGraphic | null } | null)?.waiting ?? null;
 
 /** Without a `version`, the current one. */
 export const takeGraphic = (id: string, version: number | null = null, requestedBy = 'operator') =>

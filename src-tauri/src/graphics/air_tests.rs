@@ -1400,7 +1400,7 @@ async fn one_that_is_too_old_does_not_take_the_place_of_the_other() {
     }
 }
 
-/// The operator hears that it comes by itself only when it does.
+/// The operator hears that it comes by itself when it does, and only then.
 #[tokio::test]
 async fn a_take_with_a_lost_reply_says_whether_it_still_comes() {
     for (up, next, comes_on) in [
@@ -1418,8 +1418,8 @@ async fn a_take_with_a_lost_reply_says_whether_it_still_comes() {
             }
             let b = fake.save(next, "b");
             fake.state().lose = Some(("ADD", did_run));
-            let not = air.take(&fake, b, None, "operator").await.unwrap_err();
-            assert_eq!(not.comes_on, comes_on, "{case}");
+            let not = air.take(&fake, b.clone(), None, "operator").await.unwrap_err();
+            assert_eq!(not.waiting.map(|up| (up.id, up.layer)), comes_on.map(|layer| (b, layer)), "{case}");
             air.reconcile(&fake).await;
             tokio::time::sleep(LEFT).await;
             assert_eq!(titles(&air).iter().any(|(_, title)| title == "b"), comes_on.is_some(), "{case}");
@@ -1428,7 +1428,37 @@ async fn a_take_with_a_lost_reply_says_whether_it_still_comes() {
     let (fake, air) = (Fake::new(), Air::default());
     take(&air, &fake, &fake.save("lower_third", "a")).await.unwrap();
     fake.state().refuse = Some(("ADD", 501));
-    assert_eq!(air.take(&fake, fake.save("breaking", "b"), None, "operator").await.unwrap_err().comes_on, None);
+    assert_eq!(air.take(&fake, fake.save("breaking", "b"), None, "operator").await.unwrap_err().waiting, None);
+}
+
+/// It is pressed again, or another one is, and that fails too: the one that the operator hears of
+/// is the one that comes.
+#[tokio::test]
+async fn a_take_that_fails_says_what_waits_from_before() {
+    for (first, second) in [("lower_third", "next_up"), ("lower_third", "breaking"), ("breaking", "lower_third")] {
+        for (again, refused) in [("b", false), ("b", true), ("c", false), ("c", true)] {
+            let case = format!("{first}, {second}, then {again}, refused {refused}");
+            let (fake, air) = (Fake::new(), Air::default());
+            take(&air, &fake, &fake.save(first, "a")).await.unwrap();
+            let b = fake.save(second, "b");
+            fake.state().lose = Some(("ADD", false));
+            take(&air, &fake, &b).await.unwrap_err();
+            let next = if again == "b" { b.clone() } else { fake.save(first, "c") };
+            if refused {
+                fake.state().refuse = Some(("", 501));
+            } else {
+                fake.state().is_away = true;
+            }
+            let not = air.take(&fake, next, None, "operator").await.unwrap_err();
+            let said = not.waiting.expect(&case);
+            assert!(again == "c" || said.id == b, "{case}");
+            fake.state().refuse = None;
+            fake.state().is_away = false;
+            air.reconcile(&fake).await;
+            tokio::time::sleep(LEFT).await;
+            assert_eq!(titles(&air), [(said.layer, said.title.clone())], "{case}");
+        }
+    }
 }
 
 /// Nobody knows which of the two is up: both ways down take it off, and it does not come back.

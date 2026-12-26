@@ -97,13 +97,14 @@ pub struct Taken {
 #[serde(rename_all = "camelCase")]
 pub struct NotTaken {
     pub message: String,
-    /// Its reply was lost, and the next check puts it on this layer. A down cancels that.
-    pub comes_on: Option<u16>,
+    /// The reply to the take of this one was lost, now or before, and the next check puts it in the
+    /// place that was asked for. A down cancels that.
+    pub waiting: Option<Box<AirGraphic>>,
 }
 
 impl From<String> for NotTaken {
     fn from(message: String) -> Self {
-        Self { message, comes_on: None }
+        Self { message, waiting: None }
     }
 }
 
@@ -215,6 +216,17 @@ impl Air {
         LAYERS.iter().position(|l| *l == layer).map(|i| self.0.slots.lock()[i].clone()).unwrap_or_default()
     }
 
+    /// What the next check will put into the place of this layer, although no screen shows it now.
+    fn waiting(&self, layer: u16) -> Option<AirGraphic> {
+        std::iter::once(layer)
+            .chain(other_of_place(layer))
+            .map(|layer| self.slot(layer))
+            .filter(|slot| slot.doubt && !slot.confirmed && !slot.leaving)
+            .filter_map(|slot| slot.up)
+            .map(|up| up.graphic)
+            .max_by_key(|up| up.since)
+    }
+
     /// Only with the turn.
     fn set<S: Station>(&self, station: &S, layer: u16, slot: Slot) {
         let Some(i) = LAYERS.iter().position(|l| *l == layer) else { return };
@@ -316,12 +328,10 @@ impl Air {
             },
         };
         if let Err(failure) = sent {
-            let mut comes_on = None;
             if matches!(failure, Failure::Lost(_)) {
                 // In the place of another one: the engine may have either. The one that was asked for
                 // last is put there by the next check, and not the one that it was to replace.
                 let next = if beside.is_some() || (!is_same && slot.up.is_some()) {
-                    comes_on = Some(layer);
                     Slot {
                         up: Some(Shown { graphic, data, seen_at: station.now() }),
                         confirmed: false,
@@ -335,7 +345,7 @@ impl Air {
                 };
                 self.set(station, layer, next);
             }
-            return Err(NotTaken { message: failure.why(), comes_on });
+            return Err(NotTaken { message: failure.why(), waiting: self.waiting(layer).map(Box::new) });
         }
 
         self.set(station, layer, Slot {

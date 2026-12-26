@@ -359,21 +359,54 @@ describe('the graphics bar', () => {
       expect(toasts.value.at(-1)).toMatchObject({ tone: 'error', message: 'Δεν βγήκε στον αέρα: Πρωινή παρέα', hint: 'Πρωινή παρέα · σήμα', detail: 'CasparCG did not find the graphics page.' });
     });
 
+    const lost = (n: number) => ({ message: 'CasparCG did not answer: timeout', waiting: { id: card(n).attributes('data-graphic-id'), name: 'Πρωινή παρέα · σήμα', layer: 36, version: 1, since: 1, kind: 'lower_third', title: 'x' } });
+
     it('a take whose answer was lost says that it still comes, and can be cancelled from there', async () => {
       await open();
-      mock.fail({ message: 'CasparCG did not answer: timeout', comesOn: 36 });
+      mock.fail(lost(1));
       await take(1);
       expect(state(1)).toBe('');
       const toast = toasts.value.at(-1)!;
       expect(toast).toMatchObject({ tone: 'warning', message: 'Δεν βγήκε ακόμα: Πρωινή παρέα', action: { label: 'Κάτω' } });
-      expect(toast.detail).toContain('θα βγει στον επόμενο έλεγχο');
+      expect(toast.detail).toContain('Θα βγει στον επόμενο έλεγχο');
       expect(toast.detail).toContain('Το «Κάτω» το ακυρώνει');
       expect(toast.hint).toContain('timeout');
       mock.calls.length = 0;
       runToastAction(toast.id);
       await wait();
-      expect(mock.calls).toEqual(['graphics_down']);
+      expect(orders()).toEqual(['graphics_down']);
       expect(toasts.value.at(-1)).toMatchObject({ tone: 'info', message: 'Κατέβηκε: Πρωινή παρέα' });
+    });
+
+    it('cancelling it empties its place: also what it was to replace on the other layer', async () => {
+      await open();
+      await take(2);
+      expect(mock.onAirNow()[0]!.layer).toBe(36);
+      const failure = lost(4);
+      failure.waiting.layer = 37;
+      mock.fail(failure);
+      await take(4);
+      runToastAction(toasts.value.at(-1)!.id);
+      await wait();
+      expect(mock.onAirNow()).toEqual([]);
+    });
+
+    it('another take that fails meanwhile does not hide the one that waits', async () => {
+      await open();
+      mock.fail(lost(2));
+      await take(1);
+      expect(toasts.value.at(-1)).toMatchObject({ tone: 'warning', message: 'Δεν βγήκε στον αέρα: Πρωινή παρέα', action: { label: 'Κάτω' } });
+      expect(toasts.value.at(-1)!.detail).toContain('περιμένει ακόμα');
+    });
+
+    it('a new take puts the button of the one that waited away at once', async () => {
+      await open();
+      mock.fail(lost(1));
+      await take(1);
+      expect(toasts.value).toHaveLength(1);
+      mock.delayTakes();
+      await take(2);
+      expect(toasts.value.filter((toast) => toast.action)).toEqual([]);
     });
 
     it('a down that failed says why, and what is still up still says so', async () => {
