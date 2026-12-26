@@ -17,7 +17,7 @@ export interface TakenGraphic {
 
 /**
  * After a take that failed: the answer to the take of this one was lost, now or before, and the next check puts
- * it on air. Lowering its layer cancels that.
+ * it on air, unless it is cancelled.
  */
 export const waitingGraphic = (error: unknown): AirGraphic | null =>
   (error as { waiting?: AirGraphic | null } | null)?.waiting ?? null;
@@ -28,6 +28,9 @@ export const takeGraphic = (id: string, version: number | null = null, requested
 
 /** Returns what came down, if there was anything. */
 export const lowerGraphic = (layer: GraphicLayer) => invoke<AirGraphic | null>('graphics_down', { layer });
+
+/** Empties the place of a `waitingGraphic`. False when something else has its place by now. */
+export const cancelGraphic = ({ id, since }: AirGraphic) => invoke<boolean>('graphics_cancel', { id, since });
 
 /** The logo, the badge and the crawl stay. */
 export const lowerAllGraphics = () => invoke<AirGraphic[]>('graphics_all_down');

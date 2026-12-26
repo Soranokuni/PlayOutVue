@@ -401,6 +401,7 @@ pub fn run() {
             graphics::air::graphics_take,
             graphics::air::graphics_down,
             graphics::air::graphics_all_down,
+            graphics::air::graphics_cancel,
             graphics::air::graphics_on_air,
             graphics::air::graphics_reconcile,
             graphics::air::graphics_seen,

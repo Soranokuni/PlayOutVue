@@ -1431,6 +1431,53 @@ async fn a_take_with_a_lost_reply_says_whether_it_still_comes() {
     assert_eq!(air.take(&fake, fake.save("breaking", "b"), None, "operator").await.unwrap_err().waiting, None);
 }
 
+/// Down on the message empties the place of the one that waits. Whatever was taken after it stays.
+#[tokio::test]
+async fn only_the_one_that_waits_is_cancelled() {
+    for (first, second) in [("lower_third", "next_up"), ("lower_third", "breaking"), ("breaking", "lower_third")] {
+        for did_run in [false, true] {
+            for newer in [None, Some("lower_third"), Some("breaking"), Some("overlay")] {
+                let case = format!("{first}, {second}, ran {did_run}, then {newer:?}");
+                let (fake, air) = (Fake::new(), Air::default());
+                take(&air, &fake, &fake.save(first, "a")).await.unwrap();
+                let b = fake.save(second, "b");
+                fake.state().lose = Some(("ADD", did_run));
+                let waiting = take_error(&air, &fake, &b).await.waiting.unwrap();
+                if let Some(newer) = newer {
+                    take(&air, &fake, &fake.save(newer, "c")).await.unwrap();
+                }
+                let is_there = newer.is_none() || newer == Some("overlay");
+                assert_eq!(air.cancel(&fake, &b, waiting.since).await, Ok(is_there), "{case}");
+                air.reconcile(&fake).await;
+                tokio::time::sleep(LEFT).await;
+                let left: Vec<_> = titles(&air).into_iter().map(|(_, title)| title).collect();
+                assert_eq!(left, newer.map(|_| "c").into_iter().collect::<Vec<_>>(), "{case}");
+                assert_eq!(fake.state().layers.range(36..).count(), left.len(), "{case}");
+            }
+        }
+    }
+}
+
+/// With the engine away the cancel fails, and still it does not come.
+#[tokio::test]
+async fn a_cancel_without_an_answer_holds() {
+    let (fake, air) = (Fake::new(), Air::default());
+    take(&air, &fake, &fake.save("lower_third", "a")).await.unwrap();
+    let b = fake.save("breaking", "b");
+    fake.state().lose = Some(("ADD", false));
+    let waiting = take_error(&air, &fake, &b).await.waiting.unwrap();
+    fake.state().is_away = true;
+    air.cancel(&fake, &b, waiting.since).await.unwrap_err();
+    fake.state().is_away = false;
+    air.reconcile(&fake).await;
+    tokio::time::sleep(LEFT).await;
+    assert_eq!(titles(&air), []);
+}
+
+async fn take_error(air: &Air, fake: &Fake, id: &str) -> super::air::NotTaken {
+    air.take(fake, id.to_owned(), None, "operator").await.unwrap_err()
+}
+
 /// It is pressed again, or another one is, and that fails too: the one that the operator hears of
 /// is the one that comes.
 #[tokio::test]

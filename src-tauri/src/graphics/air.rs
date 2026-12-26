@@ -390,6 +390,24 @@ impl Air {
         self.lower(station, layer, false, "operator").await
     }
 
+    /// The one that waits after a take without a reply (`NotTaken::waiting`) does not come any more,
+    /// and its place is empty: also of the one it was to replace. False when it is not there any
+    /// more. What was taken after it stays.
+    pub async fn cancel<S: Station>(&self, station: &S, id: &str, since: i64) -> Result<bool, String> {
+        let _turn = self.0.turn.lock().await;
+        let since_of = |layer| self.slot(layer).up.map(|up| (up.graphic.id, up.graphic.since));
+        let Some(layer) = LAYERS.into_iter().find(|layer| since_of(*layer).is_some_and(|up| up.0 == id && up.1 == since)) else {
+            return Ok(false);
+        };
+        let first = self.lower(station, layer, false, "operator").await;
+        let older = other_of_place(layer).filter(|other| since_of(*other).is_none_or(|up| up.1 < since));
+        let second = match older {
+            Some(other) => self.lower(station, other, false, "operator").await,
+            None => Ok(None),
+        };
+        first.and(second).map(|_| true)
+    }
+
     /// Every layer is tried, also after one that fails. With `is_stop` nothing comes back later,
     /// even if the engine is away now: the operator pressed STOP.
     pub async fn all_down<S: Station>(&self, station: &S, is_stop: bool) -> Result<Vec<AirGraphic>, String> {
@@ -759,6 +777,11 @@ pub async fn graphics_down<R: Runtime>(app: AppHandle<R>, layer: u16) -> Result<
 }
 
 /// `stop`: the operator pressed STOP (`Air::all_down`).
+#[tauri::command]
+pub async fn graphics_cancel<R: Runtime>(app: AppHandle<R>, id: String, since: i64) -> Result<bool, String> {
+    air(&app).cancel(&app, &id, since).await
+}
+
 #[tauri::command]
 pub async fn graphics_all_down<R: Runtime>(app: AppHandle<R>, stop: Option<bool>) -> Result<Vec<AirGraphic>, String> {
     air(&app).all_down(&app, stop.unwrap_or(false)).await

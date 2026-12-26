@@ -43,6 +43,7 @@ let nextFailure: unknown = '';
 let isStuck = false;
 let airDelay = 0;
 let takeDelay = 0;
+let isTooLate = false;
 /** Every command that the page sent, for a look at what a click does. */
 export const calls: string[] = [];
 
@@ -141,6 +142,10 @@ const commands: Record<string, (args: any) => unknown> = {
     heard();
     return lowered;
   },
+  graphics_cancel: () => {
+    order();
+    return !isTooLate;
+  },
   graphics_all_down: () => {
     order();
     const lowered = onAir;
@@ -165,6 +170,7 @@ export function start() {
   isStuck = false;
   airDelay = 0;
   takeDelay = 0;
+  isTooLate = false;
   isBankBroken = false;
   ROWS.forEach((row, i) => add(row, i < 4 ? ((i + 1) as 1 | 2 | 3 | 4) : null));
   const page = window as any;
@@ -214,7 +220,10 @@ export function delayTakes(ms = 1500) {
   takeDelay = ms;
 }
 
-export const onAirNow = () => [...onAir];
+/** Something else has the place of the graphic that waited. */
+export function takePlaceOfWaiting() {
+  isTooLate = true;
+}
 
 /** The bank cannot be read, or can again. */
 export function bankReadable(isReadable: boolean) {
