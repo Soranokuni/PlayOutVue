@@ -113,6 +113,24 @@ describe('a take next to a live row', () => {
         await pass(10_000);
         expect(now(), engine.log.join(', ')).toMatchObject(right('N'));
     });
+    it('the clip under a live row goes off once the live row is up, and is not touched before', async () => {
+        engine.hasFallback = true;
+        await onAir('a');
+        take('L');
+        await pass(300);
+        expect(now()).toMatchObject({ ...onlyLive('L'), clip: 'a' });
+        await pass(700);
+        expect(now()).toMatchObject({ ...onlyLive('L'), clip: '' });
+    });
+    it('a clip taken right after a live row is not cleared with the one before it', async () => {
+        await onAir('a');
+        take('L');
+        await pass(450);
+        take('d');
+        await pass(3000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('d'));
+        expect(engine.log).not.toContain('CLEAR 1-10');
+    });
 });
 
 describe('a take while the row on air ends', () => {

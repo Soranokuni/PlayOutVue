@@ -845,6 +845,10 @@ const CLOCK_SKEW_MS = 50;
 /** Something is, or may be, on layer 20. It stays so until a take that clears it is on air. */
 let forkLiveOnAir = false;
 let forkLiveTimer: ReturnType<typeof setTimeout> | null = null;
+/** Takes the clip off that still plays under a live row. */
+let forkUnderLiveTimer: ReturnType<typeof setTimeout> | null = null;
+/** An input that was just opened needs a moment for its first picture. */
+const LIVE_OVERLAP_MS = 500;
 let forkRowRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let forkRowRetries = 0;
 let forkSyncRunning = false;
@@ -933,6 +937,8 @@ function forkQueueDepth(): number {
 function clearForkTimers() {
     if (forkLiveTimer) clearTimeout(forkLiveTimer);
     forkLiveTimer = null;
+    if (forkUnderLiveTimer) clearTimeout(forkUnderLiveTimer);
+    forkUnderLiveTimer = null;
     if (forkRowRetryTimer) clearTimeout(forkRowRetryTimer);
     forkRowRetryTimer = null;
 }
@@ -1223,6 +1229,19 @@ async function clearTheWayForLive(isStale: () => boolean): Promise<void> {
 async function untilTakeIsOnAir(isStale: () => boolean): Promise<void> {
     const until = Date.now() + LIVE_WAITS_FOR_TAKE_MS;
     while (forkPendingTakeTag && !isStale() && Date.now() < until) await wait(10);
+}
+
+/**
+ * The live row is up. What played before it goes, with its sound, and so does a fallback that
+ * came up between the two.
+ */
+function clearUnderLive(isStale: () => boolean): void {
+    forkUnderLiveTimer = setTimeout(() => {
+        forkUnderLiveTimer = null;
+        if (isStale()) return;
+        sendRawCommand(`CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.video}`)
+            .catch((error) => console.warn('[CasparCG] The clip under the live row was not cleared', error));
+    }, LIVE_OVERLAP_MS);
 }
 
 /** forkTake with dispatchPlayWithRetry's policy for transient failures. */
@@ -4285,6 +4304,7 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
                 // on its own first frame (ONAIR CLEAR 1-20).
                 fenceForkNaturalCuts();
                 forkForegroundTag = null;
+                clearUnderLive(() => token !== playToken || currentKey !== key);
                 if (durationMs > 0) {
                     forkLiveTimer = setTimeout(() => {
                         forkLiveTimer = null;
