@@ -1209,7 +1209,7 @@ let liveOnItsWay = 0;
  * follow it, and queue behind it again. If that row ended with nothing behind it, or a live source
  * was taken off with nothing under it, take the next.
  */
-async function followEngine(ended?: EngineEvent, before = forkForegroundTag): Promise<void> {
+async function followEngine(ended?: EngineEvent, before = forkForegroundTag, isWayBack = false): Promise<void> {
     if (!isForkMode() || !isCasparConnected.value) return;
     const token = playToken;
     const live = liveLayer.last();
@@ -1228,7 +1228,9 @@ async function followEngine(ended?: EngineEvent, before = forkForegroundTag): Pr
     if (isFallbackTag(forkForegroundTag)) drawFallbackGraphics();
     const isUnderLive = () => {
         if (!liveLayer.last() && liveOnItsWay !== liveOrders) return false;
-        waitsForWayBack = { token, before, ended };
+        // A second take that failed over the fallback: still the row before the first one.
+        if (!ended && isFallbackTag(before) && waitsForWayBack) waitsForWayBack.token = token;
+        else waitsForWayBack = { token, before, ended };
         return true;
     };
     if (isOffAir || isUnderLive()) return;
@@ -1237,12 +1239,15 @@ async function followEngine(ended?: EngineEvent, before = forkForegroundTag): Pr
     if (token !== playToken || isUnderLive()) return;
     // The row before it is gone, and the report of its end is still on its way.
     if (before && !isFallbackTag(before)) ended ??= { seq: 0, kind: 'ended', tag: before, frame: 0, timeMs: 0, reason: 'ended' };
-    if (ended) {
+    const endedRow = ended && tagBase(ended.tag);
+    // It was deleted while the rundown waited: on from the row that failed.
+    const isGone = isWayBack && !!endedRow && !queuedItems.some((it) => queueKey(it) === endedRow);
+    if (ended && !isGone) {
         claimCurrentKey(tagBase(ended.tag));
         onForkEnded(ended);
-    } else if (!isFallbackTag(forkForegroundTag)) {
+    } else if (isGone || !isFallbackTag(forkForegroundTag)) {
         searchToken = token;
-        await advanceNext(false);
+        await advanceNext(isGone, currentKey);
     }
 }
 /** A take that is part of a longer one (`play`) shares its hold. */
@@ -1666,6 +1671,7 @@ function onForkOnAir(event: EngineEvent) {
     }
     forkForegroundTag = tag;
     isOffAir = false;
+    waitsForWayBack = null;
     // A row of ours is on air: the fillers / slate are over.
     fallbackIsOver();
     fallbackHealth.rundownFinished = false;
@@ -3102,6 +3108,7 @@ async function adoptForkOnAir(): Promise<boolean> {
     forkForegroundTag = tag;
     forkPendingTakeTag = null;
     isOffAir = false;
+    waitsForWayBack = null;
     forkClips.set(tag, {
         path,
         seek: null,
@@ -4398,6 +4405,7 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
             }
             if (token !== playToken) return;
             isOffAir = false;
+            waitsForWayBack = null;
             searchToken = null;
             if (isForkMode()) {
                 fallbackIsOver();
@@ -5487,7 +5495,7 @@ export const casparPlayoutService: PlayoutService = {
         else if (!isLiveActive.value || !await bringLiveRowBack()) {
             await liveLayer.clear();
             // A take over it failed, and nothing of the rundown was left under it.
-            if (order === liveOrders && waitsForWayBack?.token === playToken) await followEngine(waitsForWayBack.ended, waitsForWayBack.before);
+            if (order === liveOrders && waitsForWayBack?.token === playToken) await followEngine(waitsForWayBack.ended, waitsForWayBack.before, true);
         }
     },
 

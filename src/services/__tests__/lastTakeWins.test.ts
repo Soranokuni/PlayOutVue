@@ -738,6 +738,81 @@ describe('the way back from the Live button while Aether brings a row back to a 
     });
 });
 
+for (const openMs of [100, 200, 300]) for (const gap of [20, 60, 90]) it(`the source of the Live button is refused after ${openMs} ms, and it was pressed again ${gap} ms after a take that is not there: the rundown waits for the way back`, async () => {
+    engine.missingRow = 'd';
+    engine.clipMs = (row) => (row === 'a' ? 12_000 : 60_000);
+    await onAir('a');
+    await studio();
+    await pass(engine.endsAt - Date.now() - openMs - 150);
+    Object.assign(engine, { refusedLive: 'STUDIO', liveMs: openMs });
+    const isRefused = aether.casparPlayoutService.cutToLive!().then(() => false, () => true);
+    void isRefused.then(() => { engine.refusedLive = ''; });
+    await pass(30);
+    take('d');
+    await pass(gap);
+    void aether.casparPlayoutService.cutToLive!();
+    await pass(8000);
+    expect(await isRefused).toBe(true);
+    expect([engine.live, engine.onAir, aether.isLiveActive.value], engine.log.join(', ')).toEqual(['STUDIO', '', true]);
+    void aether.casparPlayoutService.returnFromLive!();
+    await pass(4000);
+    expect(now(), engine.log.join(', ')).toMatchObject(right('b'));
+});
+
+describe('the way back from the Live button after more than one thing went wrong', () => {
+    /** The clip c ends under the button, 300 ms after a take of d that is not there. */
+    const failed = async (hasFallback: boolean) => {
+        Object.assign(engine, { hasFallback, missingRow: 'd' });
+        engine.clipMs = (row) => (row === 'c' ? 4_000 : 60_000);
+        await onAir('c');
+        await studio();
+        void aether.casparPlayoutService.cutToLive!();
+        await pass(engine.endsAt - Date.now() - 300);
+        take('d');
+        await pass(2000);
+    };
+    const back = async () => {
+        expect([engine.live, aether.isLiveActive.value], engine.log.join(', ')).toEqual(['STUDIO', true]);
+        void aether.casparPlayoutService.returnFromLive!();
+        await pass(4000);
+    };
+    for (const hasFallback of [false, true]) {
+        it(`the row that ended is deleted${hasFallback ? ', with a fallback' : ''}: on from the row that failed`, async () => {
+            await failed(hasFallback);
+            edited = ROWS().filter((row) => row.id !== 'c');
+            await aether.casparPlayoutService.refreshQueue!(edited as any);
+            await back();
+            expect(now(), engine.log.join(', ')).toMatchObject(right('e'));
+        });
+        for (const id of ['a', 'g']) it(`a second take, of ${id}, fails too${hasFallback ? ', with a fallback' : ''}: on from the row that ended`, async () => {
+            await failed(hasFallback);
+            engine.missingRow = id;
+            take(id);
+            await pass(3000);
+            await back();
+            expect(now(), engine.log.join(', ')).toMatchObject(right('L'));
+        });
+    }
+    it('a row was on air in between and stalled: the old one is forgotten', async () => {
+        await failed(true);
+        take('f');
+        await pass(3000);
+        expect(engine.onAir).toBe('f');
+        engine.waiting = [];
+        engine.put('fallback');
+        engine.report('onair', 'fallback', 'stall');
+        await pass(1000);
+        void aether.casparPlayoutService.cutToLive!();
+        await pass(1000);
+        engine.missingRow = 'a';
+        take('a');
+        await pass(3000);
+        await back();
+        expect(aether.__forkTestHooks.state().currentKey, engine.log.join(', ')).not.toBe('L');
+        expect(engine.live, engine.log.join(', ')).toBe('');
+    });
+});
+
 it('a clip whose first frame comes after the Live button was pressed again: the button is as its source', async () => {
     await onAir('a');
     await studio();
