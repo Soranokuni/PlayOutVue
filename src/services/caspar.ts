@@ -1165,6 +1165,7 @@ interface TakeHold {
     /** The row on air ended meanwhile. It counts only if the take does not get there. */
     ended?: EngineEvent;
     hasFailed?: boolean;
+    endsRundown?: boolean;
     /** `liveOrders` as it began. The source of a Live button that was pressed later stays. */
     order: number;
 }
@@ -1216,6 +1217,7 @@ let liveOnItsWay = 0;
  * A take did not get there. The engine still plays the row before it, or went on by itself:
  * follow it, and queue behind it again. If that row ended with nothing behind it, or a live source
  * was taken off with nothing under it, take the next.
+ * `before` is the row it goes on after. '' : back from the Live button, and that row is not known.
  */
 async function followEngine(ended?: EngineEvent, before = forkForegroundTag): Promise<void> {
     if (!isForkMode() || !isCasparConnected.value) return;
@@ -1294,7 +1296,8 @@ async function whileTaking<T>(token: number, take: (hold: TakeHold) => Promise<T
         if (forkTakeInWork === mine) {
             forkTakeInWork = null;
             runHeldSync();
-            if (mine.hasFailed && token === playToken) await followEngine(mine.ended);
+            if (mine.endsRundown && token === playToken) await endRundown();
+            else if (mine.hasFailed && token === playToken) await followEngine(mine.ended);
         }
     }
 }
@@ -1621,9 +1624,12 @@ function onForkFallbackOnAir(event: EngineEvent) {
 }
 
 function drawFallbackGraphics() {
-    isLiveRatingLost = true;
-    casparPlayoutService.applyComplianceForItem?.(idleStationIdItem())?.catch?.((error: any) => {
-        console.warn('[CasparCG] Clearing the graphics for the fallback failed', error);
+    // A live row over it has its own badge. A source whose row is not known, such as the one of the button, has none.
+    const live = liveLayer.last();
+    const row = live?.by === 'row' && live.item ? findLiveItemById(live.item.id) ?? live.item : undefined;
+    if (!row) isLiveRatingLost = true;
+    casparPlayoutService.applyComplianceForItem?.(row ?? idleStationIdItem())?.catch?.((error: any) => {
+        console.warn('[CasparCG] Drawing the graphics for the fallback failed', error);
     });
 }
 
@@ -1831,7 +1837,68 @@ async function forgetMissingPages(reason: string): Promise<void> {
     }));
 }
 
-/** F1: does a natural end of the rundown leave the engine's fallback on air? */
+/**
+ * `rowId` is on air. If it is not in the queue, as after a PLAY of another playlist that failed,
+ * its own playlist is the one on air. False when no playlist has it.
+ */
+function queueRowsAround(rowId: string): boolean {
+    if (queueContainsKey(queuedItems, rowId)) return true;
+    const store = useRundownStore();
+    const playlistId = pickRecoveryPlaylistId(store, relaunchCandidate?.onAir.playlistId, [rowId], '');
+    if (!playlistId) return false;
+    const queue = store.getPlayableItems(playlistId).map((i: any) => ({ ...i })) as PlayoutItem[];
+    if (!queueContainsKey(queue, rowId)) return false;
+    if (store.onAirPlaylistId !== playlistId) store.setPlaylistOnAir(playlistId, -1);
+    queuedItems = queue;
+    return true;
+}
+
+/** Nothing follows the live row that is up: it stays the row on air. */
+async function keepLiveRow(item: PlayoutItem): Promise<void> {
+    const key = queueKey(item);
+    queueRowsAround(key);
+    claimCurrentKey(key);
+    isOffAir = false;
+    isCasparPlaying.value = true;
+    useRundownStore().setOnAirPlayingItemById(key);
+    onAdvanceCallback?.(key);
+    pushCheckpoint('');
+    await casparPlayoutService.applyComplianceForItem?.(findLiveItemById(key) ?? item);
+}
+
+/**
+ * The rundown does not end while something of ours is on air. Every end of it that is not a STOP of
+ * the operator comes here: the last row ended, failed or was deleted. The engine already shows its
+ * fallback or its fillers, and they stay. Without one: `stop`.
+ */
+async function endRundown(): Promise<void> {
+    const token = playToken;
+    let isFallbackLeft = shouldFinishOnFallback();
+    if (isFallbackLeft) {
+        // A take of a row that cannot play: asked again when that take is out of the way.
+        if (isTakeOnItsWay()) {
+            forkTakeInWork!.endsRundown = true;
+            return;
+        }
+        // It does not end while something of ours is on air: a live row, or a clip, whose own end comes here again.
+        const isLive = await isLiveUp();
+        if (token !== playToken) return;
+        const live = isLive ? liveLayer.last() : null;
+        if (live?.by === 'row' && live.item) return keepLiveRow(live.item);
+        if (!isFallbackTag(forkForegroundTag) && await adoptForkOnAir() && !lastClip?.ended) return;
+        // After a clip the fallback is there, or needs a moment to open. If none played since the last STOP, it does not come by itself.
+        if (!isLive && !lastClip && !fallbackHealth.rundownFinished) isFallbackLeft = await probeLayerOccupancy(CASPAR_LAYERS.video) !== 'empty';
+        if (token !== playToken) return;
+    }
+    if (isFallbackLeft) {
+        // The report of the fallback may not draw them: it came before, or a badge was drawn after it.
+        drawFallbackGraphics();
+        await finishRundownOnFallback();
+    } else await casparPlayoutService.stop();
+    onAdvanceCallback?.(null);
+}
+
+/** F1: does the end of the rundown leave the engine's fallback on air? */
 function shouldFinishOnFallback(): boolean {
     const settings = getSettingsSnapshot() as any;
     return isForkMode()
@@ -3121,14 +3188,7 @@ async function adoptForkOnAir(): Promise<boolean> {
 
     const rowId = tagBase(tag);
     const store = useRundownStore();
-    if (!queueContainsKey(queuedItems, rowId)) {
-        const playlistId = pickRecoveryPlaylistId(store, relaunchCandidate?.onAir.playlistId, [rowId], '');
-        if (!playlistId) return false;
-        const queue = store.getPlayableItems(playlistId).map((i: any) => ({ ...i })) as PlayoutItem[];
-        if (!queueContainsKey(queue, rowId)) return false;
-        if (store.onAirPlaylistId !== playlistId) store.onAirPlaylistId = playlistId;
-        queuedItems = queue;
-    }
+    if (!queueRowsAround(rowId)) return false;
     const index = queuedItems.findIndex((it) => queueKey(it) === rowId);
     const item = findLiveItemById(rowId) ?? queuedItems[index]!;
     const hydrated = hydratePlayoutItem(item);
@@ -4383,12 +4443,8 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
             console.warn(`[CasparCG] Skipping item ${item.filename} because it is flagged with error status.`);
             if (index + 1 < queuedItems.length) {
                 await playItemAt(index + 1, token, isManual);
-            } else if (shouldFinishOnFallback()) {
-                await finishRundownOnFallback();
-                onAdvanceCallback?.(null);
             } else {
-                await casparPlayoutService.stop();
-                onAdvanceCallback?.(null);
+                await endRundown();
             }
             return;
         }
@@ -4727,41 +4783,30 @@ async function advanceToNext(token: number, natural: boolean) {
         if (searchToken === token) searchToken = transitionToken;
 
         if (currentKey == null) {
-            await casparPlayoutService.stop();
-            onAdvanceCallback?.(null);
+            await endRundown();
             return;
         }
 
         const currentIndex = queuedItems.findIndex((it) => queueKey(it) === currentKey);
         if (currentIndex === -1) {
             // The current item is no longer in the queue snapshot (queue was
-            // rebuilt or cleared mid-playback). Stop instead of wrapping
+            // rebuilt or cleared mid-playback). End instead of wrapping
             // around to queuedItems[0] — the old behavior preloaded and then
             // played the WRONG first row when the queue context changed.
-            await casparPlayoutService.stop();
-            onAdvanceCallback?.(null);
+            await endRundown();
             return;
         }
         const nextIndex = currentIndex + 1;
 
         if (nextIndex >= queuedItems.length) {
-            // F1: in fork mode the engine already shows its fallback / fillers;
-            // a natural end of the rundown leaves them on air. Stop stays an
-            // explicit CLEAR.
-            if (natural && shouldFinishOnFallback()) {
-                await finishRundownOnFallback();
-            } else {
-                await casparPlayoutService.stop();
-            }
-            onAdvanceCallback?.(null);
+            await endRundown();
             return;
         }
 
         const currentItem = queuedItems[currentIndex];
         const nextItem = queuedItems[nextIndex];
         if (!nextItem) {
-            await casparPlayoutService.stop();
-            onAdvanceCallback?.(null);
+            await endRundown();
             return;
         }
 
@@ -5271,6 +5316,8 @@ export const casparPlayoutService: PlayoutService = {
         claimCurrentKey(startIndex >= 0 && startIndex < items.length
             ? queueKey(items[startIndex]!)
             : null);
+        // Its Skip and Retry are about the take before this one.
+        manualTakeFailure.value = null;
         fenceForkNaturalCuts();
 
         await whileTaking(token, async (hold) => {
@@ -5319,6 +5366,7 @@ export const casparPlayoutService: PlayoutService = {
         const token = ++playToken;
         liveOrders += 1;
         const clears = expectStopClears();
+        const stopped = lastClip;
         isOffAir = true;
         fenceForkNaturalCuts();
         forkPendingTakeTag = null;
@@ -5361,6 +5409,7 @@ export const casparPlayoutService: PlayoutService = {
         }
         try {
             await clears.send();
+            if (lastClip === stopped) lastClip = null;
             // A take that started meanwhile owns everything below, the graphics too.
             if (token !== playToken) return;
             resetForkState();
@@ -5527,7 +5576,8 @@ export const casparPlayoutService: PlayoutService = {
         } catch (error) {
             if (liveOnItsWay === order) liveOnItsWay = 0;
             // Refused, and the row that it took off can come back.
-            if (order === liveOrders && isCasparConnected.value && !liveLayer.last()) await bringLiveRowBack();
+            if (order === liveOrders && isCasparConnected.value && !liveLayer.last() && !await bringLiveRowBack()
+                && isOffAir && fallbackHealth.rundownFinished) drawFallbackGraphics();
             throw error;
         }
         if (order !== liveOrders) return;
@@ -5543,6 +5593,8 @@ export const casparPlayoutService: PlayoutService = {
             await liveLayer.clear();
             // A take over it failed, and nothing of the rundown was left under it.
             if (order === liveOrders && waitsForWayBack?.token === playToken) await followEngine(waitsForWayBack.ended, waitsForWayBack.before ?? (lastClip?.ended && !queueContainsKey(queuedItems, tagBase(lastClip.tag)) ? lastClip.tag : ''));
+            // The rundown ended under the button: nothing else takes the badge of its last row off.
+            else if (order === liveOrders && isOffAir && fallbackHealth.rundownFinished) drawFallbackGraphics();
         }
     },
 

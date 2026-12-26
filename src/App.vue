@@ -32,6 +32,7 @@ import { applyTheme, applyUiScale } from './lib/theme';
 import { appProfile, loadAppProfile, saveAppProfile } from './services/appProfile';
 import { showToast } from './lib/toasts';
 import { SECRET_IDS, secrets, startSecrets } from './services/secrets';
+import { playRow, retryFailedTake, skipFailedTake } from './services/playRow';
 import { activePlayoutCapabilities, activePlayoutLabel, currentPlayoutTime, getActivePlayoutService, isPlayoutConnected, isPlayoutPlaying, isPlayoutLive } from './services/playout';
 import { useSettingsStore } from './stores/settings';
 import type { SettingsSection } from './lib/settingsSearch';
@@ -40,7 +41,7 @@ import { useRundownStore } from './stores/rundown';
 import { useIngestorStatusStore } from './stores/ingestorStatus';
 import { useMediaLibraryStore } from './stores/mediaLibrary';
 import { useOperatorShortcuts, activeModalName, closeCommandPalette, activeInspectorItem, openInspectorModal, closeInspectorModal } from './composables/useOperatorShortcuts';
-import { advanceNext, manualTakeFailure, engineRecovery, dismissEngineRecovery, engineMode } from './services/caspar';
+import { manualTakeFailure, engineRecovery, dismissEngineRecovery, engineMode } from './services/caspar';
 import { APP_VERSION } from './lib/appVersion';
 import { persistenceFault, clearPersistenceFault } from './lib/persistenceStorage';
 import { frontendFaults, dismissFrontendFault } from './lib/frontendFaults';
@@ -625,25 +626,7 @@ const handleConnectionAction = async () => {
   }
 };
 
-const playSelected = async () => {
-  const payload = rundown.buildPlaybackPayload();
-  if (!payload) return;
-
-  const service = getActivePlayoutService();
-  if (isPlayoutPlaying.value && rundown.onAirPlaylistId && rundown.onAirPlaylistId !== payload.playlistId) {
-    await service.stop();
-    rundown.clearOnAirState();
-  }
-
-  rundown.setPlaylistOnAir(payload.playlistId, payload.startVisibleIndex);
-  rundown.selectedItemId = rundown.activeItems[payload.startVisibleIndex]?.id || null;
-  try {
-    await service.play(payload.items as any, payload.startIndex);
-  } catch (error) {
-    rundown.clearOnAirState();
-    throw error;
-  }
-};
+const playSelected = () => playRow();
 
 const stopPlayback = async () => {
   await getActivePlayoutService().stop({ lowerGraphics: true });
@@ -826,15 +809,6 @@ const returnFromLive = async () => {
   }
 };
 
-const retryFailedTake = async () => {
-  manualTakeFailure.value = null;
-  await getActivePlayoutService().take?.();
-};
-
-const skipFailedTake = async () => {
-  manualTakeFailure.value = null;
-  await advanceNext(false);
-};
 const handleInspectorOpenEvent = (event: any) => {
   openInspectorModal(event.detail);
 };
