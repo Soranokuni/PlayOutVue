@@ -856,7 +856,7 @@ for (const holdsLastFrame of [false, true]) it(`the way back does not go back to
     expect([engine.onAir, engine.live], engine.log.join(', ')).toEqual([holdsLastFrame ? 'e' : 'fallback', '']);
 });
 
-it('a row that was picked up again after lost answers goes on at its end, also when the engine does not answer then', async () => {
+it('the engine does not answer when a row ends that was picked up again after a failed take: the rundown waits for the operator', async () => {
     Object.assign(engine, { holdsLastFrame: true });
     engine.clipMs = (row) => (row === 'c' ? 8000 : 60_000);
     await onAir('c');
@@ -872,7 +872,11 @@ it('a row that was picked up again after lost answers goes on at its end, also w
     expect(now(), engine.log.join(', ')).toMatchObject({ clip: 'c' });
     engine.losesInfo = () => true;
     await pass(8000);
-    expect(engine.live, engine.log.join(', ')).toBe('DECKLINK L');
+    expect([engine.onAir, engine.live], engine.log.join(', ')).toEqual(['c', '']);
+    engine.losesInfo = () => false;
+    take('L');
+    await pass(3000);
+    expect(now(), engine.log.join(', ')).toMatchObject(right('L'));
 });
 
 for (const isThere of [true, false]) for (const gap of [20, 100, 200, 300]) {

@@ -1772,11 +1772,9 @@ function onForkEnded(event: EngineEvent) {
     const rowId = tagBase(tag);
     if (tag === lastClip?.tag) {
         lastClip.ended = event;
-        // A row that was picked up again meanwhile ends like any other.
-        const isOwned = tag === forkForegroundTag && rowId === currentKey;
-        if (waitsForEnd === playToken && !isTakeOnItsWay() && !isOwned) {
+        if (waitsForEnd === playToken && !isTakeOnItsWay()) {
             if (liveLayer.last() || liveOnItsWay === liveOrders) waitsForWayBack = { token: playToken, before: tag, ended: event };
-            // The engine may have gone on by itself, with a row that waited there.
+            // The engine may have gone on by itself, with a row that waited there. Without its answer: nothing.
             else followEngine(event).catch((error) => console.error('[CasparCG] advance after a clip that is not in the rundown failed', error));
             return;
         }
