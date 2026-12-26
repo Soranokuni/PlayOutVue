@@ -400,6 +400,69 @@ describe('the Live button as a clip ends and a live row follows', () => {
     });
 });
 
+describe('the rundown ends under the Live button', () => {
+    beforeEach(async () => {
+        engine.clipMs = (id) => (id === 'g' ? 8_000 : 60_000);
+    });
+    /** How long before the end of the last row the button is pressed. */
+    const finish = async (before: number) => {
+        await onAir('g');
+        await studio();
+        await pass(engine.endsAt - Date.now() - before);
+        aether.casparPlayoutService.cutToLive!().catch(() => {});
+        await pass(before + 2000);
+        expect(aether.isCasparPlaying.value).toBe(false);
+        expect(engine.live).toBe('STUDIO');
+        expect(aether.isLiveActive.value).toBe(true);
+    };
+    for (const hasFallback of [false, true]) for (const before of [5000, 600, 100]) for (const next of ['f', 'M', 'back', 'back, then f', 'STOP']) {
+        it(`pressed ${before} ms before the end${hasFallback ? ', with a fallback' : ''}, then ${next}: the source goes`, async () => {
+            engine.hasFallback = hasFallback;
+            await finish(before);
+            if (next.startsWith('back')) {
+                aether.casparPlayoutService.returnFromLive!().catch(() => {});
+                await pass(1000);
+                expect(engine.live, engine.log.join(', ')).toBe('');
+                expect(aether.isLiveActive.value).toBe(false);
+                if (next === 'back') return;
+            }
+            press(next.replace('back, then ', ''));
+            await pass(3000);
+            expect(aether.isLiveActive.value).toBe(false);
+            if (next === 'STOP') expect(engine.live, engine.log.join(', ')).toBe('');
+            else expect(now(), engine.log.join(', ')).toMatchObject(right(next === 'M' ? 'M' : 'f'));
+        });
+    }
+    it('and the engine starts again before Aether loses the connection: the button is dark', async () => {
+        await finish(5000);
+        engine.crash();
+        engine.isDown = false;
+        aether.__forkTestHooks.engineInstanceChanged('test');
+        await pass(3000);
+        expect(aether.isLiveActive.value).toBe(false);
+        take('f');
+        await pass(3000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('f'));
+    });
+    for (const isNew of [true, false]) it(`and Aether connects again${isNew ? ' to an engine that started again: the button is dark' : ': the source is still there, and the button lit'}`, async () => {
+        await finish(5000);
+        if (isNew) engine.crash();
+        aether.isCasparConnected.value = false;
+        await pass(500);
+        engine.isDown = false;
+        aether.casparPlayoutService.connect().catch(() => {});
+        await pass(20);
+        // Rust sees that during the handshake.
+        if (isNew) aether.__forkTestHooks.engineInstanceChanged('queue-info-instance');
+        await pass(5000);
+        expect(aether.isLiveActive.value, engine.log.join(', ')).toBe(!isNew);
+        expect(engine.live).toBe(isNew ? '' : 'STUDIO');
+        take('f');
+        await pass(3000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('f'));
+    });
+});
+
 describe('a take that fails right after a STOP', () => {
     beforeEach(() => {
         engine.missingRow = 'd';
@@ -413,6 +476,19 @@ describe('a take that fails right after a STOP', () => {
             await pass(gap);
             take(failed);
             await pass(6000);
+            expect(engine.live + engine.picture, engine.log.join(', ')).toBe('');
+        });
+    }
+    for (const failed of ['d', 'N']) for (const [first, second] of [[300, 300], [300, 900], [900, 300]] as const) {
+        it(`over a live row whose input is still opening, ${failed}, ${first} and ${second} ms: nothing comes by itself`, async () => {
+            await onAir('a');
+            engine.liveMs = 1500;
+            take('L');
+            await pass(first);
+            press('STOP');
+            await pass(second);
+            take(failed);
+            await pass(9000);
             expect(engine.live + engine.picture, engine.log.join(', ')).toBe('');
         });
     }

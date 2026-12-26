@@ -1788,7 +1788,6 @@ async function finishRundownOnFallback(): Promise<void> {
     activeGuard.clear();
     playbackCoordinator.stop('rundown finished on the fallback');
     isCasparPlaying.value = false;
-    isLiveActive.value = false;
     currentCasparDurationMs.value = 0;
     claimCurrentKey(null);
     updateDisplayedTime(0);
@@ -3173,6 +3172,7 @@ async function adoptForkOnAir(): Promise<boolean> {
 function onEngineInstanceChanged(reason: string) {
     if (!isForkMode()) return;
     engineRestartSuspected = true;
+    isLiveActive.value = false;
     const taking = forkTakeInWork;
     resetForkState();
     if (taking?.isConnecting) forkTakeInWork = taking;
@@ -4401,9 +4401,10 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
             } finally {
                 if (forkLiveAskedBy === token) forkLiveAskedBy = null;
             }
-            isLiveGone = isLeavingBlack = isStopped = false;
+            isLiveGone = isLeavingBlack = false;
             forkLiveItem = item;
             if (token !== playToken) return;
+            isStopped = false;
             if (isForkMode()) {
                 // It took the place of the source of the button.
                 isLiveActive.value = false;
