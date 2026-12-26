@@ -1216,6 +1216,7 @@ let liveOnItsWay = 0;
  * A take did not get there. The engine still plays the row before it, or went on by itself:
  * follow it, and queue behind it again. If that row ended with nothing behind it, or a live source
  * was taken off with nothing under it, take the next.
+ * `before` is the row it goes on after. '' : back from the Live button, and that row is not known.
  */
 async function followEngine(ended?: EngineEvent, before = forkForegroundTag): Promise<void> {
     if (!isForkMode() || !isCasparConnected.value) return;
@@ -1831,7 +1832,17 @@ async function forgetMissingPages(reason: string): Promise<void> {
     }));
 }
 
-/** F1: does a natural end of the rundown leave the engine's fallback on air? */
+/**
+ * Every end of the rundown that is not a STOP of the operator: the last row ended, failed or was
+ * deleted. The engine already shows its fallback or its fillers, and they stay. Without one: `stop`.
+ */
+async function endRundown(): Promise<void> {
+    if (shouldFinishOnFallback()) await finishRundownOnFallback();
+    else await casparPlayoutService.stop();
+    onAdvanceCallback?.(null);
+}
+
+/** F1: does the end of the rundown leave the engine's fallback on air? */
 function shouldFinishOnFallback(): boolean {
     const settings = getSettingsSnapshot() as any;
     return isForkMode()
@@ -4383,12 +4394,8 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
             console.warn(`[CasparCG] Skipping item ${item.filename} because it is flagged with error status.`);
             if (index + 1 < queuedItems.length) {
                 await playItemAt(index + 1, token, isManual);
-            } else if (shouldFinishOnFallback()) {
-                await finishRundownOnFallback();
-                onAdvanceCallback?.(null);
             } else {
-                await casparPlayoutService.stop();
-                onAdvanceCallback?.(null);
+                await endRundown();
             }
             return;
         }
@@ -4727,41 +4734,30 @@ async function advanceToNext(token: number, natural: boolean) {
         if (searchToken === token) searchToken = transitionToken;
 
         if (currentKey == null) {
-            await casparPlayoutService.stop();
-            onAdvanceCallback?.(null);
+            await endRundown();
             return;
         }
 
         const currentIndex = queuedItems.findIndex((it) => queueKey(it) === currentKey);
         if (currentIndex === -1) {
             // The current item is no longer in the queue snapshot (queue was
-            // rebuilt or cleared mid-playback). Stop instead of wrapping
+            // rebuilt or cleared mid-playback). End instead of wrapping
             // around to queuedItems[0] — the old behavior preloaded and then
             // played the WRONG first row when the queue context changed.
-            await casparPlayoutService.stop();
-            onAdvanceCallback?.(null);
+            await endRundown();
             return;
         }
         const nextIndex = currentIndex + 1;
 
         if (nextIndex >= queuedItems.length) {
-            // F1: in fork mode the engine already shows its fallback / fillers;
-            // a natural end of the rundown leaves them on air. Stop stays an
-            // explicit CLEAR.
-            if (natural && shouldFinishOnFallback()) {
-                await finishRundownOnFallback();
-            } else {
-                await casparPlayoutService.stop();
-            }
-            onAdvanceCallback?.(null);
+            await endRundown();
             return;
         }
 
         const currentItem = queuedItems[currentIndex];
         const nextItem = queuedItems[nextIndex];
         if (!nextItem) {
-            await casparPlayoutService.stop();
-            onAdvanceCallback?.(null);
+            await endRundown();
             return;
         }
 

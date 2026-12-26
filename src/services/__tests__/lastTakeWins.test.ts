@@ -1873,3 +1873,131 @@ describe('at random', () => {
         expect(wrong.slice(0, 5)).toEqual([]);
     }, 300_000);
 });
+
+describe('with a fallback, the end of the rundown is never black', () => {
+    const black: string[] = [];
+    const watch = async (ms: number) => { for (let at = 0; at < ms; at += 10) { await pass(10); if (!engine.onAir && !engine.live) black.push(`${at}`); } };
+    const last = (id: string, status = 'ready') => edit((rows) => [...rows.filter((item) => 'ab'.includes(item.id)), ...rows.filter((item) => item.id === id && id !== 'b').map((item) => ({ ...item, ingestorStatus: status }))]);
+    const setUp = async (id: string, status?: string) => {
+        black.length = 0;
+        Object.assign(engine, { hasFallback: true, missingRow: 'g', refusedLive: 'DECKLINK N' });
+        engine.clipMs = (row) => (row === 'fallback' ? 60_000 : row === 'e' ? 3000 : 6000);
+        await onAir('a');
+        await last(id, status);
+        await pass(300);
+    };
+    const over = (what: string) => {
+        expect([black.length, engine.onAir, engine.live], `${what}: ${engine.log.join(', ')}`).toEqual([0, 'fallback', '']);
+    };
+    for (const [id, status, what] of [['g', 'ready', 'a file that is not there'], ['g', 'processing', 'a file that is not ready'], ['g', 'error', 'a marked file'], ['N', 'ready', 'a refused live row']] as const) {
+        it(`${what} comes by itself as the last row`, async () => {
+            await setUp(id, status);
+            await watch(30_000);
+            over('by itself');
+        });
+        for (const isDeleted of [false, true]) for (const before of [3000, 300, 20]) it(`${what}, the last row, is taken ${before} ms before the end of b${isDeleted ? ', and b is deleted' : ''}`, async () => {
+            await setUp(id, status);
+            take('b');
+            await pass(2000);
+            await pass(engine.endsAt - Date.now() - before);
+            take(id);
+            await watch(10);
+            if (isDeleted) await edit(() => edited!.filter((item) => item.id !== 'b'));
+            await watch(30_000);
+            over('taken');
+        });
+        it(`${what}, the last row, is taken over the fallback`, async () => {
+            await setUp('b');
+            await watch(15_000);
+            await last(id, status);
+            take(id);
+            await watch(10_000);
+            over('over the fallback');
+        });
+    }
+    for (const row of ['a', 'b']) for (const at of [-300, -100, -20, 0, 20, 100, 300]) it(`${row} is deleted ${at} ms from its end`, async () => {
+        await setUp('b');
+        if (row === 'b') { take('b'); await pass(2000); }
+        await watch(engine.endsAt - Date.now() + at);
+        await edit(() => edited!.filter((item) => item.id !== row));
+        await watch(30_000);
+        over('deleted');
+    });
+    // What the rig did: its fallback was put in the engine behind the back of Aether, whose own one was refused.
+    for (const knows of [true, false]) it(`a marked last row, and Aether ${knows ? 'knows' : 'does not know'} of the fallback`, async () => {
+        const answer = engine.invoke;
+        if (!knows) engine.invoke = async (cmd: string, args?: any) => { if (cmd === 'caspar_fork_fallback' && args?.clip) throw new Error('404 FALLBACK FAILED'); return answer(cmd, args); };
+        engine.missingRow = 'g';
+        engine.clipMs = (row) => (row === 'fallback' ? 60_000 : 6000);
+        await onAir('a');
+        engine.hasFallback = true;
+        await last('g', 'error');
+        await watch(30_000);
+        expect([engine.onAir, engine.log.includes('CLEAR 1-10')], engine.log.join(', ')).toEqual(knows ? ['fallback', false] : ['', true]);
+    });
+    for (const at of [-300, -20, 20]) it(`every row is deleted ${at} ms from the end of b`, async () => {
+        await setUp('b');
+        take('b');
+        await pass(2000);
+        await watch(engine.endsAt - Date.now() + at);
+        await edit(() => []);
+        await watch(30_000);
+        over('all deleted');
+    });
+    // A source that is still up at the end stays, until a STOP or a take.
+    for (const button of [false, true]) it(`a live row with its time is the last one${button ? ', under the Live button' : ''}`, async () => {
+        await setUp('b');
+        await edit((rows) => [rows[0], { ...rows.find((item) => item.id === 'L'), plannedDuration: 20 }]);
+        await watch(10_000);
+        expect(engine.live, engine.log.join(', ')).toBe('DECKLINK L');
+        if (button) { await studio(); void aether.casparPlayoutService.cutToLive!(); }
+        await watch(30_000);
+        if (button) { expect(engine.live).toBe('STUDIO'); void aether.casparPlayoutService.returnFromLive!(); await watch(3000); }
+        expect([black.length, engine.onAir, engine.live], engine.log.join(', ')).toEqual([0, 'fallback', button ? '' : 'DECKLINK L']);
+        press('STOP');
+        await pass(1000);
+        expect([engine.onAir, engine.live]).toEqual(['', '']);
+    });
+    for (const id of ['g', 'N']) it(`${id} fails as the last row while L is on air, and the operator skips it`, async () => {
+        await setUp('b');
+        await edit((rows) => [rows[0], ...rows.filter((item) => item.id === 'L' || item.id === id)]);
+        take('L');
+        await watch(2000);
+        take(id);
+        await watch(3000);
+        void aether.advanceNext(false);
+        await watch(10_000);
+        expect([black.length, engine.onAir, engine.live], engine.log.join(', ')).toEqual([0, 'fallback', 'DECKLINK L']);
+        press('STOP');
+        await pass(1000);
+        expect([engine.onAir, engine.live]).toEqual(['', '']);
+    });
+    for (const id of ['g', 'N']) it(`${id} fails as the last row while b plays, and the operator skips it: b is not cut`, async () => {
+        await setUp('b');
+        await edit((rows) => [rows[0], ...rows.filter((item) => item.id === 'b' || item.id === id)]);
+        take('b');
+        await watch(1000);
+        take(id);
+        await watch(1500);
+        void aether.advanceNext(false);
+        await watch(1000);
+        expect(engine.onAir, engine.log.join(', ')).toMatch(/^b\b/);
+        await watch(10_000);
+        over('b');
+    });
+    it('without a fallback it ends as before', async () => {
+        await setUp('N');
+        engine.hasFallback = false;
+        void aether.readForkFallbackArmed();
+        await watch(30_000);
+        expect([engine.onAir, engine.live, engine.log.includes('CLEAR 1-10')], engine.log.join(', ')).toEqual(['', '', true]);
+    });
+    it('STOP takes the fallback off too', async () => {
+        await setUp('b');
+        await watch(20_000);
+        expect(engine.onAir).toBe('fallback');
+        press('STOP');
+        await pass(1000);
+        expect([engine.onAir, engine.live]).toEqual(['', '']);
+    });
+});
