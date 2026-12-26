@@ -177,7 +177,9 @@ export class ForkEngine {
                 this.log.push(text);
                 if (text === 'PLAY 1-10') this.take();
                 else if (text.startsWith('PLAY 1-20 ')) {
-                    if (text.slice(10) === this.refusedLive) throw new Error('Error (code 404)');
+                    // The old source stays when the new one is refused. An input opens once.
+                    const input = (source: string) => source.split(' FORMAT')[0];
+                    if (text.slice(10) === this.refusedLive || (this.live && input(text.slice(10)) === input(this.live))) throw new Error('Error (code 404)');
                     this.live = text.slice(10);
                 } else if (text.startsWith('CLEAR 1-')) this.clear(Number(text.slice(8)));
                 return '202 OK';

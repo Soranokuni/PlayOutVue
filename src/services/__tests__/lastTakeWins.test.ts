@@ -25,8 +25,9 @@ const ROWS = () => [row('a', '16'), row('b', '12'), row('c', '8'), live('L', '18
 const BEHIND: Record<string, string> = { a: 'b,c', b: 'c', c: '', d: 'e', e: '', f: 'g', g: '' };
 
 const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+let rows = ROWS;
 const take = (id: string) => {
-    const items = ROWS();
+    const items = rows();
     aether.casparPlayoutService.play(items, items.findIndex((item) => item.id === id)).catch(() => {});
 };
 const press = (id: string) => { if (id === 'STOP') void aether.casparPlayoutService.stop(); else take(id); };
@@ -44,7 +45,7 @@ async function open() {
     const { useRundownStore } = await import('../../stores/rundown');
     const store = useRundownStore();
     vi.spyOn(store, 'startPlaybackProgressTimer').mockImplementation(() => {});
-    store.playlists[0]!.items = ROWS();
+    store.playlists[0]!.items = rows();
     engine.tell = (report) => aether.__forkTestHooks.handleEngineEvent(report);
 }
 async function connected() {
@@ -67,6 +68,7 @@ beforeEach(() => {
     setActivePinia(createPinia());
     for (const level of ['info', 'warn', 'error'] as const) vi.spyOn(console, level).mockImplementation(() => {});
     engine = new ForkEngine();
+    rows = ROWS;
 });
 afterEach(() => {
     aether.isCasparConnected.value = false;
@@ -189,6 +191,47 @@ describe('a take while Aether connects', () => {
     }
 });
 
+describe('STOP while Aether connects', () => {
+    for (const gap of [0, 10, 20, 40, 60, 80, 100, 130, 160, 200, 260]) for (const first of ['', 'd'] as const) {
+        it(`${first ? 'a take and STOP' : 'STOP'} after ${gap} ms`, async () => {
+            engine.put('a', ['b', 'c']);
+            await open();
+            void aether.casparPlayoutService.connect();
+            await pass(gap);
+            if (first) { take(first); await pass(8); }
+            press('STOP');
+            await pass(5000);
+            expect(now(), engine.log.join(', ')).toMatchObject({ clip: '', live: '', queue: '', badge: expect.stringMatching(/^(none)?$/), row: null });
+        });
+        it(`${first ? 'a take, STOP' : 'STOP'} and a take after ${gap} ms`, async () => {
+            engine.put('a', ['b', 'c']);
+            await open();
+            void aether.casparPlayoutService.connect();
+            await pass(gap);
+            if (first) { take(first); await pass(8); }
+            press('STOP');
+            await pass(8);
+            take('b');
+            await pass(5000);
+            expect(now(), engine.log.join(', ')).toMatchObject(right('b'));
+        });
+    }
+});
+
+describe('an engine that restarts while Aether connects to it', () => {
+    for (let gap = 0; gap <= 200; gap += 8) it(`told after ${gap} ms: the row comes back`, async () => {
+        await onAir('a');
+        engine.crash();
+        await pass(3000);
+        engine.isDown = false;
+        void aether.casparPlayoutService.connect();
+        await pass(gap);
+        aether.__forkTestHooks.engineInstanceChanged('new instance');
+        await pass(20_000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('a'));
+    });
+});
+
 describe('a take that fails', () => {
     for (const from of ['a', 'M'] as const) it(`its file is not there: ${from} goes on as before`, async () => {
         engine.missingRow = 'd';
@@ -196,8 +239,50 @@ describe('a take that fails', () => {
         take('d');
         await pass(3000);
         expect(aether.manualTakeFailure.value?.itemId).toBe('d');
-        if (from === 'a') expect(now(), engine.log.join(', ')).toMatchObject(right('a'));
-        else expect(engine.live).toBe('DECKLINK M');
+        expect(now(), engine.log.join(', ')).toMatchObject(right(from));
+    });
+    for (const [refused, format] of [['another input', 'DECKLINK N'], ['the same input', 'DECKLINK M FORMAT 720p5000']] as const) {
+        it(`a live row that is refused after a live row, ${refused}: the first one stays`, async () => {
+            engine.refusedLive = format;
+            rows = () => ROWS().map((item) => (item.id === 'N' ? { ...item, path: format } : item));
+            await onAir('M');
+            await pass(1000);
+            take('N');
+            await pass(3000);
+            expect(now(), engine.log.join(', ')).toMatchObject(right('M'));
+            take('f');
+            await pass(3000);
+            expect(now(), engine.log.join(', ')).toMatchObject(right('f'));
+        });
+    }
+    it('a live row taken again, and its source is gone: the next clip follows, not black', async () => {
+        await onAir('L');
+        await pass(1000);
+        engine.refusedLive = 'DECKLINK L';
+        take('L');
+        await pass(4000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('d'));
+    });
+    it('a timed live row runs into one that is refused: it stays until the next clip is up', async () => {
+        rows = () => ROWS().map((item) => (item.id === 'M' ? { ...item, plannedDuration: 5 } : item));
+        engine.refusedLive = 'DECKLINK N';
+        await onAir('M');
+        for (let ms = 0; ms < 8000; ms += 20) {
+            await pass(20);
+            expect(engine.live || engine.onAir, engine.log.join(', ')).not.toBe('');
+            if (engine.live) expect(engine.live).toBe('DECKLINK M');
+        }
+        expect(now(), engine.log.join(', ')).toMatchObject(right('f'));
+    });
+    it('a clip that is not there, taken over a timed live row: the live row still ends', async () => {
+        rows = () => ROWS().map((item) => (item.id === 'M' ? { ...item, plannedDuration: 5 } : item.id === 'N' ? { ...item, path: 'DECKLINK N' } : item));
+        engine.missingRow = 'd';
+        await onAir('M');
+        take('d');
+        await pass(2000);
+        expect(now()).toMatchObject(right('M'));
+        await pass(4000);
+        expect(now()).toMatchObject(right('N'));
     });
     it('a live source that is refused: the clip goes on, and so does its queue', async () => {
         engine.refusedLive = 'DECKLINK L';
@@ -229,41 +314,52 @@ describe('a take that fails', () => {
 });
 
 describe('the Live button', () => {
-    beforeEach(async () => {
-        await onAir('a');
+    const studio = async (from: string) => {
+        await onAir(from);
         const { useSettingsStore } = await import('../../stores/settings');
         useSettingsStore().updateSettings({ liveInputSourceName: 'STUDIO' });
-    });
-    for (const gap of [0, 5, 10, 15, 25, 40, 90]) {
-        it(`and a take ${gap} ms later`, async () => {
-            void aether.casparPlayoutService.cutToLive!();
-            await pass(gap);
-            take('d');
-            await pass(3000);
-            expect(now(), engine.log.join(', ')).toMatchObject(right('d'));
-        });
-        it(`and STOP ${gap} ms later`, async () => {
-            void aether.casparPlayoutService.cutToLive!();
-            await pass(gap);
-            void aether.casparPlayoutService.stop();
-            await pass(3000);
-            expect(now(), engine.log.join(', ')).toMatchObject({ clip: '', live: '', row: null });
-        });
-        it(`${gap} ms after a take`, async () => {
-            take('d');
-            await pass(gap);
-            void aether.casparPlayoutService.cutToLive!();
-            await pass(3000);
-            expect(now(), engine.log.join(', ')).toMatchObject({ ...right('d'), live: 'STUDIO' });
-        });
-    }
-    it('over a clip and back: the clip and its queue go on', async () => {
+    };
+    for (const gap of [0, 10, 20, 40, 60, 90]) it(`${gap} ms after a take over a live row`, async () => {
+        await studio('L');
+        take('d');
+        await pass(gap);
         void aether.casparPlayoutService.cutToLive!();
-        await pass(1000);
-        expect(now()).toMatchObject({ ...right('a'), live: 'STUDIO' });
-        void aether.casparPlayoutService.returnFromLive!();
-        await pass(1000);
-        expect(now()).toMatchObject(right('a'));
+        await pass(3000);
+        expect(engine.live, engine.log.join(', ')).toBe('STUDIO');
+    });
+    describe('over a clip', () => {
+        beforeEach(() => studio('a'));
+        for (const gap of [0, 5, 10, 15, 25, 40, 90]) {
+            it(`and a take ${gap} ms later`, async () => {
+                void aether.casparPlayoutService.cutToLive!();
+                await pass(gap);
+                take('d');
+                await pass(3000);
+                expect(now(), engine.log.join(', ')).toMatchObject(right('d'));
+            });
+            it(`and STOP ${gap} ms later`, async () => {
+                void aether.casparPlayoutService.cutToLive!();
+                await pass(gap);
+                void aether.casparPlayoutService.stop();
+                await pass(3000);
+                expect(now(), engine.log.join(', ')).toMatchObject({ clip: '', live: '', row: null });
+            });
+            it(`${gap} ms after a take`, async () => {
+                take('d');
+                await pass(gap);
+                void aether.casparPlayoutService.cutToLive!();
+                await pass(3000);
+                expect(now(), engine.log.join(', ')).toMatchObject({ ...right('d'), live: 'STUDIO' });
+            });
+        }
+        it('over a clip and back: the clip and its queue go on', async () => {
+            void aether.casparPlayoutService.cutToLive!();
+            await pass(1000);
+            expect(now()).toMatchObject({ ...right('a'), live: 'STUDIO' });
+            void aether.casparPlayoutService.returnFromLive!();
+            await pass(1000);
+            expect(now()).toMatchObject(right('a'));
+        });
     });
 });
 
@@ -337,13 +433,13 @@ describe('at random', () => {
             engine.startMs = 40 + random() * 120;
             if (random() < 0.3) engine.eventMs = () => 100 + random() * 500;
             const keys = Array.from({ length: 1 + Math.floor(random() * 3) }, () => pick(random, KEYS));
-            keys.push(pick(random, KEYS.slice(0, -1)));
+            keys.push(pick(random, KEYS));
             for (const key of keys) {
                 press(key);
                 await pass(random() < 0.3 ? 0 : random() * 250);
             }
             await pass(6000);
-            const want = right(keys.at(-1)!);
+            const want = keys.at(-1) === 'STOP' ? { clip: '', live: '', queue: '', row: null } : right(keys.at(-1)!);
             const is = now() as Record<string, unknown>;
             const bad = Object.entries(want).filter(([name, value]) => is[name] !== value).map(([name, value]) => `${name} ${is[name]} not ${value}`);
             if (bad.length) wrong.push(`#${seed} ${keys.join(' ')}: ${bad.join('; ')} | ${engine.log.join(', ')}`);
