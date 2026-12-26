@@ -35,6 +35,10 @@ export class ForkEngine {
     startMs = 80;
     eventMs = () => 5 + this.random() * 60;
     clipMs = (_rowId: string) => 60_000;
+    /** Its clock, against the one of Aether. */
+    clockMs = 0;
+    /** `onair` of these rows does not reach Aether. */
+    lost: string[] = [];
     /** `PLAY 1-20` of this source is refused. */
     refusedLive = '';
     /** How long an input needs to open. `PLAY 1-20` answers after that. */
@@ -71,7 +75,8 @@ export class ForkEngine {
     report(kind: string, tag: string, reason: string) {
         const at = Math.max(this.lastTold, Date.now() + this.eventMs());
         this.lastTold = at;
-        const report = { seq: ++this.seq, kind, tag, frame: this.seq * 10, timeMs: Date.now(), reason };
+        const report = { seq: ++this.seq, kind, tag, frame: this.seq * 10, timeMs: Date.now() + this.clockMs, reason };
+        if (kind === 'onair' && this.lost.includes(tag.split(':')[0]!)) return;
         setTimeout(() => this.tell(report), at - Date.now());
     }
 

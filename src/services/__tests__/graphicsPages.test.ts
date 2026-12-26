@@ -132,6 +132,9 @@ function run(verb: 'ADD' | 'UPDATE' | 'CLEAR', layer: number, data?: any, templa
 let seq = 0;
 const event = (kind: string, tag: string, reason = 'auto') =>
     aether.__forkTestHooks.handleEngineEvent({ seq: ++seq, kind, tag, frame: seq * 10, timeMs: 0, reason });
+/** The row on layer 10. A take may have a tag of its own. */
+const rowOnAir = () => engine.foreground.split(':')[0];
+
 /** The lines of a row, all on its first frame. */
 function firstFrame(tag: string): string[] {
     const failed: string[] = [];
@@ -503,7 +506,7 @@ describe('the logo on its own layer', () => {
         event('onair', engine.foreground, 'take');
         await pass(3000);
         expect(engine.hook).toBeNull();
-        expect(engine.foreground).toBe('b');
+        expect(rowOnAir()).toBe('b');
         expect(on(30, 32)).toEqual(['playout/logo', 'playout/advisory']);
         expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
         expect(engine.missed).toEqual([]);
@@ -1016,9 +1019,9 @@ describe('a take whose first frame comes late', () => {
         engine.files = 'new';
         await aether.casparPlayoutService.applyComplianceForItem!(show()[1]);
         await pass(3000);
-        firstFrame('b');
+        firstFrame(engine.foreground);
         expect(screen().logos, 'the lines of the old mode').toBe(2);
-        event('onair', 'b', 'take');
+        event('onair', engine.foreground, 'take');
         await pass();
         expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
     });
@@ -2274,7 +2277,7 @@ describe('a take right behind a STOP', () => {
     const isOnAir = (id = 'b') => {
         const [tag, rating] = id === 'b' ? ['news', '12'] : ['', '18'];
         expect(screen()).toEqual({ logos: 1, tag, rating });
-        expect(engine.foreground).toBe(id);
+        expect(rowOnAir()).toBe(id);
         if (engine.mode === 'fork') expect(engine.waiting).toEqual(id === 'b' ? ['c', 'd'] : []);
         const clears = engine.log.lastIndexOf('CLEAR 1-20');
         const loads = engine.log.findIndex((line, at) => at > engine.log.indexOf('CLEAR 1-10') && /^(LOADBG|PLAY)/.test(line));
@@ -2388,7 +2391,7 @@ describe('a take right behind a STOP', () => {
         event('onair', engine.foreground, 'take');
         await pass(6000);
         expect(video().filter((line) => line === 'CLEAR 1-10')).toHaveLength(1);
-        expect(engine.foreground).toBe('b');
+        expect(rowOnAir()).toBe('b');
     });
 
     it('a take without a STOP before it waits for nothing', async () => {
