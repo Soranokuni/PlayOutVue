@@ -2205,6 +2205,20 @@ describe('with a fallback, the end of the rundown is never black', () => {
         expect(engine.log.slice(at).filter((line) => line === 'PLAY 1-20 DECKLINK L')).toHaveLength(isLeftUp ? 0 : 1);
         expect([engine.onAir, engine.live, engine.badge], engine.log.join(', ')).toEqual(['fallback', 'DECKLINK L', '18']);
     });
+    it('the live row that comes again after b, and the last row that is refused again: it does not go round', async () => {
+        await setUp('b');
+        engine.clipMs = (row) => (row === 'fallback' ? 600_000 : 30_000);
+        await edit((rows) => rows.filter((item) => 'abLN'.includes(item.id)).map((item) => (item.id === 'L' ? { ...item, plannedDuration: 5 } : item)));
+        take('b');
+        await pass(1000);
+        engine.log = [];
+        take('L');
+        await pass(150_000);
+        const isShown = (line: string) => /^(PLAY 1-20|LOADBG|--) /.test(line);
+        expect(engine.log.filter(isShown)).toEqual(['PLAY 1-20 DECKLINK L', 'PLAY 1-20 DECKLINK N', '-- fallback', 'PLAY 1-20 DECKLINK L']);
+        // N is marked by now, and nothing takes L off: it stays up over the fallback, as any live row at the end.
+        expect([engine.onAir, engine.live, engine.badge, aether.__forkTestHooks.state().currentKey]).toEqual(['fallback', 'DECKLINK L', '18', null]);
+    });
     for (const after of [0, 10, 20, 30, 40, 60, 100]) it(`a marked last row is taken ${after} ms after the cut from b to c: c keeps its badge`, async () => {
         await setUp('b');
         engine.clipMs = (row) => (row === 'fallback' ? 60_000 : 13_000);
