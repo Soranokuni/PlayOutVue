@@ -92,6 +92,22 @@ pub struct Taken {
     pub still_up: Option<StillUp>,
 }
 
+/// Why a take is not on air.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotTaken {
+    pub message: String,
+    /// The reply to the take of this one was lost, now or before, and the next check puts it in the
+    /// place that was asked for. A down cancels that.
+    pub waiting: Option<Box<AirGraphic>>,
+}
+
+impl From<String> for NotTaken {
+    fn from(message: String) -> Self {
+        Self { message, waiting: None }
+    }
+}
+
 /// What the graphics need from outside. The tests have an engine of their own.
 pub(super) trait Station: Clone + Send + Sync + 'static {
     fn send(&self, cmd: String) -> impl Future<Output = Result<AmcpResponse, String>> + Send;
@@ -123,6 +139,8 @@ struct Slot {
     doubt: bool,
     /// The operator asked for it to come down, and no reply came. The next check does it.
     leaving: bool,
+    /// The reply to its take was lost. The log hears of it when it is known to be on air.
+    is_unlogged: bool,
     /// How many times a page was loaded. The clear after a down compares it.
     loads: u64,
     /// The connection on which it was confirmed.
@@ -198,6 +216,17 @@ impl Air {
         LAYERS.iter().position(|l| *l == layer).map(|i| self.0.slots.lock()[i].clone()).unwrap_or_default()
     }
 
+    /// What the next check will put into the place of this layer, although no screen shows it now.
+    fn waiting(&self, layer: u16) -> Option<AirGraphic> {
+        std::iter::once(layer)
+            .chain(other_of_place(layer))
+            .map(|layer| self.slot(layer))
+            .filter(|slot| slot.doubt && !slot.confirmed && !slot.leaving)
+            .filter_map(|slot| slot.up)
+            .map(|up| up.graphic)
+            .max_by_key(|up| up.since)
+    }
+
     /// Only with the turn.
     fn set<S: Station>(&self, station: &S, layer: u16, slot: Slot) {
         let Some(i) = LAYERS.iter().position(|l| *l == layer) else { return };
@@ -254,16 +283,16 @@ impl Air {
         is_other
     }
 
-    pub async fn take<S: Station>(&self, station: &S, id: String, version: Option<i64>, requested_by: &str) -> Result<Taken, String> {
+    pub async fn take<S: Station>(&self, station: &S, id: String, version: Option<i64>, requested_by: &str) -> Result<Taken, NotTaken> {
         // First of all: what is pressed after this, a STOP too, comes after it.
         let _turn = self.0.turn.lock().await;
         let content = station.content(id, version).await?;
         let name = &content.graphic.name;
         if content.graphic.deleted_at.is_some() {
-            return Err(format!("{name} has been deleted."));
+            return Err(format!("{name} has been deleted.").into());
         }
         let Some(layer) = CasparLayer::of_graphic(&content.graphic.kind).map(CasparLayer::layer) else {
-            return Err(format!("{name} is not a graphic of the bar."));
+            return Err(format!("{name} is not a graphic of the bar.").into());
         };
         let data = data_for(&content, station.look().await.as_ref())?;
         let slot = self.slot(layer);
@@ -280,13 +309,6 @@ impl Air {
             sent = add(station, layer, &data).await;
             loads += 1;
         }
-        if let Err(failure) = sent {
-            if matches!(failure, Failure::Lost(_)) {
-                self.set(station, layer, Slot { doubt: true, ..slot });
-            }
-            return Err(failure.why());
-        }
-
         let is_same = before.as_ref().is_some_and(|g| g.id == content.graphic.id && g.version == content.content.version);
         let other = other_of_place(layer);
         let beside = other.and_then(|other| self.slot(other).up).map(|shown| shown.graphic);
@@ -305,11 +327,33 @@ impl Air {
                 requested_by: plain(requested_by, MAX_REQUESTER_CHARS),
             },
         };
+        if let Err(failure) = sent {
+            if matches!(failure, Failure::Lost(_)) {
+                // In the place of another one: the engine may have either. The one that was asked for
+                // last is put there by the next check, and not the one that it was to replace.
+                let next = if beside.is_some() || (!is_same && slot.up.is_some()) {
+                    Slot {
+                        up: Some(Shown { graphic, data, seen_at: station.now() }),
+                        confirmed: false,
+                        doubt: true,
+                        leaving: false,
+                        is_unlogged: !is_same,
+                        ..slot
+                    }
+                } else {
+                    Slot { doubt: true, ..slot }
+                };
+                self.set(station, layer, next);
+            }
+            return Err(NotTaken { message: failure.why(), waiting: self.waiting(layer).map(Box::new) });
+        }
+
         self.set(station, layer, Slot {
             up: Some(Shown { graphic: graphic.clone(), data, seen_at: station.now() }),
             confirmed: true,
             doubt: false,
             leaving: false,
+            is_unlogged: false,
             loads,
             connection: station.connection(),
         });
@@ -336,7 +380,32 @@ impl Air {
             return Err(format!("Layer {layer} has no graphic of the bar."));
         }
         let _turn = self.0.turn.lock().await;
+        // The reply to the take of one beside it was lost: the bar does not show it, and the next
+        // check would put it into the place that the operator just emptied.
+        if let Some(other) = other_of_place(layer).filter(|other| self.slot(*other).is_unlogged) {
+            if let Err(why) = self.lower(station, other, false, "operator").await {
+                log::warn!("[Graphics] layer {other} did not come down with layer {layer}: {why}");
+            }
+        }
         self.lower(station, layer, false, "operator").await
+    }
+
+    /// The one that waits after a take without a reply (`NotTaken::waiting`) does not come any more,
+    /// and its place is empty: also of the one it was to replace. False when it is not there any
+    /// more. What was taken after it stays.
+    pub async fn cancel<S: Station>(&self, station: &S, id: &str, since: i64) -> Result<bool, String> {
+        let _turn = self.0.turn.lock().await;
+        let since_of = |layer| self.slot(layer).up.map(|up| (up.graphic.id, up.graphic.since));
+        let Some(layer) = LAYERS.into_iter().find(|layer| since_of(*layer).is_some_and(|up| up.0 == id && up.1 == since)) else {
+            return Ok(false);
+        };
+        let first = self.lower(station, layer, false, "operator").await;
+        let older = other_of_place(layer).filter(|other| since_of(*other).is_none_or(|up| up.1 < since));
+        let second = match older {
+            Some(other) => self.lower(station, other, false, "operator").await,
+            None => Ok(None),
+        };
+        first.and(second).map(|_| true)
     }
 
     /// Every layer is tried, also after one that fails. With `is_stop` nothing comes back later,
@@ -371,7 +440,7 @@ impl Air {
             return Err(why.clone());
         }
         let graphic = slot.up.as_ref().filter(|_| slot.confirmed || was_there).map(|shown| shown.graphic.clone());
-        self.set(station, layer, Slot { up: None, confirmed: false, doubt: lost.is_some(), leaving: false, ..slot });
+        self.set(station, layer, Slot { up: None, confirmed: false, doubt: lost.is_some(), leaving: false, is_unlogged: false, ..slot });
         if let Some(graphic) = &graphic {
             log(station, graphic, "down", requested_by);
         }
@@ -439,10 +508,11 @@ impl Air {
     async fn check<S: Station>(&self, station: &S, layers: Vec<u16>) -> Vec<(u16, Option<Slot>)> {
         let mut unknown = Vec::new();
         let look = station.look().await;
-        let beaten = {
-            let [title, breaking] = SAME_PLACE.map(|layer| self.slot(layer).up.map(|shown| shown.graphic));
-            title.zip(breaking).map(|(title, breaking)| if title.since > breaking.since { breaking.layer } else { title.layer })
-        };
+        let since = |layer| self.slot(layer).up.map(|shown| shown.graphic.since);
+        // Of two in the same place the one taken last goes first: if it is too old to come back,
+        // the other one may.
+        let mut layers = layers;
+        layers.sort_by_key(|layer| std::cmp::Reverse(other_of_place(*layer).and_then(|_| since(*layer))));
         for layer in layers {
             let found = match station.send(format!("INFO {PROGRAM_CHANNEL}-{layer}")).await {
                 Ok(reply) if reply.is_ok() => find_on_layer(&reply.body, layer),
@@ -464,7 +534,11 @@ impl Air {
                 }
                 continue;
             };
-            if beaten == Some(layer) || slot.leaving {
+            let is_beaten = other_of_place(layer).and_then(since).is_some_and(|other| {
+                // At the same moment: breaking news.
+                other > up.graphic.since || (other == up.graphic.since && layer == SAME_PLACE[0])
+            });
+            if is_beaten || slot.leaving {
                 match found {
                     Found::Ours => {
                         if let Err(why) = self.lower(station, layer, false, "operator").await {
@@ -503,6 +577,7 @@ impl Air {
                             confirmed: true,
                             doubt: false,
                             leaving: false,
+                            is_unlogged: false,
                             loads: slot.loads + 1,
                             connection: station.connection(),
                         },
@@ -513,6 +588,9 @@ impl Air {
                             Slot { confirmed: false, ..slot }
                         }
                     };
+                    if slot.is_unlogged && next.confirmed {
+                        log(station, &up.graphic, "replace", &up.graphic.requested_by);
+                    }
                     self.set(station, layer, next);
                 }
                 Found::Other => {
@@ -688,7 +766,7 @@ fn air<R: Runtime>(app: &AppHandle<R>) -> &'static Air {
 
 /// Without a `version`, the current one.
 #[tauri::command]
-pub async fn graphics_take<R: Runtime>(app: AppHandle<R>, id: String, version: Option<i64>, requested_by: String) -> Result<Taken, String> {
+pub async fn graphics_take<R: Runtime>(app: AppHandle<R>, id: String, version: Option<i64>, requested_by: String) -> Result<Taken, NotTaken> {
     air(&app).take(&app, id, version, &requested_by).await
 }
 
@@ -699,6 +777,11 @@ pub async fn graphics_down<R: Runtime>(app: AppHandle<R>, layer: u16) -> Result<
 }
 
 /// `stop`: the operator pressed STOP (`Air::all_down`).
+#[tauri::command]
+pub async fn graphics_cancel<R: Runtime>(app: AppHandle<R>, id: String, since: i64) -> Result<bool, String> {
+    air(&app).cancel(&app, &id, since).await
+}
+
 #[tauri::command]
 pub async fn graphics_all_down<R: Runtime>(app: AppHandle<R>, stop: Option<bool>) -> Result<Vec<AirGraphic>, String> {
     air(&app).all_down(&app, stop.unwrap_or(false)).await

@@ -39,9 +39,11 @@ let onAir: AirGraphic[] = [];
 let ids = 0;
 let isBankBroken = false;
 let isEngineAway = false;
-let nextFailure = '';
+let nextFailure: unknown = '';
 let isStuck = false;
 let airDelay = 0;
+let takeDelay = 0;
+let isTooLate = false;
 /** Every command that the page sent, for a look at what a click does. */
 export const calls: string[] = [];
 
@@ -108,7 +110,8 @@ const commands: Record<string, (args: any) => unknown> = {
     if (airDelay) await new Promise((resolve) => setTimeout(resolve, airDelay));
     return [...onAir];
   },
-  graphics_take: ({ id, version, requestedBy }) => {
+  graphics_take: async ({ id, version, requestedBy }) => {
+    if (takeDelay) await new Promise((resolve) => setTimeout(resolve, takeDelay));
     order();
     const found = bank.find((graphic) => graphic.id === id);
     const layer = found && graphicLayerOf(found.kind);
@@ -139,6 +142,10 @@ const commands: Record<string, (args: any) => unknown> = {
     heard();
     return lowered;
   },
+  graphics_cancel: () => {
+    order();
+    return !isTooLate;
+  },
   graphics_all_down: () => {
     order();
     const lowered = onAir;
@@ -162,6 +169,8 @@ export function start() {
   nextFailure = '';
   isStuck = false;
   airDelay = 0;
+  takeDelay = 0;
+  isTooLate = false;
   isBankBroken = false;
   ROWS.forEach((row, i) => add(row, i < 4 ? ((i + 1) as 1 | 2 | 3 | 4) : null));
   const page = window as any;
@@ -192,7 +201,7 @@ export function engine(isThere: boolean) {
 }
 
 /** The next take or down fails with this text. */
-export function fail(why = 'CasparCG refused the graphic (code 500).') {
+export function fail(why: unknown = 'CasparCG refused the graphic (code 500).') {
   nextFailure = why;
 }
 
@@ -204,6 +213,16 @@ export function stick() {
 /** The answer to what is on air comes this much later, as from a busy PC. */
 export function delayAir(ms = 1500) {
   airDelay = ms;
+}
+
+/** The answer to a take comes this much later. */
+export function delayTakes(ms = 1500) {
+  takeDelay = ms;
+}
+
+/** Something else has the place of the graphic that waited. */
+export function takePlaceOfWaiting() {
+  isTooLate = true;
 }
 
 /** The bank cannot be read, or can again. */
