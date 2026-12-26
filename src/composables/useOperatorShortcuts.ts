@@ -234,6 +234,8 @@ export function useOperatorShortcuts() {
       if (inTrimmer && event.target !== document.body) return;
       event.preventDefault();
       event.stopPropagation();
+      // A key that is held down does one step, not all of them.
+      if (event.repeat) return;
       if (inTrimmer) {
         inTrimmer.onClose?.();
         return;

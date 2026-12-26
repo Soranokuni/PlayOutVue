@@ -79,12 +79,19 @@ const initialFocusTarget = () =>
   focusableIn(panelRef.value?.querySelector('.modal-footer')).slice(-1)[0] ??
   panelRef.value;
 
+/** A second Escape can come before the question is on the screen. */
+let isAsking = false;
+
 /** Asks before discarding, per AGENTS.md §5 (plugin-dialog, never confirm()). */
 const requestClose = async () => {
-  if (!props.closable) return;
+  if (!props.closable || isAsking) return;
   if (props.dirty) {
-    const confirmed = await ask(props.dirtyPrompt, { title: props.title, kind: 'warning' });
-    if (!confirmed) return;
+    isAsking = true;
+    try {
+      if (!await ask(props.dirtyPrompt, { title: props.title, kind: 'warning' })) return;
+    } finally {
+      isAsking = false;
+    }
   }
   emit('close');
 };
@@ -123,7 +130,8 @@ const onKeyDown = (event: KeyboardEvent) => {
 
   event.preventDefault();
   event.stopPropagation();
-  void requestClose();
+  // A key that is held down closes one dialog, not all of them.
+  if (!event.repeat) void requestClose();
 };
 
 const captureFocus = async () => {
