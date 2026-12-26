@@ -1442,3 +1442,39 @@ async fn a_take_with_a_lost_reply_takes_the_place_of_the_one_beside_it() {
         }
     }
 }
+
+/// The operator empties the place: the take that failed does not come up by itself.
+#[tokio::test]
+async fn a_down_of_the_older_one_takes_the_one_with_the_lost_reply_with_it() {
+    for (first, second, from) in [("lower_third", "breaking", 36), ("breaking", "lower_third", 37)] {
+        for (did_run, restarts) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (fake, air) = (Fake::new(), Air::default());
+            take(&air, &fake, &fake.save(first, "a")).await.unwrap();
+            fake.state().lose = Some(("ADD", did_run));
+            take(&air, &fake, &fake.save(second, "b")).await.unwrap_err();
+            assert_eq!(air.down(&fake, from).await.unwrap().unwrap().title, "a");
+            if restarts {
+                fake.restart();
+            }
+            air.reconcile(&fake).await;
+            tokio::time::sleep(LEFT).await;
+            let case = format!("{first}, then {second}, ran {did_run}, new engine {restarts}");
+            assert!(fake.picture().is_empty() && air.on_air().is_empty() && fake.state().kept.is_empty(), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_last_of_two_takes_with_a_lost_reply_wins() {
+    let (fake, air) = (Fake::new(), Air::default());
+    let (a, b) = (fake.save("lower_third", "a"), fake.save("breaking", "b"));
+    take(&air, &fake, &a).await.unwrap();
+    fake.state().lose = Some(("ADD", true));
+    take(&air, &fake, &b).await.unwrap_err();
+    fake.state().lose = Some(("UPDATE", true));
+    take(&air, &fake, &a).await.unwrap_err();
+    fake.state().log.clear();
+    air.reconcile(&fake).await;
+    tokio::time::sleep(LEFT).await;
+    assert_eq!((fake.picture(), titles(&air)), (one(36, "a"), one(36, "a")));
+}

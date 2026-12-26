@@ -304,13 +304,13 @@ impl Air {
             if matches!(failure, Failure::Lost(_)) {
                 // In the place of another one: the engine may have either. The one that was asked for
                 // last is put there by the next check, and not the one that it was to replace.
-                let next = if !is_same && (slot.up.is_some() || beside.is_some()) {
+                let next = if beside.is_some() || (!is_same && slot.up.is_some()) {
                     Slot {
                         up: Some(Shown { graphic, data, seen_at: station.now() }),
                         confirmed: false,
                         doubt: true,
                         leaving: false,
-                        is_unlogged: true,
+                        is_unlogged: !is_same,
                         ..slot
                     }
                 } else {
@@ -353,6 +353,13 @@ impl Air {
             return Err(format!("Layer {layer} has no graphic of the bar."));
         }
         let _turn = self.0.turn.lock().await;
+        // The reply to the take of one beside it was lost: the bar does not show it, and the next
+        // check would put it into the place that the operator just emptied.
+        if let Some(other) = other_of_place(layer).filter(|other| self.slot(*other).is_unlogged) {
+            if let Err(why) = self.lower(station, other, false, "operator").await {
+                log::warn!("[Graphics] layer {other} did not come down with layer {layer}: {why}");
+            }
+        }
         self.lower(station, layer, false, "operator").await
     }
 
@@ -388,7 +395,7 @@ impl Air {
             return Err(why.clone());
         }
         let graphic = slot.up.as_ref().filter(|_| slot.confirmed || was_there).map(|shown| shown.graphic.clone());
-        self.set(station, layer, Slot { up: None, confirmed: false, doubt: lost.is_some(), leaving: false, ..slot });
+        self.set(station, layer, Slot { up: None, confirmed: false, doubt: lost.is_some(), leaving: false, is_unlogged: false, ..slot });
         if let Some(graphic) = &graphic {
             log(station, graphic, "down", requested_by);
         }
