@@ -2188,6 +2188,77 @@ describe('with a fallback, the end of the rundown is never black', () => {
         await pass(45_000);
         expect([engine.onAir, engine.badge], engine.log.join(', ')).toEqual(['fallback', over === 'L' && how !== 'an Aether that opens again' ? '18' : 'none']);
     });
+    for (const marked of ['', 'N']) it(`L was taken over b, its time ends, and the last row is ${marked ? 'marked' : 'refused'}: b goes on with its badge`, async () => {
+        await setUp('b');
+        engine.clipMs = (row) => (row === 'fallback' ? 60_000 : 30_000);
+        await edit((rows) => rows.filter((item) => 'abLN'.includes(item.id)).map((item) => (item.id === 'L' ? { ...item, plannedDuration: 5 } : item.id === marked ? { ...item, ingestorStatus: 'error' } : item)));
+        take('b');
+        await pass(1000);
+        take('L');
+        await pass(10_000);
+        const isLeftUp = !!marked;
+        expect([engine.onAir, engine.live, engine.badge], engine.log.join(', ')).toEqual(['b', isLeftUp ? 'DECKLINK L' : '', isLeftUp ? '18' : '12']);
+        // b is the row on air again, so L comes after it in its turn. Then nothing is left, and L stays up.
+        expect(aether.__forkTestHooks.state().currentKey).toBe(isLeftUp ? null : 'b');
+        const at = engine.log.length;
+        await pass(60_000);
+        expect(engine.log.slice(at).filter((line) => line === 'PLAY 1-20 DECKLINK L')).toHaveLength(isLeftUp ? 0 : 1);
+        expect([engine.onAir, engine.live, engine.badge], engine.log.join(', ')).toEqual(['fallback', 'DECKLINK L', '18']);
+    });
+    for (const after of [0, 10, 20, 30, 40, 60, 100]) it(`a marked last row is taken ${after} ms after the cut from b to c: c keeps its badge`, async () => {
+        await setUp('b');
+        engine.clipMs = (row) => (row === 'fallback' ? 60_000 : 13_000);
+        await edit((rows) => rows.filter((item) => 'abcg'.includes(item.id)).map((item) => (item.id === 'g' ? { ...item, ingestorStatus: 'error' } : item)));
+        take('b');
+        await pass(1000);
+        await until(() => engine.onAir === 'c');
+        await pass(after);
+        take('g');
+        await pass(3000);
+        expect(now(), engine.log.join(', ')).toMatchObject({ clip: 'c', live: '', badge: '8', row: 'c' });
+        await pass(15_000);
+        expect([engine.onAir, engine.badge], engine.log.join(', ')).toEqual(['fallback', 'none']);
+    });
+    for (const after of [100, 140, 180, 250]) it(`a marked last row is taken ${after} ms after a take of b: b keeps its badge`, async () => {
+        await setUp('a');
+        await edit((rows) => rows.filter((item) => 'abg'.includes(item.id)).map((item) => (item.id === 'g' ? { ...item, ingestorStatus: 'error' } : item)));
+        await pass(300);
+        take('b');
+        await pass(after);
+        take('g');
+        await pass(3000);
+        expect(now(), engine.log.join(', ')).toMatchObject({ clip: 'b', live: '', badge: '12', row: 'b' });
+    });
+    it('the rating of L is changed while L is on air: at the end the new one stays', async () => {
+        await setUp('b');
+        engine.clipMs = (row) => (row === 'fallback' ? 60_000 : 12_000);
+        await edit((rows) => rows.filter((item) => 'abL'.includes(item.id)).map((item) => (item.id === 'L' ? { ...item, plannedDuration: 5 } : item)));
+        take('b');
+        await pass(1000);
+        take('L');
+        await pass(2000);
+        const { useRundownStore } = await import('../../stores/rundown');
+        const store = useRundownStore();
+        store.updateItem('L', { complianceRating: '12' } as any);
+        void aether.casparPlayoutService.applyComplianceForItem!(store.playlists[0]!.items.find((item) => item.id === 'L') as any);
+        await pass(30_000);
+        expect([engine.onAir, engine.live, engine.badge], engine.log.join(', ')).toEqual(['fallback', 'DECKLINK L', '12']);
+    });
+    it('L stayed up at the end, and the source of the Live button is refused: its badge goes with it', async () => {
+        await setUp('b');
+        engine.clipMs = (row) => (row === 'fallback' ? 60_000 : 8000);
+        await edit((rows) => rows.filter((item) => 'abL'.includes(item.id)).map((item) => (item.id === 'L' ? { ...item, plannedDuration: 5 } : item)));
+        take('b');
+        await pass(1000);
+        take('L');
+        await pass(15_000);
+        expect([engine.live, engine.badge], engine.log.join(', ')).toEqual(['DECKLINK L', '18']);
+        await studio();
+        engine.refusedLive = 'STUDIO';
+        void aether.casparPlayoutService.cutToLive!().catch(() => {});
+        await pass(3000);
+        expect([engine.onAir, engine.live, engine.badge], engine.log.join(', ')).toEqual(['fallback', '', 'none']);
+    });
     it('without a fallback it ends as before', async () => {
         await setUp('N');
         engine.hasFallback = false;

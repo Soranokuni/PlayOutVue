@@ -1624,7 +1624,7 @@ function onForkFallbackOnAir(event: EngineEvent) {
 function drawFallbackGraphics() {
     // A live row over it has its own badge. A source whose row is not known, such as the one of the button, has none.
     const live = liveLayer.last();
-    const row = live?.by === 'row' ? live.item : undefined;
+    const row = live?.by === 'row' && live.item ? findLiveItemById(live.item.id) ?? live.item : undefined;
     if (!row) isLiveRatingLost = true;
     casparPlayoutService.applyComplianceForItem?.(row ?? idleStationIdItem())?.catch?.((error: any) => {
         console.warn('[CasparCG] Drawing the graphics for the fallback failed', error);
@@ -1844,15 +1844,14 @@ async function endRundown(): Promise<void> {
     let isFallbackLeft = shouldFinishOnFallback();
     if (isFallbackLeft && !isFallbackTag(forkForegroundTag)) {
         // The operator skipped what is behind a clip that still plays: it goes on, and its own end comes here again.
-        const isPlaying = () => !!lastClip && !lastClip.ended && lastClip.tag === forkForegroundTag;
-        if (isPlaying()) {
-            // Or took a row that cannot play: as after any take that failed (`followEngine`).
-            if (isTakeOnItsWay()) {
-                forkTakeInWork!.hasFailed = true;
-                return;
-            }
-            if (await adoptForkOnAir() && isPlaying()) return;
+        const isPlaying = () => !!lastClip && !lastClip.ended;
+        // Or took a row that cannot play: as after any take that failed (`followEngine`).
+        if (isTakeOnItsWay() && (lastClip || forkPendingTakeTag)) {
+            forkTakeInWork!.hasFailed = true;
+            return;
         }
+        // Under a live row nobody sees it: that row stays.
+        if (isPlaying() && !await isLiveUp() && await adoptForkOnAir() && isPlaying()) return;
         // After a clip the fallback is there, or needs a moment to open. If none played since the last STOP, it does not come by itself.
         if (!lastClip && !fallbackHealth.rundownFinished) isFallbackLeft = await isLiveUp() || await probeLayerOccupancy(CASPAR_LAYERS.video) !== 'empty';
         if (token !== playToken) return;
@@ -5550,7 +5549,8 @@ export const casparPlayoutService: PlayoutService = {
         } catch (error) {
             if (liveOnItsWay === order) liveOnItsWay = 0;
             // Refused, and the row that it took off can come back.
-            if (order === liveOrders && isCasparConnected.value && !liveLayer.last()) await bringLiveRowBack();
+            if (order === liveOrders && isCasparConnected.value && !liveLayer.last() && !await bringLiveRowBack()
+                && isOffAir && fallbackHealth.rundownFinished) drawFallbackGraphics();
             throw error;
         }
         if (order !== liveOrders) return;
