@@ -54,7 +54,7 @@ import { classifyPlayoutFailure, shouldFlagItemFailure } from '../lib/playoutFai
 import { PlaybackCoordinator, type PlaybackIntent } from '../lib/playbackCoordinator';
 import { onCasparProcessStateChange, type CasparProcessStatus } from './casparProcess';
 import { planEngineRecovery, type EngineLossSnapshot } from '../lib/engineRecovery';
-import { createLiveLayer } from '../lib/liveLayer';
+import { createLiveLayer, JUST_PLAYED_MS } from '../lib/liveLayer';
 import { createLiveSound } from '../lib/liveSound';
 import {
     planRelaunchRecovery,
@@ -1223,10 +1223,15 @@ function giveUpRetake(ended: EngineEvent) {
 /** Asks the engine, unless it is known that nothing is there. */
 async function isLiveUp(): Promise<boolean> {
     if (!liveLayer.last()) return false;
-    const turn = liveLayer.nextTurn();
-    if (await probeLayerOccupancy(CASPAR_LAYERS.live) !== 'empty') return true;
-    liveLayer.isCleared(turn);
-    return false;
+    for (;;) {
+        const turn = liveLayer.nextTurn();
+        if (await probeLayerOccupancy(CASPAR_LAYERS.live) !== 'empty') return true;
+        if (!liveLayer.isJustPlayed()) {
+            liveLayer.isSeenEmpty(turn);
+            return false;
+        }
+        await wait(JUST_PLAYED_MS);
+    }
 }
 /** Under the Live button the rundown waits: `followEngine` goes on with the way back. */
 let waitsForWayBack: { token: number; before: string | null; ended?: EngineEvent } | null = null;

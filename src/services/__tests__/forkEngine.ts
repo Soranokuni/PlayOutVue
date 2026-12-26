@@ -56,6 +56,9 @@ export class ForkEngine {
     refusedLive = '';
     /** How long an input needs to open. `PLAY 1-20` answers after that. */
     liveMs = 0;
+    /** `INFO` shows the frame before: a source that has just been taken is not in it. */
+    infoLagMs = 20;
+    private liveBefore = { live: '', until: 0 };
     /** `QUEUE INFO` gets no answer. */
     losesInfo = () => false;
     /** Without a fallback the last frame of a clip that ended stays up, as in the real engine. */
@@ -135,6 +138,7 @@ export class ForkEngine {
 
     private putLive(text: string) {
         const [source, tag = ''] = text.split(' TAG ');
+        this.liveBefore = { live: this.live, until: Date.now() + this.infoLagMs };
         this.live = source!;
         const mine = this.source = this.clip(tag);
         setTimeout(() => {
@@ -262,7 +266,8 @@ export class ForkEngine {
                 const text: string = args.cmd;
                 if (text.startsWith('INFO 1-')) {
                     const layer = text.slice(7);
-                    const producer = layer === '20' && !this.live || layer === '10' && !this.foreground ? 'empty' : 'ffmpeg';
+                    const live = Date.now() < this.liveBefore.until ? this.liveBefore.live : this.live;
+                    const producer = layer === '20' && !live || layer === '10' && !this.foreground ? 'empty' : 'ffmpeg';
                     return `201 INFO OK\r\n<channel><stage><layer><layer_${layer}><foreground><producer>${producer}</producer></foreground></layer_${layer}></layer></stage></channel>\r\n`;
                 }
                 if (text.startsWith('INFO')) return '201 INFO OK';

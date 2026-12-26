@@ -24,6 +24,8 @@ export function createLiveSound(engine: {
     let isOff = false;
     /** The engine took a source, and no sure end of that is known. */
     let isUp = false;
+    /** It was asked for again, and the engine has not said yes. */
+    let isOwed = false;
     /** The source that is up, and whether the engine has its line about the sound. */
     let tag: string | null = null, isTold = false;
     /** The last one that was asked for. */
@@ -36,9 +38,10 @@ export function createLiveSound(engine: {
         return done;
     };
     const restore = async (mine: number) => {
+        isOwed = true;
         while (mine === turn) {
             try {
-                if (engine.isConnected()) return await inOrder(mine, engine.restore);
+                if (engine.isConnected()) return await inOrder(mine, () => engine.restore().then(() => { isOwed = false; }));
             } catch (error) {
                 console.warn('[CasparCG] The sound under the live source is not back yet', error);
             }
@@ -71,7 +74,7 @@ export function createLiveSound(engine: {
             if (mine !== turn) return;
             if (!isEmpty) {
                 isBack = false;
-                if (tag && !isTold) void mute(mine, tag);
+                if (tag && !isTold && !isOwed) void mute(mine, tag);
             } else if (!isUp) return void back();
             else if (!isBack) {
                 // The answer can be wrong, and the first frame still to come: a sure end sends it again.
@@ -94,7 +97,7 @@ export function createLiveSound(engine: {
             [asked, tag, isTold] = [source, source, false];
             isOff = isUp = true;
             const mine = ++turn;
-            void mute(mine, source);
+            void (isOwed ? restore(mine) : Promise.resolve()).then(() => mine === turn ? mute(mine, source) : null);
             void watch(mine, false);
         },
         /** The engine did not take the source: the one before it can still be up. */
@@ -104,6 +107,8 @@ export function createLiveSound(engine: {
         },
         /** Nothing is on the live layer. */
         back: () => void back(),
+        /** Somebody asked, and nothing was there. A source that has just been taken is not in that answer yet. */
+        seenEmpty: () => isUp ? look() : void back(),
         look,
         /** The engine says that a source is off. It can be one from before the last. */
         left(source: string) {

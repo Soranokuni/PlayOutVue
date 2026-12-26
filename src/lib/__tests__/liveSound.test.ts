@@ -107,6 +107,38 @@ describe('the sound under a live source', () => {
             expect(sent).toHaveLength(count);
         }
     });
+    it('somebody else found nothing there before the first frame: a sure end still brings it back', async () => {
+        const sound = make();
+        const tag = sound.next()!;
+        sound.follow(tag);
+        await pass(1);
+        sound.seenEmpty();
+        await pass(1);
+        expect([sent, sound.isOff()]).toEqual([['off with 1'], true]);
+        isEmpty = true;
+        sound.seenEmpty();
+        await pass(1);
+        expect([sent.at(-1), sound.isOff()]).toEqual(['on', true]);
+        const count = sent.length;
+        sound.left(tag);
+        await pass(1);
+        expect([sent.length, sent.at(-1), sound.isOff()]).toEqual([count + 1, 'on', false]);
+        sound.seenEmpty();
+        await pass(9000);
+        expect(sent).toHaveLength(count + 1);
+    });
+    it('a new source before the way back got its yes: the sound is there until its first frame', async () => {
+        const sound = make();
+        sound.follow(sound.next()!);
+        await pass(1);
+        answers = [no];
+        sound.back();
+        await pass(1);
+        expect(sent).toEqual(['off with 1', 'on']);
+        sound.follow(sound.next()!);
+        await pass(1);
+        expect(sent).toEqual(['off with 1', 'on', 'on', 'off with 2']);
+    });
     it('gone, and the look that finds it says so once', async () => {
         const sound = make();
         sound.follow(sound.next()!);

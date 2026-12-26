@@ -1819,6 +1819,32 @@ describe('the sound of the clip under a live source', () => {
         expect(aether.isLiveActive.value).toBe(false);
         isRight();
     });
+    it.each([0, 100, 400].flatMap((slow) => [20, 60, 100, 200, 300, 400].map((when) => [slow, when] as const)))('the button (opens in %i ms) %i ms after a take over a live row: the clip is heard after it', async (slow, when) => {
+        await studio();
+        take('L');
+        await pass(1000);
+        [engine.liveMs, engine.startMs, engine.liveStartMs] = [slow, 200, 600];
+        take('f');
+        await pass(when);
+        cut();
+        await pass(6000);
+        expect([engine.live, aether.isLiveActive.value, engine.volume], engine.log.join(', ')).toEqual(['STUDIO', true, 0]);
+        engine.dropLive();
+        await pass(500);
+        expect([engine.live, engine.volume]).toEqual(['', 1]);
+        isRight();
+    });
+    it('a wrong answer about the live layer that is no 404 does not count', async () => {
+        const invoke = engine.invoke;
+        take('L');
+        await pass(1000);
+        engine.invoke = async (cmd: string, args: any = {}) => {
+            if (String(args.cmd).startsWith('INFO 1-20')) throw new Error('Error (code 403)');
+            return invoke(cmd, args);
+        };
+        await pass(5000);
+        expect([engine.live, engine.volume]).toEqual(['DECKLINK L', 0]);
+    });
     it('the row after a live row takes off the source of that row', async () => {
         await edit((rows) => rows.map((item) => (item.id === 'L' ? { ...item, plannedDuration: 5 } : item)));
         take('L');
