@@ -45,6 +45,8 @@ export class ForkEngine {
     refusedLive = '';
     /** How long an input needs to open. `PLAY 1-20` answers after that. */
     liveMs = 0;
+    /** `QUEUE INFO` gets no answer. */
+    losesInfo = () => false;
     /** `LOADBG` of this row is refused. */
     missingRow = '';
     /** A take of this row never shows a frame. The engine gives it up after `stallMs`. */
@@ -156,6 +158,7 @@ export class ForkEngine {
             case 'caspar_engine_detect':
                 return { mode: 'fork', info: null, restarted: false, replayed: [], replayLost: false };
             case 'caspar_fork_probe':
+                if (this.losesInfo()) throw new Error('no answer');
                 return {
                     channel: 1, layer: 10, instance: 1, frame: 0, eventSeq: this.seq,
                     foreground: this.foreground && { tag: this.foreground.tag, producer: 'ffmpeg', frame: 50, frames: 3000, paused: false, starting: !this.foreground.shown },

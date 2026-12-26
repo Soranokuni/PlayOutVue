@@ -14,7 +14,9 @@ export function createLiveLayer<Row>(send: (command: string) => Promise<unknown>
     const opening = shallowRef<LiveSource<Row> | null>(null);
     let turns = 0, answered = 0;
     const settle = (turn: number, now: LiveSource<Row> | null) => {
-        if (turn >= answered) [answered, source.value] = [turn, now];
+        if (turn < answered) return false;
+        [answered, source.value] = [turn, now];
+        return true;
     };
     return {
         source,
@@ -26,7 +28,7 @@ export function createLiveLayer<Row>(send: (command: string) => Promise<unknown>
         releaseButton() {
             for (const it of [opening.value, source.value]) if (it) it.by = 'row';
         },
-        /** For what clears it on another way: STOP, the first frame of a take, a new engine. */
+        /** For what clears it on another way: STOP, the first frame of a take, a new engine. `false`: a later turn was answered. */
         nextTurn: () => ++turns,
         isCleared: (turn: number) => settle(turn, null),
         async clear() {

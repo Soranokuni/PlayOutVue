@@ -56,8 +56,10 @@ describe('the live layer', () => {
         const take = layer.nextTurn();
         void play('button');
         await answer();
-        layer.isCleared(take);
+        expect(layer.isCleared(take)).toBe(false);
         expect(layer.last()?.by).toBe('button');
+        expect(layer.isCleared(layer.nextTurn())).toBe(true);
+        expect(layer.last()).toBeNull();
     });
 
     it('two answers that change places: the later turn counts', async () => {
