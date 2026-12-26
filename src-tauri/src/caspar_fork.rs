@@ -337,11 +337,22 @@ pub struct ForkOscState {
     pub frame: i64,
     fetch_in_flight: bool,
     last_fetch_ms: u64,
+    /// Last `offair` of the live layer that the window was told.
+    live_left_seq: Option<u64>,
 }
 
 impl ForkOscState {
     pub fn is_fork(&self) -> bool {
         self.mode == EngineMode::Fork
+    }
+
+    fn live_left(&mut self, message: ForkOscMessage) -> Option<EngineEvent> {
+        let ForkOscMessage::Event(event) = message else { return None };
+        if event.kind != "offair" || self.live_left_seq == Some(event.seq) {
+            return None;
+        }
+        self.live_left_seq = Some(event.seq);
+        Some(event)
     }
 
     /// Stock server: OSC fork addresses never arrive; drop any fork state.
@@ -476,6 +487,8 @@ pub struct EngineInstanceChanged {
     pub reason: String,
 }
 
+/// A source left the live layer, whoever took it off. The payload is its tag.
+const LIVE_LEFT_TOPIC: &str = "caspar://live-left";
 const EVENT_TOPIC: &str = "caspar://engine-event";
 const INSTANCE_TOPIC: &str = "caspar://engine-instance";
 
@@ -495,6 +508,21 @@ fn emit_instance<R: tauri::Runtime>(app: &tauri::AppHandle<R>, instance: Option<
     use tauri::Emitter;
     log::warn!("[CasparCG] Engine instance changed ({}): the queue is gone", reason);
     let _ = app.emit(INSTANCE_TOPIC, EngineInstanceChanged { instance, reason: reason.to_string() });
+}
+
+/// The live layer has no queue, so of its events only this one counts: the clip under it is seen again.
+/// The engine repeats its last event on every tick, and each is told once.
+pub fn observe_live<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &parking_lot::Mutex<crate::caspar::PlaybackStateInner>,
+    message: ForkOscMessage,
+) {
+    use tauri::Emitter;
+    let left = state.lock().fork.live_left(message);
+    if let Some(event) = left {
+        log::info!("[CasparCG] live source {} left ({})", event.tag, event.reason);
+        let _ = app.emit(LIVE_LEFT_TOPIC, event.tag);
+    }
 }
 
 /// After one OSC packet: emit the in-order events and start a gap fetch.
@@ -895,6 +923,21 @@ mod tests {
         assert_eq!(parse_fork_osc(1, 10, "/channel/1/stage/layer/20/event/seq", &[OscType::Long(4)]), None);
         assert_eq!(parse_fork_osc(1, 10, &format!("{}/event/bogus", P), &[]), None);
         assert_eq!(parse_fork_osc(1, 10, &format!("{}/event/onair", P), &[OscType::Long(1)]), None);
+    }
+
+    #[test]
+    fn a_source_that_leaves_the_live_layer_is_told_once() {
+        let mut state = ForkOscState::default();
+        let event = |kind: &str, seq: i64, tag: &str| {
+            let args = [OscType::Long(seq), OscType::Long(9), OscType::Long(9), OscType::String(tag.into()), OscType::String("clear".into())];
+            parse_fork_osc(1, 20, &format!("/channel/1/stage/layer/20/event/{kind}"), &args).unwrap()
+        };
+        let mut told = |message| state.live_left(message).map(|e| e.tag);
+        assert_eq!(told(event("onair", 1, "live:a")), None);
+        assert_eq!(told(event("offair", 2, "live:a")).as_deref(), Some("live:a"));
+        assert_eq!(told(event("offair", 2, "live:a")), None);
+        // A new engine counts from the start.
+        assert_eq!(told(event("offair", 1, "live:b")).as_deref(), Some("live:b"));
     }
 
     /// One tick of an AUTO hand-over latches `ended`, `offair` and `onair` in one bundle.

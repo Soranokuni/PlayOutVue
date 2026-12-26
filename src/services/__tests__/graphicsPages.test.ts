@@ -268,7 +268,7 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
             }
             if (args.cmd.startsWith('INFO')) return '201 INFO OK';
             meet(args.cmd);
-            engine.log.push(args.cmd.startsWith('PLAY 1-10 ') ? 'PLAY 1-10 clip' : args.cmd);
+            engine.log.push(args.cmd.startsWith('PLAY 1-10 ') ? 'PLAY 1-10 clip' : args.cmd.replace(/ TAG live:.*/, ' TAG live'));
             if (args.cmd === 'PLAY 1-10') {
                 engine.foreground = engine.waiting.shift() ?? '';
                 if (!engine.slow) firstFrame(engine.foreground);
@@ -390,6 +390,8 @@ async function take(id: string, items = show()) {
 const stop = async () => { await aether.casparPlayoutService.stop({ lowerGraphics: true }); };
 /** What went to the engine since the last look at it, graphics and playout alike. */
 const sent = () => engine.log.splice(0);
+/** With each connection: an Aether before this one may have left it off. */
+const SOUND = 'MIXER 1-10 VOLUME 1';
 const clean = () => { sent(); engine.screens = []; };
 const logos = () => [...new Set(engine.screens.map((s) => s.logos))].sort();
 const on = (...layers: number[]) => layers.map((layer) => engine.layers.get(layer)?.template ?? null);
@@ -734,7 +736,7 @@ describe('the logo on its own layer', () => {
         await take('a', items);
         event('ended', 'a', 'ended');
         await pass(3000);
-        expect(engine.log).toContain('PLAY 1-20 DECKLINK 1');
+        expect(engine.log).toContain('PLAY 1-20 DECKLINK 1 TAG live');
         expect(screen()).toEqual({ logos: 1, tag: 'live', rating: '12' });
         clean();
         await take('c', items);
@@ -1531,7 +1533,7 @@ describe('a restart', () => {
         engine.bootInfo = { previousHandled: false, previousCheckpoint: { onAir: null, graphics: engine.checkpoint.graphics } };
         clean();
         await start();
-        expect(sent()).toEqual(['CLEAR 31', 'CLEAR 34', 'UPDATE 30 none', 'CLEAR 32', 'ADD 32 none']);
+        expect(sent()).toEqual([SOUND, 'CLEAR 31', 'CLEAR 34', 'UPDATE 30 none', 'CLEAR 32', 'ADD 32 none']);
         expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
         expect(logos()).toEqual([1]);
     });
@@ -1662,7 +1664,7 @@ describe('a restart', () => {
     ])('of both while the logo stood alone, with a checkpoint of %s: only the logo shows, and both pages are there', async (_version, graphics) => {
         engine.bootInfo = { previousHandled: false, previousCheckpoint: { onAir: null, graphics: { crawlActive: false, crawlText: '', ...graphics } } };
         await start();
-        expect(sent()).toEqual(['CLEAR 31', 'CLEAR 34', 'CLEAR 30', 'CLEAR 32', 'ADD 30 none', 'ADD 32 none']);
+        expect(sent()).toEqual([SOUND, 'CLEAR 31', 'CLEAR 34', 'CLEAR 30', 'CLEAR 32', 'ADD 30 none', 'ADD 32 none']);
         expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
         await take('a');
         expect(engine.log.slice(3, 7)).toEqual(['CLEAR 31', 'CLEAR 34', 'UPDATE 30 movie', 'UPDATE 32 16 row a']);

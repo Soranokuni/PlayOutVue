@@ -22,6 +22,17 @@ export class ForkEngine {
     picture = '';
     /** What plays on layer 20, over the clip. */
     live = '';
+    /** Of layer 10, whatever plays there. */
+    volume = 1;
+    /** The longest time that layer 10 was seen and not heard. */
+    longestSilence = 0;
+    private silentSince = 0;
+    /** `MIXER 1-10 VOLUME 1` gets no answer, or is refused. */
+    refusesSound = () => false;
+    /** From `PLAY 1-20` to the first frame of the source. */
+    liveStartMs = 40;
+    /** Aether is told what leaves layer 20. */
+    tellLeft: (tag: string) => void = () => {};
     /** The rating on layer 32. */
     badge = '';
     log: string[] = [];
@@ -63,6 +74,7 @@ export class ForkEngine {
 
     /** The clip on air has shown its last frame. */
     private isOver = false;
+    private source: Clip | null = null;
     private awaited: Clip | null = null;
     private seq = 0;
     private wire: Promise<unknown> = Promise.resolve();
@@ -79,7 +91,7 @@ export class ForkEngine {
 
     /** Everything it had is gone. */
     crash() {
-        Object.assign(this, { isDown: true, foreground: null, waiting: [], picture: '', live: '', badge: '' });
+        Object.assign(this, { isDown: true, foreground: null, waiting: [], picture: '', live: '', badge: '', volume: 1, source: null });
     }
 
     private clip(tag: string, auto = false): Clip {
@@ -95,13 +107,46 @@ export class ForkEngine {
     }
 
     private runLine(line: any) {
-        if (line.kind === 'command') this.clear(Number(/^CLEAR 1-(\d+)$/.exec(line.cmd)![1]));
+        if (line.kind === 'command') this.sound(line.cmd) || this.clear(Number(/^CLEAR 1-(\d+)$/.exec(line.cmd)![1]));
         else if (line.layer === 32) this.badge = line.data.rating;
+    }
+
+    private sound(cmd: string) {
+        const volume = /^MIXER 1-10 VOLUME (\d)$/.exec(cmd);
+        if (volume) this.volume = Number(volume[1]);
+        this.listen();
+        return !!volume;
+    }
+
+    listen() {
+        const isSilent = !this.volume && !this.source?.shown && !!this.picture;
+        if (this.silentSince) this.longestSilence = Math.max(this.longestSilence, Date.now() - this.silentSince);
+        this.silentSince = isSilent ? this.silentSince || Date.now() : 0;
+    }
+
+    /** `CLEAR 1-20`, also of somebody else. */
+    dropLive() {
+        const gone = this.source;
+        [this.live, this.source] = ['', null];
+        // The lines of one frame belong together.
+        queueMicrotask(() => this.listen());
+        if (gone?.shown) setTimeout(() => this.tellLeft(gone.tag), this.eventMs());
+    }
+
+    private putLive(text: string) {
+        const [source, tag = ''] = text.split(' TAG ');
+        this.live = source!;
+        const mine = this.source = this.clip(tag);
+        setTimeout(() => {
+            if (this.source !== mine) return;
+            mine.shown = true;
+            mine.lines.forEach((line) => this.runLine(line));
+        }, this.liveStartMs);
     }
 
     private clear(layer: number) {
         this.log.push(`(clear ${layer})`);
-        if (layer === 20) this.live = '';
+        if (layer === 20) this.dropLive();
         if (layer === 32) this.badge = '';
         if (layer !== 10) return;
         this.awaited = null;
@@ -201,7 +246,7 @@ export class ForkEngine {
             }
             case 'caspar_fork_onair': {
                 // The item nearest to air. One that is on air already runs them at once.
-                const clip = [this.foreground, ...this.waiting].find((item) => item?.tag === args.tag);
+                const clip = (args.layer === 20 ? [this.source] : [this.foreground, ...this.waiting]).find((item) => item?.tag === args.tag);
                 if (clip?.shown) args.actions.forEach((line: any) => this.runLine(line));
                 else clip?.lines.push(...args.actions);
                 return args.actions.map(() => ({ code: clip ? 202 : 404, body: '' }));
@@ -221,13 +266,19 @@ export class ForkEngine {
                     return `201 INFO OK\r\n<channel><stage><layer><layer_${layer}><foreground><producer>${producer}</producer></foreground></layer_${layer}></layer></stage></channel>\r\n`;
                 }
                 if (text.startsWith('INFO')) return '201 INFO OK';
-                this.log.push(text);
+                if (text.startsWith('MIXER 1-10 VOLUME')) {
+                    if (this.refusesSound()) throw new Error('Error (code 501)');
+                    this.sound(text);
+                    return '202 OK';
+                }
+                this.log.push(text.split(' TAG ')[0]!);
                 if (text === 'PLAY 1-10') this.take();
                 else if (text.startsWith('PLAY 1-20 ')) {
                     // The old source stays when the new one is refused. An input opens once.
                     const input = (source: string) => source.split(' FORMAT')[0];
-                    if (text.slice(10) === this.refusedLive || (this.live && input(text.slice(10)) === input(this.live))) throw new Error('Error (code 404)');
-                    this.live = text.slice(10);
+                    const wanted = text.slice(10).split(' TAG ')[0]!;
+                    if (wanted === this.refusedLive || (this.live && input(wanted) === input(this.live))) throw new Error('Error (code 404)');
+                    this.putLive(text.slice(10));
                 } else if (text.startsWith('CLEAR 1-')) this.clear(Number(text.slice(8)));
                 return '202 OK';
             }

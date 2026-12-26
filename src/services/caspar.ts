@@ -55,6 +55,7 @@ import { PlaybackCoordinator, type PlaybackIntent } from '../lib/playbackCoordin
 import { onCasparProcessStateChange, type CasparProcessStatus } from './casparProcess';
 import { planEngineRecovery, type EngineLossSnapshot } from '../lib/engineRecovery';
 import { createLiveLayer } from '../lib/liveLayer';
+import { createLiveSound } from '../lib/liveSound';
 import {
     planRelaunchRecovery,
     rebaseOnEngineReplay,
@@ -848,7 +849,17 @@ let forkTakeTakenAt = 0;
 /** Longer than such a report is on its way. If the clock was set meanwhile, it counts no more. */
 const OLD_REPORT_MS = 5_000;
 let isOldReportPossible = false;
-const liveLayer = createLiveLayer<PlayoutItem>((command) => sendRawCommand(command), `CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}`, () => isCasparConnected.value);
+const SOUND_OF_CLIP = `MIXER ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.video} VOLUME`;
+const liveSound = createLiveSound({
+    isAble: () => isForkMode(),
+    isConnected: () => isCasparConnected.value,
+    mute: (tag) => attachForkOnair(tag, [{ kind: 'command', cmd: `${SOUND_OF_CLIP} 0` }], CASPAR_LAYERS.live),
+    restore: () => sendRawCommand(`${SOUND_OF_CLIP} 1`),
+    isLayerEmpty: async () => await probeLayerOccupancy(CASPAR_LAYERS.live) === 'empty',
+});
+const liveLayer = createLiveLayer<PlayoutItem>(
+    (command) => sendRawCommand(command), `CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}`, () => isCasparConnected.value, liveSound,
+);
 /** The source of the Live button is up. */
 export const isLiveActive = liveLayer.isButtonOn;
 /** The live row on its way has no graphics yet, or those of the fallback were drawn after them. */
@@ -875,6 +886,7 @@ let forkSyncDirty = false;
 let forkSyncIdle: Promise<void> = Promise.resolve();
 const forkReleasedAssets = new Map<string, number>();
 let engineEventUnlisten: (() => void) | null = null;
+let liveLeftUnlisten: (() => void) | null = null;
 let engineInstanceUnlisten: (() => void) | null = null;
 
 const advisorySvgCache = createAdvisorySvgCache(
@@ -1063,10 +1075,10 @@ async function forkComplianceActions(item: PlayoutItem, tag: string) {
     return { actions, record: { mode, addsTemplate, addsLogo, clearsLogo, ...style } };
 }
 
-async function attachForkOnair(tag: string, actions: OnairAction[]) {
+async function attachForkOnair(tag: string, actions: OnairAction[], layer: number = CASPAR_LAYERS.video) {
     const replies = await invoke<ForkReply[]>('caspar_fork_onair', {
         channel: PROGRAM_CHANNEL,
-        layer: CASPAR_LAYERS.video,
+        layer,
         tag,
         actions,
     });
@@ -1125,6 +1137,8 @@ async function forkTake(
     const extra: OnairAction[] = clearsLive
         ? [{ kind: 'command', cmd: `CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}` }]
         : [];
+    // On the same frame. Also when nothing is up any more, and the sound is not back yet.
+    if (liveSound.isOff() && (clearsLive || (!liveLayer.last() && hold.order === liveOrders))) extra.push({ kind: 'command', cmd: `${SOUND_OF_CLIP} 1` });
     const graphics = await forkComplianceActions(item, tag);
     await attachForkOnair(tag, [...extra, ...graphics.actions]);
     // A newer take clears this background before it loads its own.
@@ -2078,6 +2092,7 @@ export const __forkTestHooks = {
         forkReleasedAssets.clear();
     },
     handleEngineEvent,
+    liveLeft: liveSound.left,
     runForkSync,
     adoptForkOnAir: () => adoptForkOnAir(),
     syncIdle: () => forkSyncIdle,
@@ -2455,6 +2470,10 @@ const disposeFeedbackListener = async () => {
     if (prematureTransitionUnlisten) {
         try { prematureTransitionUnlisten(); } catch { /* ignore */ }
         prematureTransitionUnlisten = null;
+    }
+    if (liveLeftUnlisten) {
+        try { liveLeftUnlisten(); } catch { /* ignore */ }
+        liveLeftUnlisten = null;
     }
     if (engineEventUnlisten) {
         try { engineEventUnlisten(); } catch { /* ignore */ }
@@ -3051,6 +3070,10 @@ const ensureFeedbackListener = async () => {
             engineEventUnlisten = await listen<EngineEvent>('caspar://engine-event', (event) => {
                 handleEngineEvent(event.payload);
             });
+        }
+
+        if (!liveLeftUnlisten) {
+            liveLeftUnlisten = await listen<string>('caspar://live-left', (event) => liveSound.left(event.payload));
         }
 
         if (!engineInstanceUnlisten) {
@@ -4129,6 +4152,8 @@ const performHandshake = async () => {
     await sendRawCommandCore('INFO');
     await detectEngineMode();
     isCasparConnected.value = true;
+    // Of an Aether before this one, or lost with the connection.
+    if (isForkMode()) liveSound.look();
     reconnectAttempt = 0;
     clearReconnectTimer();
     startHeartbeat();
