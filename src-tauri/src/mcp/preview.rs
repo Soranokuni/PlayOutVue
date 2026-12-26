@@ -280,22 +280,28 @@ mod browser {
         }
     }
 
-    /// What plays goes first on a busy PC.
+    /// What plays goes first on a busy PC. The last failure, after all of them were tried.
     unsafe fn stand_back(environment: &ICoreWebView2Environment) -> windows::core::Result<()> {
         // SAFETY: the list is ours, and each process is opened and closed here.
         unsafe {
             let all = environment.cast::<ICoreWebView2Environment8>()?.GetProcessInfos()?;
             let mut count = 0;
             all.Count(&mut count)?;
-            for index in 0..count {
+            let lower = |index| {
                 let mut pid = 0;
                 all.GetValueAtIndex(index)?.ProcessId(&mut pid)?;
                 let process = OpenProcess(PROCESS_SET_INFORMATION, false, u32::try_from(pid).unwrap_or_default())?;
                 let is_set = SetPriorityClass(process, BELOW_NORMAL_PRIORITY_CLASS);
                 let _ = CloseHandle(process);
-                is_set?;
+                is_set
+            };
+            let mut last = Ok(());
+            for index in 0..count {
+                if let Err(why) = lower(index) {
+                    last = Err(why);
+                }
             }
-            Ok(())
+            last
         }
     }
 
