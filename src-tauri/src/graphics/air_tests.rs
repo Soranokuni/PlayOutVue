@@ -458,13 +458,16 @@ async fn a_take_without_a_reply_is_not_on_air() {
         tokio::time::sleep(LEFT).await;
         assert!(fake.picture().is_empty());
 
-        // In the place of another one: that one is still the answer, and the engine is put right.
+        // In the place of another one: the one asked for last is there after the next check, and the
+        // older one never comes back over it.
         take(&air, &fake, &a).await.unwrap();
+        fake.state().log.clear();
         fake.state().lose = Some(("ADD", did_run));
         take(&air, &fake, &b).await.unwrap_err();
-        assert_eq!(titles(&air), one(36, "a"));
+        assert!(air.on_air().is_empty() && fake.state().log.is_empty(), "nobody knows which one is up");
         air.reconcile(&fake).await;
-        assert_eq!(fake.picture(), one(36, "a"));
+        assert_eq!((fake.picture(), titles(&air)), (one(36, "b"), one(36, "b")));
+        assert_eq!(fake.state().log.len(), 1);
         fake.orders();
         air.reconcile(&fake).await;
         assert!(fake.orders().is_empty());
@@ -1182,13 +1185,13 @@ async fn what_the_engine_still_has_stays_however_old_it_is() {
     air.reconcile(&fake).await;
     assert_eq!((fake.orders(), air.on_air()), (vec!["ADD 37".to_string()], vec![up]));
 
-    // The reply to a command was lost: the page is loaded again, as ever.
+    // The reply to a command was lost: the page is loaded again, with what was asked for last.
     fake.state().lose = Some(("UPDATE", false));
     take(&air, &fake, &fake.save("breaking", "b")).await.unwrap_err();
     fake.pass(3 * HOUR);
     fake.orders();
     air.reconcile(&fake).await;
-    assert_eq!((fake.orders(), titles(&air)), (vec!["ADD 37".to_string()], one(37, "a")));
+    assert_eq!((fake.orders(), titles(&air)), (vec!["ADD 37".to_string()], one(37, "b")));
 }
 
 #[tokio::test]
@@ -1362,4 +1365,80 @@ async fn a_layer_that_the_engine_does_not_tell_about_keeps_an_old_graphic() {
     air.reconcile(&fake).await;
     assert!(fake.orders().is_empty());
     assert_eq!(titles(&air), one(37, "a"));
+}
+
+/// Both are in the checkpoint, and the one that was taken last is too old to come back: the other
+/// one was thrown away for it, and the place stayed empty.
+#[tokio::test]
+async fn one_that_is_too_old_does_not_take_the_place_of_the_other() {
+    let fake = Fake::new();
+    let now = fake.now();
+    let shown = |layer: u16, title: &str, since: i64, seen_at: i64| Shown {
+        graphic: AirGraphic { layer, id: title.into(), version: 1, kind: "x".into(), name: title.into(), title: title.into(), since, requested_by: String::new() },
+        data: json!({ "title": title }),
+        seen_at,
+    };
+    for (old, young) in [(36, 37), (37, 36)] {
+        fake.restart();
+        let air = Air::new(vec![shown(old, "old", now - 20 * 60 * SECOND, now - 15 * 60 * SECOND), shown(young, "young", now - 40 * 60 * SECOND, now - 30 * SECOND)]);
+        air.reconcile(&fake).await;
+        assert_eq!((fake.picture(), titles(&air)), (one(young, "young"), one(young, "young")));
+        // Both young: the one taken last.
+        fake.restart();
+        let air = Air::new(vec![shown(old, "last", now - SECOND, now - SECOND), shown(young, "first", now - 40 * SECOND, now - SECOND)]);
+        air.reconcile(&fake).await;
+        assert_eq!((fake.picture(), titles(&air)), (one(old, "last"), one(old, "last")));
+        // The engine still has the old one: it stays.
+        let air = Air::new(vec![shown(old, "last", now - 20 * 60 * SECOND, now - 15 * 60 * SECOND), shown(young, "first", now - 40 * 60 * SECOND, now - SECOND)]);
+        air.reconcile(&fake).await;
+        assert_eq!(titles(&air), one(old, "last"));
+        // At the same moment: breaking news.
+        fake.restart();
+        let air = Air::new(vec![shown(old, "one", now - SECOND, now - SECOND), shown(young, "other", now - SECOND, now - SECOND)]);
+        air.reconcile(&fake).await;
+        assert_eq!(titles(&air).iter().map(|(layer, _)| *layer).collect::<Vec<_>>(), [37]);
+    }
+}
+
+/// Nobody knows which of the two is up: both ways down take it off, and it does not come back.
+#[tokio::test]
+async fn a_take_with_a_lost_reply_can_be_lowered() {
+    for (is_stop, did_run) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (fake, air) = (Fake::new(), Air::default());
+        take(&air, &fake, &fake.save("lower_third", "a")).await.unwrap();
+        fake.state().lose = Some(("ADD", did_run));
+        take(&air, &fake, &fake.save("next_up", "b")).await.unwrap_err();
+        fake.orders();
+        if is_stop {
+            air.all_down(&fake, true).await.unwrap();
+        } else {
+            air.down(&fake, 36).await.unwrap();
+        }
+        assert_eq!(fake.orders()[0], "STOP 36");
+        tokio::time::sleep(LEFT).await;
+        air.reconcile(&fake).await;
+        assert!(fake.picture().is_empty() && air.on_air().is_empty() && fake.state().kept.is_empty(), "stop {is_stop}, ran {did_run}");
+    }
+}
+
+/// Title and breaking news: the engine has room for both layers, and the place only for one.
+#[tokio::test]
+async fn a_take_with_a_lost_reply_takes_the_place_of_the_one_beside_it() {
+    for (first, second, from, to) in [("lower_third", "breaking", 36, 37), ("breaking", "lower_third", 37, 36)] {
+        for (did_run, restarts) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("{first}, then {second}, ran {did_run}, new engine {restarts}");
+            let (fake, air) = (Fake::new(), Air::default());
+            take(&air, &fake, &fake.save(first, "a")).await.unwrap();
+            fake.state().log.clear();
+            fake.state().lose = Some(("ADD", did_run));
+            take(&air, &fake, &fake.save(second, "b")).await.unwrap_err();
+            assert_eq!(titles(&air), one(from, "a"), "{case}");
+            if restarts {
+                fake.restart();
+            }
+            air.reconcile(&fake).await;
+            tokio::time::sleep(LEFT).await;
+            assert_eq!((fake.picture(), titles(&air)), (one(to, "b"), one(to, "b")), "{case}");
+        }
+    }
 }

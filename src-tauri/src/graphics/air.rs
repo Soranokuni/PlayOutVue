@@ -123,6 +123,8 @@ struct Slot {
     doubt: bool,
     /// The operator asked for it to come down, and no reply came. The next check does it.
     leaving: bool,
+    /// The reply to its take was lost. The log hears of it when it is known to be on air.
+    is_unlogged: bool,
     /// How many times a page was loaded. The clear after a down compares it.
     loads: u64,
     /// The connection on which it was confirmed.
@@ -280,13 +282,6 @@ impl Air {
             sent = add(station, layer, &data).await;
             loads += 1;
         }
-        if let Err(failure) = sent {
-            if matches!(failure, Failure::Lost(_)) {
-                self.set(station, layer, Slot { doubt: true, ..slot });
-            }
-            return Err(failure.why());
-        }
-
         let is_same = before.as_ref().is_some_and(|g| g.id == content.graphic.id && g.version == content.content.version);
         let other = other_of_place(layer);
         let beside = other.and_then(|other| self.slot(other).up).map(|shown| shown.graphic);
@@ -305,11 +300,33 @@ impl Air {
                 requested_by: plain(requested_by, MAX_REQUESTER_CHARS),
             },
         };
+        if let Err(failure) = sent {
+            if matches!(failure, Failure::Lost(_)) {
+                // In the place of another one: the engine may have either. The one that was asked for
+                // last is put there by the next check, and not the one that it was to replace.
+                let next = if !is_same && (slot.up.is_some() || beside.is_some()) {
+                    Slot {
+                        up: Some(Shown { graphic, data, seen_at: station.now() }),
+                        confirmed: false,
+                        doubt: true,
+                        leaving: false,
+                        is_unlogged: true,
+                        ..slot
+                    }
+                } else {
+                    Slot { doubt: true, ..slot }
+                };
+                self.set(station, layer, next);
+            }
+            return Err(failure.why());
+        }
+
         self.set(station, layer, Slot {
             up: Some(Shown { graphic: graphic.clone(), data, seen_at: station.now() }),
             confirmed: true,
             doubt: false,
             leaving: false,
+            is_unlogged: false,
             loads,
             connection: station.connection(),
         });
@@ -439,10 +456,11 @@ impl Air {
     async fn check<S: Station>(&self, station: &S, layers: Vec<u16>) -> Vec<(u16, Option<Slot>)> {
         let mut unknown = Vec::new();
         let look = station.look().await;
-        let beaten = {
-            let [title, breaking] = SAME_PLACE.map(|layer| self.slot(layer).up.map(|shown| shown.graphic));
-            title.zip(breaking).map(|(title, breaking)| if title.since > breaking.since { breaking.layer } else { title.layer })
-        };
+        let since = |layer| self.slot(layer).up.map(|shown| shown.graphic.since);
+        // Of two in the same place the one taken last goes first: if it is too old to come back,
+        // the other one may.
+        let mut layers = layers;
+        layers.sort_by_key(|layer| std::cmp::Reverse(other_of_place(*layer).and_then(|_| since(*layer))));
         for layer in layers {
             let found = match station.send(format!("INFO {PROGRAM_CHANNEL}-{layer}")).await {
                 Ok(reply) if reply.is_ok() => find_on_layer(&reply.body, layer),
@@ -464,7 +482,11 @@ impl Air {
                 }
                 continue;
             };
-            if beaten == Some(layer) || slot.leaving {
+            let is_beaten = other_of_place(layer).and_then(since).is_some_and(|other| {
+                // At the same moment: breaking news.
+                other > up.graphic.since || (other == up.graphic.since && layer == SAME_PLACE[0])
+            });
+            if is_beaten || slot.leaving {
                 match found {
                     Found::Ours => {
                         if let Err(why) = self.lower(station, layer, false, "operator").await {
@@ -503,6 +525,7 @@ impl Air {
                             confirmed: true,
                             doubt: false,
                             leaving: false,
+                            is_unlogged: false,
                             loads: slot.loads + 1,
                             connection: station.connection(),
                         },
@@ -513,6 +536,9 @@ impl Air {
                             Slot { confirmed: false, ..slot }
                         }
                     };
+                    if slot.is_unlogged && next.confirmed {
+                        log(station, &up.graphic, "replace", &up.graphic.requested_by);
+                    }
                     self.set(station, layer, next);
                 }
                 Found::Other => {

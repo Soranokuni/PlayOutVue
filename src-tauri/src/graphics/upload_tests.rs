@@ -372,7 +372,11 @@ fn a_plain_doctype_is_taken_out_and_the_rest_is_what_it_was() {
     let drawing = svg(r#"<rect width="4" height="4"/>"#);
     let stored = |text: &str| desk.bank.read_asset(&desk.import(text.as_bytes()).unwrap().asset.sha256).unwrap();
     for doctype in [illustrator, "<!DOCTYPE svg>", "<!DOCTYPE svg SYSTEM 'a>b'>"] {
-        assert_eq!(stored(&format!("{start}{doctype}\r\n{drawing}")), format!("{start}\r\n{drawing}").as_bytes(), "{doctype}");
+        assert_eq!(stored(&format!("{start}{doctype}\r\n{drawing}")), format!("{start}{drawing}").as_bytes(), "{doctype}");
+        assert_eq!(stored(&format!("{doctype}\n{drawing}")), drawing.as_bytes(), "{doctype}");
+        assert_eq!(stored(&format!("\u{feff}{doctype}\n{drawing}")), format!("\u{feff}{drawing}").as_bytes(), "{doctype}");
+        // On the line of something else: that line keeps its end.
+        assert_eq!(stored(&format!("<!-- a -->{doctype}\n{drawing}")), format!("<!-- a -->\n{drawing}").as_bytes(), "{doctype}");
         assert_eq!(stored(&format!("{doctype}{drawing}")), drawing.as_bytes(), "{doctype}");
     }
     // The size is that of the file as it came.
