@@ -8,7 +8,13 @@ import { ForkEngine, seeded } from './forkEngine';
  * row on air, a connection that is still being made, a report of the engine that comes late.
  */
 let engine: ForkEngine;
-vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn((cmd: string, args?: any) => engine.invoke(cmd, args)) }));
+/** What Aether wrote for the next one, and what that one reads. */
+let checkpoints: any[] = [];
+let boot: any = null;
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn((cmd: string, args?: any) => {
+    if (cmd === 'recovery_checkpoint_update') checkpoints.push(args);
+    return cmd === 'recovery_boot_info' ? Promise.resolve(boot) : engine.invoke(cmd, args);
+}) }));
 vi.mock('@tauri-apps/api/event', () => ({
     listen: vi.fn(async () => () => {}),
     emit: vi.fn().mockResolvedValue(undefined),
@@ -83,6 +89,8 @@ beforeEach(() => {
     for (const level of ['info', 'warn', 'error'] as const) vi.spyOn(console, level).mockImplementation(() => {});
     engine = new ForkEngine();
     edited = null;
+    checkpoints = [];
+    boot = null;
 });
 afterEach(() => {
     aether.isCasparConnected.value = false;
@@ -1874,6 +1882,9 @@ describe('at random', () => {
     }, 300_000);
 });
 
+/** A line of the log that puts something on air. */
+const isShown = (line: string) => /^(PLAY 1-20|LOADBG|--) /.test(line);
+
 describe('with a fallback, the end of the rundown is never black', () => {
     const black: string[] = [];
     const watch = async (ms: number) => { for (let at = 0; at < ms; at += 10) { await pass(10); if (!engine.onAir && !engine.live) black.push(`${at}`); } };
@@ -2199,7 +2210,7 @@ describe('with a fallback, the end of the rundown is never black', () => {
         const isLeftUp = !!marked;
         expect([engine.onAir, engine.live, engine.badge], engine.log.join(', ')).toEqual(['b', isLeftUp ? 'DECKLINK L' : '', isLeftUp ? '18' : '12']);
         // b is the row on air again, so L comes after it in its turn. Then nothing is left, and L stays up.
-        expect(aether.__forkTestHooks.state().currentKey).toBe(isLeftUp ? null : 'b');
+        expect(aether.__forkTestHooks.state().currentKey).toBe(isLeftUp ? 'L' : 'b');
         const at = engine.log.length;
         await pass(60_000);
         expect(engine.log.slice(at).filter((line) => line === 'PLAY 1-20 DECKLINK L')).toHaveLength(isLeftUp ? 0 : 1);
@@ -2214,10 +2225,9 @@ describe('with a fallback, the end of the rundown is never black', () => {
         engine.log = [];
         take('L');
         await pass(150_000);
-        const isShown = (line: string) => /^(PLAY 1-20|LOADBG|--) /.test(line);
         expect(engine.log.filter(isShown)).toEqual(['PLAY 1-20 DECKLINK L', 'PLAY 1-20 DECKLINK N', '-- fallback', 'PLAY 1-20 DECKLINK L']);
         // N is marked by now, and nothing takes L off: it stays up over the fallback, as any live row at the end.
-        expect([engine.onAir, engine.live, engine.badge, aether.__forkTestHooks.state().currentKey]).toEqual(['fallback', 'DECKLINK L', '18', null]);
+        expect([engine.onAir, engine.live, engine.badge, aether.__forkTestHooks.state().currentKey]).toEqual(['fallback', 'DECKLINK L', '18', 'L']);
     });
     for (const after of [0, 10, 20, 30, 40, 60, 100]) it(`a marked last row is taken ${after} ms after the cut from b to c: c keeps its badge`, async () => {
         await setUp('b');
@@ -2258,7 +2268,7 @@ describe('with a fallback, the end of the rundown is never black', () => {
         await pass(30_000);
         expect([engine.onAir, engine.live, engine.badge], engine.log.join(', ')).toEqual(['fallback', 'DECKLINK L', '12']);
     });
-    it('L stayed up at the end, and the source of the Live button is refused: its badge goes with it', async () => {
+    it('L stayed up at the end, and the source of the Live button is refused: L comes back', async () => {
         await setUp('b');
         engine.clipMs = (row) => (row === 'fallback' ? 60_000 : 8000);
         await edit((rows) => rows.filter((item) => 'abL'.includes(item.id)).map((item) => (item.id === 'L' ? { ...item, plannedDuration: 5 } : item)));
@@ -2271,7 +2281,115 @@ describe('with a fallback, the end of the rundown is never black', () => {
         engine.refusedLive = 'STUDIO';
         void aether.casparPlayoutService.cutToLive!().catch(() => {});
         await pass(3000);
-        expect([engine.onAir, engine.live, engine.badge], engine.log.join(', ')).toEqual(['fallback', '', 'none']);
+        expect([engine.onAir, engine.live, engine.badge], engine.log.join(', ')).toEqual(['fallback', 'DECKLINK L', '18']);
+    });
+    describe('a live row stays up after its time', () => {
+        /** The engine shows its fallback under it. */
+        const held = async () => {
+            await setUp('b');
+            engine.clipMs = (row) => (row === 'fallback' ? 600_000 : 12_000);
+            await edit((rows) => rows.filter((item) => 'abL'.includes(item.id)).map((item) => (item.id === 'L' ? { ...item, plannedDuration: 5 } : item)));
+            take('b');
+            await pass(1000);
+            take('L');
+            await pass(20_000);
+            expect([engine.onAir, engine.live, engine.badge, aether.isCasparPlaying.value, aether.__forkTestHooks.state().currentKey], engine.log.join(', ')).toEqual(['fallback', 'DECKLINK L', '18', true, 'L']);
+            engine.log = [];
+        };
+        const onScreen = async () => {
+            const { useRundownStore } = await import('../../stores/rundown');
+            return { row: aether.__forkTestHooks.state().currentKey, clock: useRundownStore().playbackCountdownStr };
+        };
+        it('a row that is added under it waits for a take, and the clock does not go below zero', async () => {
+            await held();
+            await edit(() => [...edited!, ROWS().find((item) => item.id === 'c')!]);
+            await pass(60_000);
+            expect(engine.log.filter(isShown)).toEqual([]);
+            expect([engine.live, engine.badge, await onScreen()]).toEqual(['DECKLINK L', '18', { row: 'L', clock: '' }]);
+            take('c');
+            await pass(3000);
+            expect(now(), engine.log.join(', ')).toMatchObject({ clip: 'c', live: '', badge: '8', row: 'c' });
+        });
+        it('the connection is lost and comes back: L goes on, and is not sent again', async () => {
+            await held();
+            await edit(() => [...edited!, ROWS().find((item) => item.id === 'c')!]);
+            aether.isCasparConnected.value = false;
+            await pass(500);
+            void aether.casparPlayoutService.connect();
+            await pass(60_000);
+            expect(engine.log.filter(isShown)).toEqual([]);
+            expect([engine.live, engine.badge, (await onScreen()).row]).toEqual(['DECKLINK L', '18', 'L']);
+        });
+        for (const isClean of [true, false]) it(`Aether ${isClean ? 'closes' : 'crashes'} and opens again: nothing comes by itself`, async () => {
+            await held();
+            await edit(() => [...edited!, ROWS().find((item) => item.id === 'c')!]);
+            await pass(1000);
+            const { context } = checkpoints.at(-1)!;
+            expect(context.onAir.uuid).toBe('L');
+            boot = {
+                previousHandled: false, crashLoop: false, previousSession: { clean: isClean },
+                previousCheckpoint: { writtenAtMs: Date.now(), onAir: { ...context.onAir, positionMs: 20_000, paused: false }, graphics: context.graphics },
+            };
+            const rows = edited!;
+            aether.isCasparConnected.value = false;
+            await open();
+            const { useRundownStore } = await import('../../stores/rundown');
+            useRundownStore().playlists[0]!.items = rows;
+            void aether.casparPlayoutService.connect();
+            await pass(60_000);
+            expect(engine.log.filter(isShown)).toEqual([]);
+            expect([engine.live, engine.badge]).toEqual(['DECKLINK L', '18']);
+        });
+        it('the engine starts again: L comes back, and stays', async () => {
+            await held();
+            engine.crash();
+            aether.casparPlayoutService.handleProcessStateEvent!({ state: 'crashed', exitCode: 1 } as any);
+            aether.isCasparConnected.value = false;
+            await pass(500);
+            engine.isDown = false;
+            aether.__forkTestHooks.engineInstanceChanged('test');
+            void aether.casparPlayoutService.connect();
+            await pass(60_000);
+            expect(engine.log.filter(isShown)).toEqual(['PLAY 1-20 DECKLINK L']);
+            expect([engine.live, engine.badge, (await onScreen()).row]).toEqual(['DECKLINK L', '18', 'L']);
+        });
+    });
+    it('Live over b, the last row is refused, Skip, and the way back: b keeps its row and its badge', async () => {
+        await setUp('g');
+        engine.clipMs = (row) => (row === 'fallback' ? 60_000 : 30_000);
+        await edit((rows) => rows.filter((item) => 'abg'.includes(item.id)));
+        await studio();
+        take('b');
+        await pass(1000);
+        void aether.casparPlayoutService.cutToLive!();
+        await pass(1000);
+        take('g');
+        await pass(2000);
+        void aether.advanceNext(false);
+        await pass(2000);
+        void aether.casparPlayoutService.returnFromLive!();
+        await pass(2000);
+        expect(now(), engine.log.join(', ')).toMatchObject({ clip: 'b', live: '', badge: '12', row: 'b' });
+        await pass(40_000);
+        expect([engine.onAir, engine.badge, aether.isCasparPlaying.value], engine.log.join(', ')).toEqual(['fallback', 'none', false]);
+    });
+    for (const seconds of [600, 5]) it(`b ended under L (${seconds} s), Live, a marked last row, and the way back: the screen does not say that it plays`, async () => {
+        await setUp('b');
+        engine.clipMs = (row) => (row === 'fallback' ? 600_000 : 8000);
+        await edit((rows) => rows.filter((item) => 'abLg'.includes(item.id)).map((item) => (item.id === 'L' ? { ...item, plannedDuration: seconds } : item.id === 'g' ? { ...item, ingestorStatus: 'error' } : item)));
+        await studio();
+        take('b');
+        await pass(1000);
+        take('L');
+        await pass(12_000);
+        void aether.casparPlayoutService.cutToLive!();
+        await pass(1000);
+        take('g');
+        await pass(1000);
+        void aether.casparPlayoutService.returnFromLive!();
+        await pass(10_000);
+        expect(now(), engine.log.join(', ')).toMatchObject({ clip: 'fallback', live: '', badge: 'none', row: null });
+        expect(aether.isCasparPlaying.value).toBe(false);
     });
     it('without a fallback it ends as before', async () => {
         await setUp('N');

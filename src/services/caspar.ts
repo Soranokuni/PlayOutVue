@@ -1165,6 +1165,7 @@ interface TakeHold {
     /** The row on air ended meanwhile. It counts only if the take does not get there. */
     ended?: EngineEvent;
     hasFailed?: boolean;
+    endsRundown?: boolean;
     /** `liveOrders` as it began. The source of a Live button that was pressed later stays. */
     order: number;
 }
@@ -1295,7 +1296,8 @@ async function whileTaking<T>(token: number, take: (hold: TakeHold) => Promise<T
         if (forkTakeInWork === mine) {
             forkTakeInWork = null;
             runHeldSync();
-            if (mine.hasFailed && token === playToken) await followEngine(mine.ended);
+            if (mine.endsRundown && token === playToken) await endRundown();
+            else if (mine.hasFailed && token === playToken) await followEngine(mine.ended);
         }
     }
 }
@@ -1835,25 +1837,40 @@ async function forgetMissingPages(reason: string): Promise<void> {
     }));
 }
 
+/** Nothing follows the live row that is up: it stays the row on air. */
+async function keepLiveRow(item: PlayoutItem): Promise<void> {
+    const key = queueKey(item);
+    claimCurrentKey(key);
+    isOffAir = false;
+    isCasparPlaying.value = true;
+    useRundownStore().setOnAirPlayingItemById(key);
+    onAdvanceCallback?.(key);
+    pushCheckpoint('');
+    await casparPlayoutService.applyComplianceForItem?.(findLiveItemById(key) ?? item);
+}
+
 /**
- * Every end of the rundown that is not a STOP of the operator: the last row ended, failed or was
- * deleted. The engine already shows its fallback or its fillers, and they stay. Without one: `stop`.
+ * The rundown does not end while something of ours is on air. Every end of it that is not a STOP of
+ * the operator comes here: the last row ended, failed or was deleted. The engine already shows its
+ * fallback or its fillers, and they stay. Without one: `stop`.
  */
 async function endRundown(): Promise<void> {
     const token = playToken;
     let isFallbackLeft = shouldFinishOnFallback();
-    if (isFallbackLeft && !isFallbackTag(forkForegroundTag)) {
-        // The operator skipped what is behind a clip that still plays: it goes on, and its own end comes here again.
-        const isPlaying = () => !!lastClip && !lastClip.ended;
-        // Or took a row that cannot play: as after any take that failed (`followEngine`).
-        if (isTakeOnItsWay() && (lastClip || forkPendingTakeTag)) {
-            forkTakeInWork!.hasFailed = true;
+    if (isFallbackLeft) {
+        // A take of a row that cannot play: asked again when that take is out of the way.
+        if (isTakeOnItsWay()) {
+            forkTakeInWork!.endsRundown = true;
             return;
         }
-        // Under a live row nobody sees it: that row stays.
-        if (isPlaying() && !await isLiveUp() && await adoptForkOnAir() && isPlaying()) return;
+        // It does not end while something of ours is on air: a live row, or a clip, whose own end comes here again.
+        const isLive = await isLiveUp();
+        if (token !== playToken) return;
+        const live = isLive ? liveLayer.last() : null;
+        if (live?.by === 'row' && live.item && queueContainsKey(queuedItems, queueKey(live.item))) return keepLiveRow(live.item);
+        if (!isFallbackTag(forkForegroundTag) && await adoptForkOnAir() && !lastClip?.ended) return;
         // After a clip the fallback is there, or needs a moment to open. If none played since the last STOP, it does not come by itself.
-        if (!lastClip && !fallbackHealth.rundownFinished) isFallbackLeft = await isLiveUp() || await probeLayerOccupancy(CASPAR_LAYERS.video) !== 'empty';
+        if (!isLive && !lastClip && !fallbackHealth.rundownFinished) isFallbackLeft = await probeLayerOccupancy(CASPAR_LAYERS.video) !== 'empty';
         if (token !== playToken) return;
     }
     if (isFallbackLeft) {
