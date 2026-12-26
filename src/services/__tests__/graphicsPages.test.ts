@@ -2754,6 +2754,18 @@ describe('the graphics of the bar, which Rust keeps', () => {
             await leaving;
             expect(engine.bar).toEqual([DOWN]);
         });
+
+        it('a Disconnect that ends late leaves the connection that was asked for meanwhile', async () => {
+            engine.delay = 200;
+            const leaving = aether.casparPlayoutService.disconnect();
+            await pass(100);
+            const connecting = aether.casparPlayoutService.connect!();
+            await atRest();
+            engine.delay = 0;
+            await atRest();
+            await Promise.all([leaving, connecting]);
+            expect(aether.isCasparConnected.value).toBe(true);
+        });
     });
 
     it('come down only from the two STOP buttons and from Disconnect', () => {

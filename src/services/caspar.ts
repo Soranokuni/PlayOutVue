@@ -5293,6 +5293,8 @@ export const casparPlayoutService: PlayoutService = {
         stopHeartbeat();
         reconnectAttempt = 0;
         await this.stop({ lowerGraphics: true });
+        // It can take long if the engine hangs. A connection that was asked for meanwhile stays.
+        if (reconnectRequested) return;
         isCasparConnected.value = false;
         await disposeFeedbackListener();
     },
