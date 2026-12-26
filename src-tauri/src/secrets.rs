@@ -405,11 +405,12 @@ mod tests {
     #[derive(Default)]
     struct Shelf {
         kept: Mutex<HashMap<String, String>>,
-        /// Fails to write; keeps something else than it was given; fails to read; takes its time.
+        /// Fails to write; keeps something else than it was given; fails to read; takes its time; fails to delete.
         refuses: Mutex<bool>,
         garbles: Mutex<bool>,
         blind: Mutex<bool>,
         slow: Mutex<bool>,
+        clings: Mutex<bool>,
     }
 
     struct Fake(Arc<Shelf>);
@@ -433,6 +434,9 @@ mod tests {
             Ok(())
         }
         fn delete(&self, target: &str) -> Result<(), String> {
+            if *self.0.clings.lock() {
+                return Err("cannot delete".into());
+            }
             self.0.kept.lock().remove(target);
             Ok(())
         }
@@ -443,10 +447,13 @@ mod tests {
             Self { vault: Box::new(Fake(Arc::default())), target: "own".into() }
         }
 
-        /// The second makes it refuse to save.
-        pub fn that_can_fail() -> (Self, impl Fn()) {
+        /// The second says whether it refuses to save, and to delete.
+        pub fn that_can_fail() -> (Self, impl Fn(bool, bool)) {
             let shelf = Arc::<Shelf>::default();
-            (Self { vault: Box::new(Fake(shelf.clone())), target: "own".into() }, move || *shelf.refuses.lock() = true)
+            (Self { vault: Box::new(Fake(shelf.clone())), target: "own".into() }, move |save, delete| {
+                *shelf.refuses.lock() = save;
+                *shelf.clings.lock() = delete;
+            })
         }
     }
 

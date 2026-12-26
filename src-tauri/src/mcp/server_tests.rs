@@ -15,11 +15,14 @@ use tokio::sync::Semaphore;
 struct Slow {
     gate: Semaphore,
     inside: AtomicUsize,
+    /// How many are being worked on now.
+    now: Arc<()>,
 }
 
 impl Backend for Slow {
     fn call<'a>(&'a self, tool: &'static ToolInfo, _: Value, caller: &'a Caller) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async move {
+            let _now = self.now.clone();
             self.inside.fetch_add(1, Ordering::SeqCst);
             let _open = self.gate.acquire().await;
             Ok(json!({ "tool": tool.name, "client": caller.client }))
@@ -40,26 +43,36 @@ impl Bench {
     fn new(gate: usize, limits: Limits) -> Self {
         let door = Arc::new(Door::new(OwnKey::in_memory()));
         let token = door.new_token(Permission::Prepare).unwrap();
-        let backend = Arc::new(Slow { gate: Semaphore::new(gate), inside: AtomicUsize::new(0) });
+        let backend = Arc::new(Slow { gate: Semaphore::new(gate), inside: AtomicUsize::new(0), now: Arc::default() });
         let actions = Arc::<Actions>::default();
         let handler = Handler { backend: backend.clone(), actions: actions.clone() };
         let server = start(0, door.clone(), handler, limits).unwrap();
         Self { door, backend, actions, port: server.port, server: Some(server), token }
     }
 
-    async fn ask(&self, method: &str, params: Value) -> (u16, Value) {
-        let answer = reqwest::Client::new()
+    fn post(&self) -> reqwest::RequestBuilder {
+        reqwest::Client::new()
             .post(format!("http://127.0.0.1:{}/mcp", self.port))
             .bearer_auth(&self.token)
             .header("accept", "application/json, text/event-stream")
             .header("user-agent", "claude-code/9.9 (test)")
-            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }))
-            .send()
-            .await
-            .unwrap();
+    }
+
+    async fn ask(&self, method: &str, params: Value) -> (u16, Value) {
+        let answer = self.post().json(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params })).send().await.unwrap();
         let code = answer.status().as_u16();
         let text = answer.text().await.unwrap();
         (code, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+    }
+
+    async fn has_ended(&self) -> bool {
+        for _ in 0..200 {
+            if Arc::strong_count(&self.backend.now) == 1 {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        false
     }
 
     /// Writes `head` and nothing more. The status of the answer, or 0 when the connection just closed.
@@ -87,8 +100,12 @@ impl Drop for Bench {
     }
 }
 
-const QUICK: Limits =
-    Limits { head: Duration::from_millis(300), body: Duration::from_millis(300), answer: Duration::from_millis(600) };
+const QUICK: Limits = Limits {
+    head: Duration::from_millis(300),
+    body: Duration::from_millis(300),
+    answer: Duration::from_millis(600),
+    connection: Duration::from_millis(1000),
+};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_says_hello_sees_the_tools_and_uses_one() {
@@ -96,6 +113,14 @@ async fn a_client_says_hello_sees_the_tools_and_uses_one() {
     let hello = json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } });
     let (code, answer) = bench.ask("initialize", hello).await;
     assert_eq!((code, &answer["result"]["serverInfo"]["name"]), (200, &json!("aether")), "{answer}");
+
+    // Of a newer client, and what it says after the hello.
+    let newer = json!({ "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } });
+    let (code, answer) = bench.ask("initialize", newer).await;
+    assert_eq!((code, &answer["result"]["protocolVersion"]), (200, &json!("2025-11-25")), "{answer}");
+    let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+    let answer = bench.post().json(&note).send().await.unwrap();
+    assert_eq!((answer.status().as_u16(), answer.text().await.unwrap().as_str()), (202, ""));
 
     let (_, answer) = bench.ask("tools/list", json!({})).await;
     let tools = answer["result"]["tools"].as_array().unwrap_or_else(|| panic!("{answer}"));
@@ -165,6 +190,8 @@ async fn work_has_a_limit_in_number_and_in_time() {
     let mut codes: Vec<u16> = answers.into_iter().map(|(code, _)| code).collect();
     codes.sort_unstable();
     assert_eq!(codes, [429, 429, 504, 504, 504, 504]);
+    assert!(bench.has_ended().await, "nobody works on for a client that was sent away");
+    assert_eq!(bench.actions.all()[0].times, 4, "and the operator sees that they asked");
     bench.backend.gate.add_permits(9);
     assert_eq!(call().await.0, 200, "and there is room again");
 }
@@ -180,6 +207,7 @@ async fn a_key_that_is_revoked_ends_what_is_under_way() {
         bench.door.revoke().unwrap();
     });
     assert!(answer.0 == 401 && started.elapsed() < Duration::from_secs(3), "{answer:?}");
+    assert!(bench.has_ended().await, "the work too, not only the answer");
     assert_eq!(bench.ask("tools/list", json!({})).await.0, 401);
 }
 
@@ -198,6 +226,30 @@ fn off_means_that_nothing_listens_and_nothing_stays_open() {
     let taken = std::net::TcpListener::bind(("127.0.0.1", bench.port)).unwrap();
     let handler = Handler { backend: bench.backend.clone(), actions: bench.actions.clone() };
     assert!(start(taken.local_addr().unwrap().port(), bench.door.clone(), handler, LIMITS).is_err());
+}
+
+#[test]
+fn a_connection_does_not_last_for_ever_however_busy_it_is() {
+    let bench = Bench::new(9, QUICK);
+    let mut stream = TcpStream::connect(("127.0.0.1", bench.port)).unwrap();
+    let ask = format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n", bench.port, bench.token);
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    let ask = format!(
+        "{}Accept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        ask,
+        body.len()
+    );
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let started = Instant::now();
+    let mut answers = 0;
+    while started.elapsed() < Duration::from_secs(5) && stream.write_all(ask.as_bytes()).is_ok() {
+        if !matches!(stream.read(&mut [0u8; 8192]), Ok(1..)) {
+            break;
+        }
+        answers += 1;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(answers > 3 && started.elapsed() < Duration::from_secs(3), "{answers} in {:?}", started.elapsed());
 }
 
 #[test]

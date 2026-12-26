@@ -22,9 +22,9 @@ use door::{Door, Permission};
 use tools::{Action, Actions, Backend, Caller, Handler, ToolInfo};
 
 /// Fixed, because the clients have it in their settings.
-const PORT: u16 = 4373;
+const PORT: u16 = 4383;
 /// A test instance runs next to the one on air.
-const PORT_OF_A_PROFILE: u16 = 4374;
+const PORT_OF_A_PROFILE: u16 = 4384;
 
 fn port() -> u16 {
     if crate::app_identity::has_profile() { PORT_OF_A_PROFILE } else { PORT }
@@ -56,6 +56,9 @@ pub async fn follow_settings<R: Runtime>(app: &AppHandle<R>) {
     let state = app.state::<McpState>();
     let mut running = state.running.lock().await;
     let wanted = crate::runtime_settings::get_modules(app).mcp;
+    if !wanted {
+        *state.problem.lock() = None;
+    }
     if wanted == running.is_some() {
         return;
     }
@@ -91,6 +94,7 @@ pub async fn follow_settings<R: Runtime>(app: &AppHandle<R>) {
 pub struct McpStatus {
     port: u16,
     is_running: bool,
+    /// Why it does not listen although it is on, or what is wrong with the key.
     problem: Option<String>,
     /// What the key may do. `None`: there is no key, so nobody comes in.
     permission: Option<Permission>,
@@ -101,11 +105,13 @@ pub struct McpStatus {
 #[tauri::command]
 pub async fn mcp_status(state: State<'_, McpState>) -> Result<McpStatus, String> {
     let is_running = state.running.lock().await.is_some();
+    let door = state.door.clone();
+    let permission = tauri::async_runtime::spawn_blocking(move || door.permission()).await.map_err(|e| e.to_string())?;
     Ok(McpStatus {
         port: port(),
         is_running,
-        problem: state.problem.lock().clone().filter(|_| !is_running),
-        permission: state.door.permission(),
+        problem: permission.as_ref().err().cloned().or_else(|| state.problem.lock().clone()),
+        permission: permission.unwrap_or_default(),
         actions: state.actions.all(),
     })
 }

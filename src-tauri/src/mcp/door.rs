@@ -49,8 +49,17 @@ pub struct Door {
     kept: OwnKey,
     key: watch::Sender<Option<Key>>,
     /// Held while the key changes, in Windows and here.
-    changing: Mutex<()>,
+    in_windows: Mutex<InWindows>,
     bucket: Mutex<(f64, Instant)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum InWindows {
+    /// Nobody has looked yet.
+    Unread,
+    AsHere,
+    /// An old key that Windows did not delete. It must not come in again.
+    Leftover,
 }
 
 /// One who came in. `is_revoked` ends what is still being done for them.
@@ -68,39 +77,64 @@ impl Pass {
 
 impl Door {
     pub fn new(kept: OwnKey) -> Self {
-        Self { kept, key: watch::Sender::new(None), changing: Mutex::new(()), bucket: Mutex::new((BURST, Instant::now())) }
+        Self { kept, key: watch::Sender::new(None), in_windows: Mutex::new(InWindows::Unread), bucket: Mutex::new((BURST, Instant::now())) }
     }
 
     /// Reads the key that Windows keeps. Before that nobody comes in.
     pub fn open(&self) -> Result<(), String> {
-        let _changing = self.changing.lock();
-        let key = self.kept.read()?.as_deref().and_then(parse);
-        self.key.send_replace(key);
-        Ok(())
+        let mut in_windows = self.in_windows.lock();
+        match *in_windows {
+            InWindows::Unread => {
+                let key = self.kept.read()?.as_deref().and_then(parse);
+                self.key.send_replace(key);
+                *in_windows = InWindows::AsHere;
+                Ok(())
+            }
+            InWindows::AsHere => Ok(()),
+            InWindows::Leftover => self.forget(&mut in_windows),
+        }
+    }
+
+    fn forget(&self, in_windows: &mut InWindows) -> Result<(), String> {
+        let gone = self.kept.delete();
+        *in_windows = if gone.is_ok() { InWindows::AsHere } else { InWindows::Leftover };
+        gone.map_err(|why| {
+            format!(
+                "Windows did not delete the old key, so it will work again the next time Aether starts. \
+                 Until then nobody comes in. Try Revoke again, or delete it in the Credential Manager of Windows. ({why})"
+            )
+        })
     }
 
     /// A new key. The old one stops working at once. This is the only time that the token is told.
     pub fn new_token(&self, may: Permission) -> Result<String, String> {
         let may = may.min(Permission::Prepare);
-        let _changing = self.changing.lock();
+        let mut in_windows = self.in_windows.lock();
         let bytes: [u8; 32] = rand::random();
         let token = format!("{TOKEN_PREFIX}{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
         // First out with the old one: a failure below must not leave it working.
         self.key.send_replace(None);
-        self.kept.write(&format!("{}:{token}", if may == Permission::Read { "read" } else { "prepare" }))?;
+        if let Err(why) = self.kept.write(&format!("{}:{token}", if may == Permission::Read { "read" } else { "prepare" })) {
+            // Nor after a restart.
+            self.forget(&mut in_windows)?;
+            return Err(format!("Windows did not keep the new key. There is no key now. ({why})"));
+        }
+        *in_windows = InWindows::AsHere;
         self.key.send_replace(Some(Key::of(&token, may)));
         Ok(token)
     }
 
     /// Nobody comes in any more, also when Windows does not let go of the key.
     pub fn revoke(&self) -> Result<(), String> {
-        let _changing = self.changing.lock();
+        let mut in_windows = self.in_windows.lock();
         self.key.send_replace(None);
-        self.kept.delete()
+        self.forget(&mut in_windows)
     }
 
-    pub fn permission(&self) -> Option<Permission> {
-        self.key.borrow().map(|key| key.may)
+    /// What the key may do, if there is one. Reads it from Windows when nobody has yet.
+    pub fn permission(&self) -> Result<Option<Permission>, String> {
+        self.open()?;
+        Ok(self.key.borrow().map(|key| key.may))
     }
 
     /// `Host`, `Origin`, token: in this order, so that a page in a browser learns nothing about the key.
@@ -176,37 +210,41 @@ mod tests {
         (door, token)
     }
 
+    fn after_a_restart(door: Door) -> Door {
+        Door::new(door.kept)
+    }
+
     #[test]
     fn only_the_right_host_without_an_origin_and_with_the_token_comes_in() {
         let (door, token) = door();
         let bearer = format!("Bearer {token}");
-        let ask = |fields: &[(&'static str, &str)]| door.admit(&head(fields), 4373).map(|pass| pass.may).map_err(|code| code.as_u16());
-        assert_eq!(ask(&[("host", "127.0.0.1:4373"), ("authorization", &bearer)]), Ok(Permission::Prepare));
-        assert_eq!(ask(&[("host", "LocalHost:4373"), ("authorization", &format!("bearer {token}"))]), Ok(Permission::Prepare));
+        let ask = |fields: &[(&'static str, &str)]| door.admit(&head(fields), 4383).map(|pass| pass.may).map_err(|code| code.as_u16());
+        assert_eq!(ask(&[("host", "127.0.0.1:4383"), ("authorization", &bearer)]), Ok(Permission::Prepare));
+        assert_eq!(ask(&[("host", "LocalHost:4383"), ("authorization", &format!("bearer {token}"))]), Ok(Permission::Prepare));
 
-        for host in ["evil.example:4373", "127.0.0.1", "127.0.0.1:80", "127.0.0.1.evil.example:4373", "localhost:4373@evil.example", ""] {
+        for host in ["evil.example:4383", "127.0.0.1", "127.0.0.1:80", "127.0.0.1.evil.example:4383", "localhost:4383@evil.example", ""] {
             assert_eq!(ask(&[("host", host), ("authorization", &bearer)]), Err(403), "{host}");
         }
         assert_eq!(ask(&[("authorization", &bearer)]), Err(400));
-        assert_eq!(ask(&[("host", "127.0.0.1:4373"), ("host", "evil.example"), ("authorization", &bearer)]), Err(400));
-        for origin in ["https://evil.example", "http://127.0.0.1:4373", "http://localhost:4373", "null", ""] {
-            assert_eq!(ask(&[("host", "127.0.0.1:4373"), ("origin", origin), ("authorization", &bearer)]), Err(403), "{origin}");
+        assert_eq!(ask(&[("host", "127.0.0.1:4383"), ("host", "evil.example"), ("authorization", &bearer)]), Err(400));
+        for origin in ["https://evil.example", "http://127.0.0.1:4383", "http://localhost:4383", "null", ""] {
+            assert_eq!(ask(&[("host", "127.0.0.1:4383"), ("origin", origin), ("authorization", &bearer)]), Err(403), "{origin}");
         }
 
         let short = &bearer[..bearer.len() - 1];
         for wrong in ["", "Bearer", "Bearer ", "Basic x", short, &token, &format!("{bearer}0"), &format!("Bearer {}", token.to_uppercase())] {
-            assert_eq!(ask(&[("host", "127.0.0.1:4373"), ("authorization", wrong)]), Err(401), "{wrong}");
+            assert_eq!(ask(&[("host", "127.0.0.1:4383"), ("authorization", wrong)]), Err(401), "{wrong}");
         }
-        assert_eq!(ask(&[("host", "127.0.0.1:4373")]), Err(401));
-        assert_eq!(ask(&[("host", "127.0.0.1:4373"), ("authorization", &bearer), ("authorization", "Bearer x")]), Err(401));
+        assert_eq!(ask(&[("host", "127.0.0.1:4383")]), Err(401));
+        assert_eq!(ask(&[("host", "127.0.0.1:4383"), ("authorization", &bearer), ("authorization", "Bearer x")]), Err(401));
     }
 
     #[tokio::test]
     async fn a_revoked_or_replaced_key_ends_at_once_also_for_those_who_are_in() {
         for replaced in [false, true] {
             let (door, token) = door();
-            let headers = head(&[("host", "127.0.0.1:4373"), ("authorization", &format!("Bearer {token}"))]);
-            let mut pass = door.admit(&headers, 4373).unwrap();
+            let headers = head(&[("host", "127.0.0.1:4383"), ("authorization", &format!("Bearer {token}"))]);
+            let mut pass = door.admit(&headers, 4383).unwrap();
             assert!(tokio::time::timeout(Duration::from_millis(30), pass.is_revoked()).await.is_err(), "still good");
             if replaced {
                 assert_ne!(door.new_token(Permission::Read).unwrap(), token);
@@ -214,9 +252,10 @@ mod tests {
                 door.revoke().unwrap();
             }
             tokio::time::timeout(Duration::from_millis(30), pass.is_revoked()).await.expect("noticed");
-            assert_eq!(door.admit(&headers, 4373).map(|p| p.may).unwrap_err(), 401);
+            assert_eq!(door.admit(&headers, 4383).map(|p| p.may).unwrap_err(), 401);
+            let door = after_a_restart(door);
             door.open().unwrap();
-            assert_eq!(door.admit(&headers, 4373).map(|p| p.may).unwrap_err(), 401, "nor after a restart");
+            assert_eq!(door.admit(&headers, 4383).map(|p| p.may).unwrap_err(), 401, "nor after a restart");
         }
     }
 
@@ -225,16 +264,15 @@ mod tests {
         for may in [Permission::Read, Permission::Prepare] {
             let (door, _) = door();
             let token = door.new_token(may).unwrap();
-            door.key.send_replace(None);
-            door.open().unwrap();
-            assert_eq!(door.permission(), Some(may));
-            let headers = head(&[("host", "127.0.0.1:4373"), ("authorization", &format!("Bearer {token}"))]);
-            assert_eq!(door.admit(&headers, 4373).unwrap().may, may);
+            let door = after_a_restart(door);
+            assert_eq!(door.permission(), Ok(Some(may)));
+            let headers = head(&[("host", "127.0.0.1:4383"), ("authorization", &format!("Bearer {token}"))]);
+            assert_eq!(door.admit(&headers, 4383).unwrap().may, may);
         }
         // No key can take a graphic by itself, whoever asks for it or writes it in Windows.
         let (door, _) = door();
         door.new_token(Permission::Air).unwrap();
-        assert_eq!(door.permission(), Some(Permission::Prepare));
+        assert_eq!(door.permission(), Ok(Some(Permission::Prepare)));
         let good = format!("aether_{}", "0".repeat(64));
         for odd in [format!("air:{good}"), good.clone(), "prepare:".into(), "prepare:aether_".into(), "prepare:x".into()] {
             assert_eq!(parse(&odd), None, "{odd}");
@@ -247,10 +285,33 @@ mod tests {
         let (kept, fail) = OwnKey::that_can_fail();
         let door = Door::new(kept);
         let old = door.new_token(Permission::Prepare).unwrap();
-        fail();
-        assert!(door.new_token(Permission::Prepare).is_err());
-        let headers = head(&[("host", "127.0.0.1:4373"), ("authorization", &format!("Bearer {old}"))]);
-        assert!(door.admit(&headers, 4373).is_err());
+        let headers = head(&[("host", "127.0.0.1:4383"), ("authorization", &format!("Bearer {old}"))]);
+        fail(true, false);
+        assert!(door.new_token(Permission::Prepare).unwrap_err().contains("There is no key now"));
+        assert!(door.admit(&headers, 4383).is_err());
+        let door = after_a_restart(door);
+        door.open().unwrap();
+        assert!(door.admit(&headers, 4383).is_err(), "nor after a restart");
+    }
+
+    #[test]
+    fn a_key_that_windows_does_not_let_go_stays_out_and_the_operator_is_told() {
+        for revoked in [true, false] {
+            let (kept, fail) = OwnKey::that_can_fail();
+            let door = Door::new(kept);
+            let old = door.new_token(Permission::Prepare).unwrap();
+            let headers = head(&[("host", "127.0.0.1:4383"), ("authorization", &format!("Bearer {old}"))]);
+            fail(true, true);
+            let why = if revoked { door.revoke().unwrap_err() } else { door.new_token(Permission::Read).unwrap_err() };
+            assert!(why.contains("the next time Aether starts"), "{why}");
+            // The module off and on again.
+            assert!(door.open().is_err() && door.permission().is_err() && door.admit(&headers, 4383).is_err());
+            fail(false, false);
+            door.open().unwrap();
+            assert!(door.admit(&headers, 4383).is_err());
+            let door = after_a_restart(door);
+            assert_eq!(door.permission(), Ok(None), "it is gone from Windows too");
+        }
     }
 
     #[test]
