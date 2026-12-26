@@ -5,7 +5,8 @@ import { ask } from '@tauri-apps/plugin-dialog';
 import { useRundownStore, type ComplianceRating, type RundownItem, type RundownPlaylist, type InsertionTarget } from '../stores/rundown';
 import { draggingItem } from '../composables/useDragState';
 import { registerRundownDropSurface, beginRundownDrag, indicatorGeometry, activeDragSession, refreshGeometrySnapshot, type DropSurface, type DragSession } from '../composables/useDragSession';
-import { playRow } from '../services/playRow';
+import { isPrimaryInstance } from '../services/casparProcess';
+import { playRow, stopFromScreen } from '../services/playRow';
 import { currentPlayoutMs, currentTotalPlayoutMs, getActivePlayoutService, isOnAirWithoutRow, isPlayoutPlaying, registerPlayoutAdvanceListener } from '../services/playout';
 import LiveEntryDialog from './LiveEntryDialog.vue';
 import PlaylistControls from './PlaylistControls.vue';
@@ -482,11 +483,6 @@ watch(
     }, 500);
   }
 );
-
-const stopPlayback = async () => {
-  await getActivePlayoutService().stop({ lowerGraphics: true });
-  store.clearOnAirState();
-};
 
 const onContextMenu = (event: MouseEvent, index: number, item: RundownItem) => {
   store.selectedItemId = item.id;
@@ -1455,7 +1451,8 @@ onUnmounted(() => {
           size="sm"
           icon="stop"
           title="Stop"
-          @click="stopPlayback"
+          :disabled="!isPrimaryInstance"
+          @click="stopFromScreen"
         >
           Stop
         </BaseButton>

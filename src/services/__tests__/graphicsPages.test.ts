@@ -2679,11 +2679,13 @@ describe('the graphics of the bar, which Rust keeps', () => {
     });
 
     it('come down only from the two STOP buttons and from Disconnect', () => {
-        const calls = ['src/App.vue', 'src/components/RundownList.vue', 'src/stores/rundown.ts', 'src/services/caspar.ts'].map((file) => {
-            const code = readFileSync(file, 'utf8');
-            return [...code.matchAll(/(?:const (\w+) = async|async (\w+)\()|\.stop\(\{ lowerGraphics: true \}\)/g)]
+        const read = (file: string) => readFileSync(file, 'utf8');
+        for (const file of ['src/App.vue', 'src/components/RundownList.vue']) expect(read(file).match(/stopFromScreen/g)).toEqual(['stopFromScreen', 'stopFromScreen']);
+        const calls = ['src/App.vue', 'src/components/RundownList.vue', 'src/stores/rundown.ts', 'src/services/caspar.ts', 'src/services/playRow.ts'].map((file) => {
+            const code = read(file);
+            return [...code.matchAll(/(?:const (\w+) = async|async (?:function )?(\w+)\()|\.stop\(\{ lowerGraphics: true \}\)/g)]
                 .flatMap((match, i, all) => (match[0].startsWith('.stop') ? [all[i - 1]![1] ?? all[i - 1]![2]] : []));
         });
-        expect(calls).toEqual([['stopPlayback'], ['stopPlayback'], [], ['disconnect']]);
+        expect(calls).toEqual([[], [], [], ['disconnect'], ['stopFromScreen']]);
     });
 });

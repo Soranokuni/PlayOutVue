@@ -32,7 +32,7 @@ import { applyTheme, applyUiScale } from './lib/theme';
 import { appProfile, loadAppProfile, saveAppProfile } from './services/appProfile';
 import { showToast } from './lib/toasts';
 import { SECRET_IDS, secrets, startSecrets } from './services/secrets';
-import { playRow, retryFailedTake, skipFailedTake } from './services/playRow';
+import { playFromBar, retryFailedTake, skipFailedTake, stopFromScreen } from './services/playRow';
 import { activePlayoutCapabilities, activePlayoutLabel, currentPlayoutTime, getActivePlayoutService, isOnAirWithoutRow, isPlayoutConnected, isPlayoutPlaying, isPlayoutLive } from './services/playout';
 import { useSettingsStore } from './stores/settings';
 import type { SettingsSection } from './lib/settingsSearch';
@@ -626,13 +626,6 @@ const handleConnectionAction = async () => {
   }
 };
 
-const playSelected = () => playRow();
-
-const stopPlayback = async () => {
-  await getActivePlayoutService().stop({ lowerGraphics: true });
-  rundown.clearOnAirState();
-};
-
 const toggleStream = async () => {
   const service = getActivePlayoutService();
   if (!service.startStream || !service.stopStream) return;
@@ -1125,7 +1118,7 @@ onUnmounted(() => {
           v-if="isPlayoutPlaying || isOnAirWithoutRow"
           class="btn ctrl-btn btn-stop"
           :disabled="!isPrimaryInstance"
-          @click="stopPlayback"
+          @click="stopFromScreen"
           title="Stop playback"
         >
           <AppIcon name="stop" :stroke-width="2.5" />
@@ -1135,7 +1128,7 @@ onUnmounted(() => {
           v-if="!isPlayoutPlaying"
           class="btn ctrl-btn btn-play"
           :disabled="!isPlayoutConnected || !rundown.activeItems.length || rundown.isRundownLocked || !isPrimaryInstance"
-          @click="playSelected"
+          @click="playFromBar"
           v-tooltip="!isPrimaryInstance ? 'Disabled in Monitor Mode (Read-Only)' : (rundown.isRundownLocked ? 'Rundown is Locked (Unlock to Play)' : 'Play playlist from selected item (or beginning)')"
         >
           <AppIcon name="play" :stroke-width="2.5" />
