@@ -1232,8 +1232,7 @@ async function followEngine(ended?: EngineEvent, before = forkForegroundTag): Pr
         console.warn('[CasparCG] The row on air was not picked up again', error);
         return false;
     });
-    if (isFollowed || token !== playToken) return;
-    if (isFallbackTag(forkForegroundTag)) drawFallbackGraphics();
+    if (token !== playToken) return;
     const isUnderLive = () => {
         if (!liveLayer.last() && liveOnItsWay !== liveOrders) return false;
         // A second take that failed over the fallback: still the row before the first one.
@@ -1241,13 +1240,21 @@ async function followEngine(ended?: EngineEvent, before = forkForegroundTag): Pr
         else waitsForWayBack = { token, before, ended };
         return true;
     };
+    if (isFollowed) {
+        // It ended with nothing behind it, and its last frame stays up.
+        if (!lastClip?.ended || lastClip.tag !== forkForegroundTag) return;
+        ended = lastClip.ended;
+        if (!isUnderLive()) await goOnAfter(ended);
+        return;
+    }
+    if (isFallbackTag(forkForegroundTag)) drawFallbackGraphics();
     if (isOffAir || isUnderLive()) return;
     // Only the engine knows that: a clip that is not in the rundown any more plays on, and an answer can be lost.
-    if (!ended && !isFallbackTag(forkForegroundTag)) {
+    if (!isFallbackTag(forkForegroundTag)) {
         waitsForEnd = token;
         if (await probeLayerOccupancy(CASPAR_LAYERS.video) !== 'empty') {
             if (!await isLastClipOver()) return;
-            ended = lastClip?.ended;
+            ended ??= lastClip?.ended;
         }
     }
     if (token !== playToken || isUnderLive()) return;
@@ -1767,7 +1774,8 @@ function onForkEnded(event: EngineEvent) {
         lastClip.ended = event;
         if (waitsForEnd === playToken && !isTakeOnItsWay()) {
             if (liveLayer.last() || liveOnItsWay === liveOrders) waitsForWayBack = { token: playToken, before: tag, ended: event };
-            else goOnAfter(event).catch((error) => console.error('[CasparCG] advance after a clip that is not in the rundown failed', error));
+            // The engine may have gone on by itself, with a row that waited there.
+            else followEngine(event).catch((error) => console.error('[CasparCG] advance after a clip that is not in the rundown failed', error));
             return;
         }
     }
@@ -5534,7 +5542,7 @@ export const casparPlayoutService: PlayoutService = {
         else if (!isLiveActive.value || !await bringLiveRowBack()) {
             await liveLayer.clear();
             // A take over it failed, and nothing of the rundown was left under it.
-            if (order === liveOrders && waitsForWayBack?.token === playToken) await followEngine(waitsForWayBack.ended, waitsForWayBack.before ?? (lastClip?.ended ? lastClip.tag : null));
+            if (order === liveOrders && waitsForWayBack?.token === playToken) await followEngine(waitsForWayBack.ended, waitsForWayBack.before ?? (lastClip?.ended && !queueContainsKey(queuedItems, tagBase(lastClip.tag)) ? lastClip.tag : null));
         }
     },
 
