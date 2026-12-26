@@ -1973,7 +1973,7 @@ describe('with a fallback, the end of the rundown is never black', () => {
         expect([engine.onAir, engine.live]).toEqual(['', '']);
     });
     // Aether shows b to its end, and then what comes after it.
-    for (const id of ['g', 'N']) for (const left of [20_000, 5000, 60, 20]) it(`${id} fails as the last row while b plays, and the operator skips it ${left} ms before the end of b`, async () => {
+    for (const id of ['g', 'N']) for (const left of [20_000, 5000, 100, 80, 60, 50, 40, 30, 20, 15, 10, 5]) it(`${id} fails as the last row while b plays, and the operator skips it ${left} ms before the end of b`, async () => {
         await setUp('b');
         engine.clipMs = (row) => (row === 'fallback' ? 60_000 : 26_000);
         await edit((rows) => [rows[0], ...rows.filter((item) => item.id === 'b' || item.id === id)]);
@@ -1983,7 +1983,7 @@ describe('with a fallback, the end of the rundown is never black', () => {
         await watch(4000);
         await watch(engine.endsAt - Date.now() - left);
         void aether.advanceNext(false);
-        await watch(Math.min(left, 1000) - 15);
+        await watch(Math.min(left, 1000));
         const shown = () => [engine.onAir.split(':')[0], engine.badge, aether.__forkTestHooks.state().currentKey, aether.isCasparPlaying.value];
         if (left > 1000) {
             expect(shown(), engine.log.join(', ')).toEqual(['b', '12', 'b', true]);
@@ -2047,6 +2047,29 @@ describe('with a fallback, the end of the rundown is never black', () => {
         await pass(4000);
         expect([engine.live, engine.badge]).toEqual(['DECKLINK L', '18']);
     });
+    // A fallback that needs a moment to open: an empty layer after a clip is not an empty output.
+    for (const openMs of [0, 20, 40, 80, 120, 200]) for (const [how, act] of [
+        ['b ends, the last row', null], ['b ends, the only row', null], ['b ends, and a marked row follows', null],
+        ['g fails 100 ms before the end of b', 'g'], ['N fails 100 ms before the end of b', 'N'],
+        ['the operator skips g 5 ms before the end of b', 'skip'], ['b is deleted 100 ms before its end', 'delete'],
+    ] as const) it(`${how}, and the fallback opens in ${openMs} ms: it is never cleared`, async () => {
+        await setUp('b');
+        engine.clipMs = (row) => (row === 'fallback' ? 60_000 : 8000);
+        engine.fallbackMs = openMs;
+        const others = { 'b ends, the only row': 'b', 'b ends, the last row': 'ab', 'N fails 100 ms before the end of b': 'abN' }[how as string] ?? 'abg';
+        await edit((rows) => rows.filter((item) => others.includes(item.id)).map((item) => (item.id === 'g' && !act ? { ...item, ingestorStatus: 'error' } : item)));
+        take('b');
+        await pass(1000);
+        if (act === 'skip') { take('g'); await pass(4000); }
+        engine.log = [];
+        await pass(engine.endsAt - Date.now() - (act === 'skip' ? 5 : 100));
+        if (act === 'skip') void aether.advanceNext(false);
+        else if (act === 'delete') await edit((rows) => rows.filter((item) => item.id === 'a'));
+        else if (act) take(act);
+        await pass(12_000);
+        expect(engine.log.filter((line) => line === 'CLEAR 1-10' || line === '(clear 10)'), engine.log.join(', ')).toEqual([]);
+        expect([engine.onAir, engine.live, engine.badge, aether.isCasparPlaying.value], engine.log.join(', ')).toEqual(['fallback', '', 'none', false]);
+    });
     // The end asks the engine first. What the operator orders meanwhile wins.
     for (const from of ['a', 'STOP']) for (const gap of [0, 5, 10, 20, 40, 80]) for (const id of ['a', 'L', 'STOP']) it(`${id} ${gap} ms after the skip at the end, ${from === 'a' ? 'over a clip' : 'after a STOP'}`, async () => {
         await setUp('b');
@@ -2062,6 +2085,22 @@ describe('with a fallback, the end of the rundown is never black', () => {
         await pass(4000);
         const want = { a: ['a', '', '16', true], L: [from === 'a' ? 'fallback' : '', 'DECKLINK L', '18', true], STOP: ['', '', 'none', false] }[id];
         expect([engine.onAir.split(':')[0], engine.live, engine.badge, aether.isCasparPlaying.value], engine.log.join(', ')).toEqual(want);
+    });
+    for (const left of [60, 30, 15, 5]) for (const gap of [0, 5, 10, 20, 40, 80, 150]) for (const id of ['a', 'L', 'STOP']) it(`${id} ${gap} ms after the skip ${left} ms before the end of b`, async () => {
+        await setUp('b');
+        engine.clipMs = (row) => (row === 'fallback' ? 60_000 : row === 'b' ? 8000 : 40_000);
+        await edit((rows) => rows.filter((item) => 'Labg'.includes(item.id)).sort((x, y) => 'Labg'.indexOf(x.id) - 'Labg'.indexOf(y.id)));
+        take('b');
+        await pass(1000);
+        take('g');
+        await pass(4000);
+        await pass(engine.endsAt - Date.now() - left);
+        void aether.advanceNext(false);
+        await pass(gap);
+        press(id);
+        await pass(4000);
+        const want = { a: ['a', '', '16', true], L: ['fallback', 'DECKLINK L', '18', true], STOP: ['', '', 'none', false] }[id];
+        expect([engine.onAir, engine.live, engine.badge, aether.isCasparPlaying.value], engine.log.join(', ')).toEqual(want);
     });
     it('without a fallback it ends as before', async () => {
         await setUp('N');

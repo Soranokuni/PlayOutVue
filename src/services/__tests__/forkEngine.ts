@@ -49,6 +49,8 @@ export class ForkEngine {
     losesInfo = () => false;
     /** Without a fallback the last frame of a clip that ended stays up, as in the real engine. */
     holdsLastFrame = false;
+    /** From the end of a clip to the first frame of the fallback. The layer is empty meanwhile. */
+    fallbackMs = 0;
     /** `LOADBG` of this row is refused. */
     missingRow = '';
     /** A take of this row never shows a frame. The engine gives it up after `stallMs`. */
@@ -61,6 +63,7 @@ export class ForkEngine {
 
     /** The clip on air has shown its last frame. */
     private isOver = false;
+    private awaited: Clip | null = null;
     private seq = 0;
     private wire: Promise<unknown> = Promise.resolve();
     private lastTold = 0;
@@ -101,6 +104,7 @@ export class ForkEngine {
         if (layer === 20) this.live = '';
         if (layer === 32) this.badge = '';
         if (layer !== 10) return;
+        this.awaited = null;
         const gone = this.foreground;
         this.foreground = null;
         this.picture = '';
@@ -128,10 +132,14 @@ export class ForkEngine {
             this.foreground = null;
             this.picture = '';
         }
-        if (!this.cut('auto') && this.hasFallback) {
-            this.foreground = this.clip('fallback');
-            this.firstFrame(this.foreground, 'ended');
-        }
+        if (this.cut('auto') || !this.hasFallback) return;
+        const fallback = this.awaited = this.clip('fallback');
+        const come = () => {
+            if (this.awaited !== fallback || this.foreground) return;
+            this.foreground = fallback;
+            this.firstFrame(fallback, 'ended');
+        };
+        if (this.fallbackMs) setTimeout(come, this.fallbackMs); else come();
     }
 
     private cut(reason: string): boolean {

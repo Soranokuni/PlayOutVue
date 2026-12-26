@@ -1842,9 +1842,13 @@ async function endRundown(): Promise<void> {
     if (isFallbackLeft && !isFallbackTag(forkForegroundTag)) {
         // The operator skipped what is behind a clip that still plays: it goes on, and its own end comes here again.
         const isPlaying = () => !!lastClip && !lastClip.ended && lastClip.tag === forkForegroundTag;
-        if (isPlaying() && await adoptForkOnAir() && isPlaying()) return;
-        // The fallback does not come by itself over an empty layer, for example after a STOP.
-        isFallbackLeft = await isLiveUp() || await probeLayerOccupancy(CASPAR_LAYERS.video) !== 'empty';
+        if (isPlaying()) {
+            if (await adoptForkOnAir() && isPlaying()) return;
+            // It ended just now, and its badge is still there or was drawn again. Not over a new take.
+            if (isFallbackTag(forkForegroundTag) && (token === playToken || isOffAir)) drawFallbackGraphics();
+        }
+        // After a clip the fallback is there, or needs a moment to open. If none played since the last STOP, it does not come by itself.
+        if (!lastClip) isFallbackLeft = await isLiveUp() || await probeLayerOccupancy(CASPAR_LAYERS.video) !== 'empty';
         if (token !== playToken) return;
     }
     if (isFallbackLeft) await finishRundownOnFallback();
