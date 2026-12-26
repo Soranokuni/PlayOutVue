@@ -274,7 +274,7 @@ async fn in_time<T>(work: impl std::future::Future<Output = T>) -> T {
 }
 
 async fn take(air: &Air, fake: &Fake, id: &str) -> Result<super::air::Taken, String> {
-    air.take(fake, id.into(), None, "operator").await
+    air.take(fake, id.into(), None, "operator").await.map_err(|not| not.message)
 }
 fn titles(air: &Air) -> Vec<(u16, String)> {
     air.on_air().into_iter().map(|g| (g.layer, g.title)).collect()
@@ -458,13 +458,16 @@ async fn a_take_without_a_reply_is_not_on_air() {
         tokio::time::sleep(LEFT).await;
         assert!(fake.picture().is_empty());
 
-        // In the place of another one: that one is still the answer, and the engine is put right.
+        // In the place of another one: the one asked for last is there after the next check, and the
+        // older one never comes back over it.
         take(&air, &fake, &a).await.unwrap();
+        fake.state().log.clear();
         fake.state().lose = Some(("ADD", did_run));
         take(&air, &fake, &b).await.unwrap_err();
-        assert_eq!(titles(&air), one(36, "a"));
+        assert!(air.on_air().is_empty() && fake.state().log.is_empty(), "nobody knows which one is up");
         air.reconcile(&fake).await;
-        assert_eq!(fake.picture(), one(36, "a"));
+        assert_eq!((fake.picture(), titles(&air)), (one(36, "b"), one(36, "b")));
+        assert_eq!(fake.state().log.len(), 1);
         fake.orders();
         air.reconcile(&fake).await;
         assert!(fake.orders().is_empty());
@@ -1182,13 +1185,13 @@ async fn what_the_engine_still_has_stays_however_old_it_is() {
     air.reconcile(&fake).await;
     assert_eq!((fake.orders(), air.on_air()), (vec!["ADD 37".to_string()], vec![up]));
 
-    // The reply to a command was lost: the page is loaded again, as ever.
+    // The reply to a command was lost: the page is loaded again, with what was asked for last.
     fake.state().lose = Some(("UPDATE", false));
     take(&air, &fake, &fake.save("breaking", "b")).await.unwrap_err();
     fake.pass(3 * HOUR);
     fake.orders();
     air.reconcile(&fake).await;
-    assert_eq!((fake.orders(), titles(&air)), (vec!["ADD 37".to_string()], one(37, "a")));
+    assert_eq!((fake.orders(), titles(&air)), (vec!["ADD 37".to_string()], one(37, "b")));
 }
 
 #[tokio::test]
@@ -1362,4 +1365,224 @@ async fn a_layer_that_the_engine_does_not_tell_about_keeps_an_old_graphic() {
     air.reconcile(&fake).await;
     assert!(fake.orders().is_empty());
     assert_eq!(titles(&air), one(37, "a"));
+}
+
+/// Both are in the checkpoint, and the one that was taken last is too old to come back: the other
+/// one was thrown away for it, and the place stayed empty.
+#[tokio::test]
+async fn one_that_is_too_old_does_not_take_the_place_of_the_other() {
+    let fake = Fake::new();
+    let now = fake.now();
+    let shown = |layer: u16, title: &str, since: i64, seen_at: i64| Shown {
+        graphic: AirGraphic { layer, id: title.into(), version: 1, kind: "x".into(), name: title.into(), title: title.into(), since, requested_by: String::new() },
+        data: json!({ "title": title }),
+        seen_at,
+    };
+    for (old, young) in [(36, 37), (37, 36)] {
+        fake.restart();
+        let air = Air::new(vec![shown(old, "old", now - 20 * 60 * SECOND, now - 15 * 60 * SECOND), shown(young, "young", now - 40 * 60 * SECOND, now - 30 * SECOND)]);
+        air.reconcile(&fake).await;
+        assert_eq!((fake.picture(), titles(&air)), (one(young, "young"), one(young, "young")));
+        // Both young: the one taken last.
+        fake.restart();
+        let air = Air::new(vec![shown(old, "last", now - SECOND, now - SECOND), shown(young, "first", now - 40 * SECOND, now - SECOND)]);
+        air.reconcile(&fake).await;
+        assert_eq!((fake.picture(), titles(&air)), (one(old, "last"), one(old, "last")));
+        // The engine still has the old one: it stays.
+        let air = Air::new(vec![shown(old, "last", now - 20 * 60 * SECOND, now - 15 * 60 * SECOND), shown(young, "first", now - 40 * 60 * SECOND, now - SECOND)]);
+        air.reconcile(&fake).await;
+        assert_eq!(titles(&air), one(old, "last"));
+        // At the same moment: breaking news.
+        fake.restart();
+        let air = Air::new(vec![shown(old, "one", now - SECOND, now - SECOND), shown(young, "other", now - SECOND, now - SECOND)]);
+        air.reconcile(&fake).await;
+        assert_eq!(titles(&air).iter().map(|(layer, _)| *layer).collect::<Vec<_>>(), [37]);
+    }
+}
+
+/// The operator hears that it comes by itself when it does, and only then.
+#[tokio::test]
+async fn a_take_with_a_lost_reply_says_whether_it_still_comes() {
+    for (up, next, comes_on) in [
+        (None, "lower_third", None),
+        (Some("lower_third"), "next_up", Some(36)),
+        (Some("lower_third"), "breaking", Some(37)),
+        (Some("breaking"), "lower_third", Some(36)),
+        (Some("overlay"), "lower_third", None),
+    ] {
+        for did_run in [false, true] {
+            let case = format!("{next} over {up:?}, ran {did_run}");
+            let (fake, air) = (Fake::new(), Air::default());
+            if let Some(up) = up {
+                take(&air, &fake, &fake.save(up, "a")).await.unwrap();
+            }
+            let b = fake.save(next, "b");
+            fake.state().lose = Some(("ADD", did_run));
+            let not = air.take(&fake, b.clone(), None, "operator").await.unwrap_err();
+            assert_eq!(not.waiting.map(|up| (up.id, up.layer)), comes_on.map(|layer| (b, layer)), "{case}");
+            air.reconcile(&fake).await;
+            tokio::time::sleep(LEFT).await;
+            assert_eq!(titles(&air).iter().any(|(_, title)| title == "b"), comes_on.is_some(), "{case}");
+        }
+    }
+    let (fake, air) = (Fake::new(), Air::default());
+    take(&air, &fake, &fake.save("lower_third", "a")).await.unwrap();
+    fake.state().refuse = Some(("ADD", 501));
+    assert_eq!(air.take(&fake, fake.save("breaking", "b"), None, "operator").await.unwrap_err().waiting, None);
+}
+
+/// Down on the message empties the place of the one that waits. Whatever was taken after it stays.
+#[tokio::test]
+async fn only_the_one_that_waits_is_cancelled() {
+    for (first, second) in [("lower_third", "next_up"), ("lower_third", "breaking"), ("breaking", "lower_third")] {
+        for did_run in [false, true] {
+            for newer in [None, Some("lower_third"), Some("breaking"), Some("overlay")] {
+                let case = format!("{first}, {second}, ran {did_run}, then {newer:?}");
+                let (fake, air) = (Fake::new(), Air::default());
+                take(&air, &fake, &fake.save(first, "a")).await.unwrap();
+                let b = fake.save(second, "b");
+                fake.state().lose = Some(("ADD", did_run));
+                let waiting = take_error(&air, &fake, &b).await.waiting.unwrap();
+                if let Some(newer) = newer {
+                    take(&air, &fake, &fake.save(newer, "c")).await.unwrap();
+                }
+                let is_there = newer.is_none() || newer == Some("overlay");
+                assert_eq!(air.cancel(&fake, &b, waiting.since).await, Ok(is_there), "{case}");
+                air.reconcile(&fake).await;
+                tokio::time::sleep(LEFT).await;
+                let left: Vec<_> = titles(&air).into_iter().map(|(_, title)| title).collect();
+                assert_eq!(left, newer.map(|_| "c").into_iter().collect::<Vec<_>>(), "{case}");
+                assert_eq!(fake.state().layers.range(36..).count(), left.len(), "{case}");
+            }
+        }
+    }
+}
+
+/// With the engine away the cancel fails, and still it does not come.
+#[tokio::test]
+async fn a_cancel_without_an_answer_holds() {
+    let (fake, air) = (Fake::new(), Air::default());
+    take(&air, &fake, &fake.save("lower_third", "a")).await.unwrap();
+    let b = fake.save("breaking", "b");
+    fake.state().lose = Some(("ADD", false));
+    let waiting = take_error(&air, &fake, &b).await.waiting.unwrap();
+    fake.state().is_away = true;
+    air.cancel(&fake, &b, waiting.since).await.unwrap_err();
+    fake.state().is_away = false;
+    air.reconcile(&fake).await;
+    tokio::time::sleep(LEFT).await;
+    assert_eq!(titles(&air), []);
+}
+
+async fn take_error(air: &Air, fake: &Fake, id: &str) -> super::air::NotTaken {
+    air.take(fake, id.to_owned(), None, "operator").await.unwrap_err()
+}
+
+/// It is pressed again, or another one is, and that fails too: the one that the operator hears of
+/// is the one that comes.
+#[tokio::test]
+async fn a_take_that_fails_says_what_waits_from_before() {
+    for (first, second) in [("lower_third", "next_up"), ("lower_third", "breaking"), ("breaking", "lower_third")] {
+        for (again, refused) in [("b", false), ("b", true), ("c", false), ("c", true)] {
+            let case = format!("{first}, {second}, then {again}, refused {refused}");
+            let (fake, air) = (Fake::new(), Air::default());
+            take(&air, &fake, &fake.save(first, "a")).await.unwrap();
+            let b = fake.save(second, "b");
+            fake.state().lose = Some(("ADD", false));
+            take(&air, &fake, &b).await.unwrap_err();
+            let next = if again == "b" { b.clone() } else { fake.save(first, "c") };
+            if refused {
+                fake.state().refuse = Some(("", 501));
+            } else {
+                fake.state().is_away = true;
+            }
+            let not = air.take(&fake, next, None, "operator").await.unwrap_err();
+            let said = not.waiting.expect(&case);
+            assert!(again == "c" || said.id == b, "{case}");
+            fake.state().refuse = None;
+            fake.state().is_away = false;
+            air.reconcile(&fake).await;
+            tokio::time::sleep(LEFT).await;
+            assert_eq!(titles(&air), [(said.layer, said.title.clone())], "{case}");
+        }
+    }
+}
+
+/// Nobody knows which of the two is up: both ways down take it off, and it does not come back.
+#[tokio::test]
+async fn a_take_with_a_lost_reply_can_be_lowered() {
+    for (is_stop, did_run) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (fake, air) = (Fake::new(), Air::default());
+        take(&air, &fake, &fake.save("lower_third", "a")).await.unwrap();
+        fake.state().lose = Some(("ADD", did_run));
+        take(&air, &fake, &fake.save("next_up", "b")).await.unwrap_err();
+        fake.orders();
+        if is_stop {
+            air.all_down(&fake, true).await.unwrap();
+        } else {
+            air.down(&fake, 36).await.unwrap();
+        }
+        assert_eq!(fake.orders()[0], "STOP 36");
+        tokio::time::sleep(LEFT).await;
+        air.reconcile(&fake).await;
+        assert!(fake.picture().is_empty() && air.on_air().is_empty() && fake.state().kept.is_empty(), "stop {is_stop}, ran {did_run}");
+    }
+}
+
+/// Title and breaking news: the engine has room for both layers, and the place only for one.
+#[tokio::test]
+async fn a_take_with_a_lost_reply_takes_the_place_of_the_one_beside_it() {
+    for (first, second, from, to) in [("lower_third", "breaking", 36, 37), ("breaking", "lower_third", 37, 36)] {
+        for (did_run, restarts) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("{first}, then {second}, ran {did_run}, new engine {restarts}");
+            let (fake, air) = (Fake::new(), Air::default());
+            take(&air, &fake, &fake.save(first, "a")).await.unwrap();
+            fake.state().log.clear();
+            fake.state().lose = Some(("ADD", did_run));
+            take(&air, &fake, &fake.save(second, "b")).await.unwrap_err();
+            assert_eq!(titles(&air), one(from, "a"), "{case}");
+            if restarts {
+                fake.restart();
+            }
+            air.reconcile(&fake).await;
+            tokio::time::sleep(LEFT).await;
+            assert_eq!((fake.picture(), titles(&air)), (one(to, "b"), one(to, "b")), "{case}");
+        }
+    }
+}
+
+/// The operator empties the place: the take that failed does not come up by itself.
+#[tokio::test]
+async fn a_down_of_the_older_one_takes_the_one_with_the_lost_reply_with_it() {
+    for (first, second, from) in [("lower_third", "breaking", 36), ("breaking", "lower_third", 37)] {
+        for (did_run, restarts) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (fake, air) = (Fake::new(), Air::default());
+            take(&air, &fake, &fake.save(first, "a")).await.unwrap();
+            fake.state().lose = Some(("ADD", did_run));
+            take(&air, &fake, &fake.save(second, "b")).await.unwrap_err();
+            assert_eq!(air.down(&fake, from).await.unwrap().unwrap().title, "a");
+            if restarts {
+                fake.restart();
+            }
+            air.reconcile(&fake).await;
+            tokio::time::sleep(LEFT).await;
+            let case = format!("{first}, then {second}, ran {did_run}, new engine {restarts}");
+            assert!(fake.picture().is_empty() && air.on_air().is_empty() && fake.state().kept.is_empty(), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_last_of_two_takes_with_a_lost_reply_wins() {
+    let (fake, air) = (Fake::new(), Air::default());
+    let (a, b) = (fake.save("lower_third", "a"), fake.save("breaking", "b"));
+    take(&air, &fake, &a).await.unwrap();
+    fake.state().lose = Some(("ADD", true));
+    take(&air, &fake, &b).await.unwrap_err();
+    fake.state().lose = Some(("UPDATE", true));
+    take(&air, &fake, &a).await.unwrap_err();
+    fake.state().log.clear();
+    air.reconcile(&fake).await;
+    tokio::time::sleep(LEFT).await;
+    assert_eq!((fake.picture(), titles(&air)), (one(36, "a"), one(36, "a")));
 }
