@@ -51,6 +51,7 @@ import {
   processState,
   isPrimaryInstance,
   isStarting,
+  isStopping,
   startCasparServer,
   restartCasparServer,
   initCasparProcessListener,
@@ -611,7 +612,7 @@ const handleConnectionAction = async () => {
   if (!isRunning && (processState.value === 'stopped' || processState.value === 'crashed')) {
     try {
       await startCasparServer();
-      if (processState.value === 'stopped') return; // Stop was pressed meanwhile.
+      if (isStopping.value || processState.value === 'stopped') return; // Stop was pressed meanwhile.
       await service.connect();
     } catch (e) {
       console.warn('[ConnectionAction] Failed to start and connect:', e);

@@ -820,6 +820,9 @@ const ADOPT_BOOT_GRACE: Duration = Duration::from_secs(8);
 const EXTERNAL_RELAUNCH_GRACE: Duration = Duration::from_millis(1_500);
 /// How long the next engine waits for one that ended to let go of its port and its files.
 const LEAVE_LIMIT: Duration = Duration::from_secs(10);
+/// `kill()` returns when the last thread of the engine has gone, and a thread inside a driver may never go.
+/// The next Stop and Start wait behind this one.
+const KILL_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub fn relaunch_backoff(attempt: usize) -> Duration {
     let index = attempt.clamp(1, RELAUNCH_BACKOFF_MS.len()) - 1;
@@ -1360,11 +1363,11 @@ impl CasparProcessSupervisor {
                         "WARN",
                         "CasparCG did not exit after EXIT; terminating it.",
                     );
-                    let _ = c.kill().await;
+                    let _ = tokio::time::timeout(KILL_TIMEOUT, c.kill()).await;
                 }
             } else {
                 drop(stdin);
-                let _ = c.kill().await;
+                let _ = tokio::time::timeout(KILL_TIMEOUT, c.kill()).await;
             }
         } else if let Some(pid) = pid_to_terminate {
             crate::diagnostics::push_caspar_process_log(
@@ -2348,7 +2351,7 @@ mod tests {
         let _one = ONE_ENGINE_TEST.lock().await;
         let pc = FakeInstall::new("restart", 45_671);
         let (engine, app, settings) = (&pc.supervisor, &NoWindow, &pc.settings);
-        for after_ms in [0, 200, 900] {
+        for after_ms in [0, 200, 1_800] {
             engine.start(app, settings).await.unwrap();
             assert!(pc.has_engine().await);
             let restart = engine.restart(app, settings);
@@ -2415,6 +2418,15 @@ mod tests {
         let status = pc.supervisor.get_status(&pc.settings).await;
         assert_eq!(status.state, "stopped", "its port still answers");
         assert!(!status.is_port_open);
+        // One that somebody starts by hand in the meantime shows.
+        let mut by_hand = std::process::Command::new(&pc.settings.casparcg_executable_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        assert_eq!(pc.state().await, "operational");
+        by_hand.kill().unwrap();
+        by_hand.wait().unwrap();
         // One that is still there after that is running.
         pc.supervisor.inner.lock().await.stopped_at = Instant::now().checked_sub(LEAVE_LIMIT);
         assert_eq!(pc.state().await, "operational");

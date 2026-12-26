@@ -22,6 +22,7 @@ vi.mock('../../services/casparProcess', async (original) => {
 
 const state = engine.processState as unknown as Ref<string>;
 const isStarting = engine.isStarting as Ref<boolean>;
+const isStopping = engine.isStopping as Ref<boolean>;
 const button = (name: string) => [...document.body.querySelectorAll('button')].find((b) => b.textContent?.includes(name))!;
 let connect: ReturnType<typeof vi.spyOn>;
 let wrapper: ReturnType<typeof mount>;
@@ -30,6 +31,7 @@ beforeEach(async () => {
   setActivePinia(createPinia());
   state.value = 'operational';
   isStarting.value = false;
+  isStopping.value = false;
   vi.mocked(ask).mockResolvedValue(true);
   connect = vi.spyOn(getActivePlayoutService(), 'connect').mockResolvedValue(undefined as never);
   vi.spyOn(getActivePlayoutService(), 'disconnect').mockResolvedValue(undefined as never);
@@ -52,6 +54,12 @@ it('Stop can be pressed for the whole length of a Restart, and Aether does not c
   done(); await flushPromises();
   expect(connect).not.toHaveBeenCalled();
   expect(button('Stop Server').disabled).toBe(true);
+});
+
+it('does not connect either while that Stop still closes the new engine', async () => {
+  vi.mocked(engine.restartCasparServer).mockImplementation(async () => { state.value = 'starting'; isStopping.value = true; });
+  button('Restart Server').click(); await flushPromises();
+  expect(connect).not.toHaveBeenCalled();
 });
 
 it('a Restart without a Stop connects', async () => {
