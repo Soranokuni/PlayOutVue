@@ -39,7 +39,7 @@ let onAir: AirGraphic[] = [];
 let ids = 0;
 let isBankBroken = false;
 let isEngineAway = false;
-let nextFailure = '';
+let nextFailure: unknown = '';
 let isStuck = false;
 let airDelay = 0;
 /** Every command that the page sent, for a look at what a click does. */
@@ -192,7 +192,7 @@ export function engine(isThere: boolean) {
 }
 
 /** The next take or down fails with this text. */
-export function fail(why = 'CasparCG refused the graphic (code 500).') {
+export function fail(why: unknown = 'CasparCG refused the graphic (code 500).') {
   nextFailure = why;
 }
 

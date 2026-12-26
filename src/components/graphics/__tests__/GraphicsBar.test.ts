@@ -359,6 +359,23 @@ describe('the graphics bar', () => {
       expect(toasts.value.at(-1)).toMatchObject({ tone: 'error', message: 'Δεν βγήκε στον αέρα: Πρωινή παρέα', hint: 'Πρωινή παρέα · σήμα', detail: 'CasparCG did not find the graphics page.' });
     });
 
+    it('a take whose answer was lost says that it still comes, and can be cancelled from there', async () => {
+      await open();
+      mock.fail({ message: 'CasparCG did not answer: timeout', comesOn: 36 });
+      await take(1);
+      expect(state(1)).toBe('');
+      const toast = toasts.value.at(-1)!;
+      expect(toast).toMatchObject({ tone: 'warning', message: 'Δεν βγήκε ακόμα: Πρωινή παρέα', action: { label: 'Κάτω' } });
+      expect(toast.detail).toContain('θα βγει στον επόμενο έλεγχο');
+      expect(toast.detail).toContain('Το «Κάτω» το ακυρώνει');
+      expect(toast.hint).toContain('timeout');
+      mock.calls.length = 0;
+      runToastAction(toast.id);
+      await wait();
+      expect(mock.calls).toEqual(['graphics_down']);
+      expect(toasts.value.at(-1)).toMatchObject({ tone: 'info', message: 'Κατέβηκε: Πρωινή παρέα' });
+    });
+
     it('a down that failed says why, and what is still up still says so', async () => {
       await open();
       await take(1);

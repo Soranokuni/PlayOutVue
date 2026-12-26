@@ -1,5 +1,5 @@
-import { graphicsOnAir, lowerAllGraphics, lowerGraphic, takeGraphic, type TakenGraphic } from '../services/graphicsAir';
-import { isSamePlace, nameOnScreen, type AirGraphic } from '../lib/graphicsAir';
+import { comesOnLayer, graphicsOnAir, lowerAllGraphics, lowerGraphic, takeGraphic, type TakenGraphic } from '../services/graphicsAir';
+import { isSamePlace, nameOnScreen, type AirGraphic, type GraphicLayer } from '../lib/graphicsAir';
 import { rawErrorText } from '../lib/describeError';
 import { showToast, type ToastOptions, type ToastTone } from '../lib/toasts';
 import { t, tn } from '../i18n';
@@ -10,6 +10,8 @@ import { focusGraphicsButton } from './graphicsBarControl';
  * happen. They never reject. What is on air is known only from Rust, never from here.
  */
 const UNDO_MS = 9000;
+/** Until then the next check has put it on air, if the engine answers. */
+const COMES_MS = 30_000;
 
 /** One message about a graphic at a time: the next one takes its place, and its undo goes too. */
 export const sayAboutGraphic = (message: string, tone: ToastTone, options: Omit<ToastOptions, 'subject'> = {}) =>
@@ -91,7 +93,27 @@ export async function takeToAir(id: string, version: number, name: string, onAir
       action: { label: t('common.undo'), run: undoTake(graphic, replaced), pointerOnly: replaced.length > 0 },
     });
   } catch (error) {
-    failed(t('air.notTaken', { name: nameOnScreen({ id, name }, onAir) }), error, name);
+    const shown = nameOnScreen({ id, name }, onAir);
+    const layer = comesOnLayer(error);
+    if (layer === null) {
+      failed(t('air.notTaken', { name: shown }), error, name);
+      return;
+    }
+    sayAboutGraphic(t('air.notYet', { name: shown }), 'warning', {
+      detail: t('air.notYetDetail'),
+      hint: [name, rawErrorText(error)].join('\n'),
+      timeoutMs: COMES_MS,
+      action: { label: t('air.notYetCancel'), run: () => void cancelTake(layer, shown, name) },
+    });
+  }
+}
+
+async function cancelTake(layer: GraphicLayer, shown: string, name: string): Promise<void> {
+  try {
+    await lowerGraphic(layer);
+    sayAboutGraphic(t('air.lowered', { name: shown }), 'info', { detail: t('air.loweredDetail'), hint: name });
+  } catch (error) {
+    failed(t('air.notLowered', { name: shown }), error, name);
   }
 }
 

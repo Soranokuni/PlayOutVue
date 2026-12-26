@@ -274,7 +274,7 @@ async fn in_time<T>(work: impl std::future::Future<Output = T>) -> T {
 }
 
 async fn take(air: &Air, fake: &Fake, id: &str) -> Result<super::air::Taken, String> {
-    air.take(fake, id.into(), None, "operator").await
+    air.take(fake, id.into(), None, "operator").await.map_err(|not| not.message)
 }
 fn titles(air: &Air) -> Vec<(u16, String)> {
     air.on_air().into_iter().map(|g| (g.layer, g.title)).collect()
@@ -1398,6 +1398,37 @@ async fn one_that_is_too_old_does_not_take_the_place_of_the_other() {
         air.reconcile(&fake).await;
         assert_eq!(titles(&air).iter().map(|(layer, _)| *layer).collect::<Vec<_>>(), [37]);
     }
+}
+
+/// The operator hears that it comes by itself only when it does.
+#[tokio::test]
+async fn a_take_with_a_lost_reply_says_whether_it_still_comes() {
+    for (up, next, comes_on) in [
+        (None, "lower_third", None),
+        (Some("lower_third"), "next_up", Some(36)),
+        (Some("lower_third"), "breaking", Some(37)),
+        (Some("breaking"), "lower_third", Some(36)),
+        (Some("overlay"), "lower_third", None),
+    ] {
+        for did_run in [false, true] {
+            let case = format!("{next} over {up:?}, ran {did_run}");
+            let (fake, air) = (Fake::new(), Air::default());
+            if let Some(up) = up {
+                take(&air, &fake, &fake.save(up, "a")).await.unwrap();
+            }
+            let b = fake.save(next, "b");
+            fake.state().lose = Some(("ADD", did_run));
+            let not = air.take(&fake, b, None, "operator").await.unwrap_err();
+            assert_eq!(not.comes_on, comes_on, "{case}");
+            air.reconcile(&fake).await;
+            tokio::time::sleep(LEFT).await;
+            assert_eq!(titles(&air).iter().any(|(_, title)| title == "b"), comes_on.is_some(), "{case}");
+        }
+    }
+    let (fake, air) = (Fake::new(), Air::default());
+    take(&air, &fake, &fake.save("lower_third", "a")).await.unwrap();
+    fake.state().refuse = Some(("ADD", 501));
+    assert_eq!(air.take(&fake, fake.save("breaking", "b"), None, "operator").await.unwrap_err().comes_on, None);
 }
 
 /// Nobody knows which of the two is up: both ways down take it off, and it does not come back.

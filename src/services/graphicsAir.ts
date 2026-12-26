@@ -15,6 +15,10 @@ export interface TakenGraphic {
   stillUp: { layer: GraphicLayer; graphic: AirGraphic | null } | null;
 }
 
+/** The answer to a take was lost, and the next check puts it on this layer. Lowering the layer cancels that. */
+export const comesOnLayer = (error: unknown): GraphicLayer | null =>
+  (error as { comesOn?: GraphicLayer | null } | null)?.comesOn ?? null;
+
 /** Without a `version`, the current one. */
 export const takeGraphic = (id: string, version: number | null = null, requestedBy = 'operator') =>
   invoke<TakenGraphic>('graphics_take', { id, version, requestedBy });

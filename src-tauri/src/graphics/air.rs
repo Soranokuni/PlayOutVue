@@ -92,6 +92,21 @@ pub struct Taken {
     pub still_up: Option<StillUp>,
 }
 
+/// Why a take is not on air.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotTaken {
+    pub message: String,
+    /// Its reply was lost, and the next check puts it on this layer. A down cancels that.
+    pub comes_on: Option<u16>,
+}
+
+impl From<String> for NotTaken {
+    fn from(message: String) -> Self {
+        Self { message, comes_on: None }
+    }
+}
+
 /// What the graphics need from outside. The tests have an engine of their own.
 pub(super) trait Station: Clone + Send + Sync + 'static {
     fn send(&self, cmd: String) -> impl Future<Output = Result<AmcpResponse, String>> + Send;
@@ -256,16 +271,16 @@ impl Air {
         is_other
     }
 
-    pub async fn take<S: Station>(&self, station: &S, id: String, version: Option<i64>, requested_by: &str) -> Result<Taken, String> {
+    pub async fn take<S: Station>(&self, station: &S, id: String, version: Option<i64>, requested_by: &str) -> Result<Taken, NotTaken> {
         // First of all: what is pressed after this, a STOP too, comes after it.
         let _turn = self.0.turn.lock().await;
         let content = station.content(id, version).await?;
         let name = &content.graphic.name;
         if content.graphic.deleted_at.is_some() {
-            return Err(format!("{name} has been deleted."));
+            return Err(format!("{name} has been deleted.").into());
         }
         let Some(layer) = CasparLayer::of_graphic(&content.graphic.kind).map(CasparLayer::layer) else {
-            return Err(format!("{name} is not a graphic of the bar."));
+            return Err(format!("{name} is not a graphic of the bar.").into());
         };
         let data = data_for(&content, station.look().await.as_ref())?;
         let slot = self.slot(layer);
@@ -301,10 +316,12 @@ impl Air {
             },
         };
         if let Err(failure) = sent {
+            let mut comes_on = None;
             if matches!(failure, Failure::Lost(_)) {
                 // In the place of another one: the engine may have either. The one that was asked for
                 // last is put there by the next check, and not the one that it was to replace.
                 let next = if beside.is_some() || (!is_same && slot.up.is_some()) {
+                    comes_on = Some(layer);
                     Slot {
                         up: Some(Shown { graphic, data, seen_at: station.now() }),
                         confirmed: false,
@@ -318,7 +335,7 @@ impl Air {
                 };
                 self.set(station, layer, next);
             }
-            return Err(failure.why());
+            return Err(NotTaken { message: failure.why(), comes_on });
         }
 
         self.set(station, layer, Slot {
@@ -721,7 +738,7 @@ fn air<R: Runtime>(app: &AppHandle<R>) -> &'static Air {
 
 /// Without a `version`, the current one.
 #[tauri::command]
-pub async fn graphics_take<R: Runtime>(app: AppHandle<R>, id: String, version: Option<i64>, requested_by: String) -> Result<Taken, String> {
+pub async fn graphics_take<R: Runtime>(app: AppHandle<R>, id: String, version: Option<i64>, requested_by: String) -> Result<Taken, NotTaken> {
     air(&app).take(&app, id, version, &requested_by).await
 }
 
