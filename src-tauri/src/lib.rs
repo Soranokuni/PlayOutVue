@@ -29,6 +29,7 @@ mod recovery;
 mod media_root;
 mod fallback_media;
 mod preflight;
+mod mcp;
 
 use studio_server::{save_studio_default_preset, get_studio_default_preset};
 
@@ -261,6 +262,7 @@ pub fn run() {
         .manage(diagnostics)
         .manage(settings_state)
         .manage(secrets_state)
+        .manage(mcp::McpState::default())
         .manage(DbState(media_db))
         .manage(MediaProbeState::default())
         .manage(CasparOscListenerState::default())
@@ -404,6 +406,10 @@ pub fn run() {
             graphics::air::graphics_on_air,
             graphics::air::graphics_reconcile,
             graphics::air::graphics_seen,
+            mcp::mcp_status,
+            mcp::mcp_retry,
+            mcp::mcp_new_token,
+            mcp::mcp_revoke,
             frontend_ready,
             recovery::recovery_boot_info,
             recovery::recovery_ack_previous,
@@ -424,6 +430,11 @@ pub fn run() {
             // read as a hung UI and be reloaded.
             if cfg!(not(debug_assertions)) {
                 recovery.spawn_ui_watchdog(app.handle().clone());
+            }
+
+            if runtime_settings::get_modules(app.handle()).mcp {
+                let mcp_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move { mcp::follow_settings(&mcp_handle).await });
             }
 
             let reveal_handle = app.handle().clone();
