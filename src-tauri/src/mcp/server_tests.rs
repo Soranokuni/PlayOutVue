@@ -1,6 +1,6 @@
 use super::door::{Door, Permission};
 use super::server::{start, Limits, Running, LIMITS};
-use super::tools::{Actions, Backend, Caller, Handler, ToolInfo};
+use super::tools::{Action, Actions, Answer, Backend, Caller, Handler, ToolInfo};
 use crate::secrets::OwnKey;
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
@@ -14,18 +14,27 @@ use tokio::sync::Semaphore;
 /// Answers when `gate` lets it.
 struct Slow {
     gate: Semaphore,
+    /// How much was written.
+    written: AtomicUsize,
     inside: AtomicUsize,
     /// How many are being worked on now.
     now: Arc<()>,
 }
 
 impl Backend for Slow {
-    fn call<'a>(&'a self, tool: &'static ToolInfo, _: Value, caller: &'a Caller) -> BoxFuture<'a, Result<Value, String>> {
+    fn call<'a>(&'a self, tool: &'static ToolInfo, _: Value, caller: &'a Caller) -> BoxFuture<'a, Result<Answer, String>> {
         Box::pin(async move {
             let _now = self.now.clone();
             self.inside.fetch_add(1, Ordering::SeqCst);
             let _open = self.gate.acquire().await;
-            Ok(json!({ "tool": tool.name, "client": caller.client }))
+            if tool.needs == Permission::Prepare {
+                if caller.ended.is_cancelled() {
+                    return Err("too late".into());
+                }
+                self.written.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Ok(json!({ "tool": tool.name, "client": caller.client }).into())
         })
     }
 }
@@ -43,7 +52,7 @@ impl Bench {
     fn new(gate: usize, limits: Limits) -> Self {
         let door = Arc::new(Door::new(OwnKey::in_memory()));
         let token = door.new_token(Permission::Prepare).unwrap();
-        let backend = Arc::new(Slow { gate: Semaphore::new(gate), inside: AtomicUsize::new(0), now: Arc::default() });
+        let backend = Arc::new(Slow { gate: Semaphore::new(gate), written: AtomicUsize::default(), inside: AtomicUsize::new(0), now: Arc::default() });
         let actions = Arc::<Actions>::default();
         let handler = Handler { backend: backend.clone(), actions: actions.clone() };
         let server = start(0, door.clone(), handler, limits).unwrap();
@@ -65,6 +74,12 @@ impl Bench {
         (code, serde_json::from_str(&text).unwrap_or(Value::String(text)))
     }
 
+    /// The answer does not matter, nor whether there is one.
+    async fn ask_or_not(&self, tool: &str) {
+        let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool, "arguments": {} } });
+        let _ = self.post().json(&call).send().await;
+    }
+
     async fn has_ended(&self) -> bool {
         for _ in 0..200 {
             if Arc::strong_count(&self.backend.now) == 1 {
@@ -73,6 +88,17 @@ impl Bench {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         false
+    }
+
+    /// The work ends a moment before the operator sees it.
+    async fn seen(&self, times: u32) -> Vec<Action> {
+        for _ in 0..200 {
+            if self.actions.all().first().is_some_and(|action| action.times == times) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        self.actions.all()
     }
 
     /// Writes `head` and nothing more. The status of the answer, or 0 when the connection just closed.
@@ -191,7 +217,7 @@ async fn work_has_a_limit_in_number_and_in_time() {
     codes.sort_unstable();
     assert_eq!(codes, [429, 429, 504, 504, 504, 504]);
     assert!(bench.has_ended().await, "nobody works on for a client that was sent away");
-    assert_eq!(bench.actions.all()[0].times, 4, "and the operator sees that they asked");
+    assert_eq!(bench.seen(4).await[0].times, 4, "and the operator sees that they asked");
     bench.backend.gate.add_permits(9);
     assert_eq!(call().await.0, 200, "and there is room again");
 }
@@ -209,6 +235,53 @@ async fn a_key_that_is_revoked_ends_what_is_under_way() {
     assert!(answer.0 == 401 && started.elapsed() < Duration::from_secs(3), "{answer:?}");
     assert!(bench.has_ended().await, "the work too, not only the answer");
     assert_eq!(bench.ask("tools/list", json!({})).await.0, 401);
+}
+
+/// Before the write nothing is saved. After it all of it is, and either way the operator sees it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_writes_is_done_whole_or_not_at_all_and_is_seen() {
+    for (is_written, off) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut bench = Bench::new(usize::from(is_written), LIMITS);
+        let server = bench.server.take();
+        let (_, server) = tokio::join!(bench.ask_or_not("create_graphic"), async {
+            while bench.backend.inside.load(Ordering::SeqCst) == 0 || (is_written && bench.backend.written.load(Ordering::SeqCst) == 0) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            if !off {
+                bench.door.revoke().unwrap();
+                return server;
+            }
+            tokio::task::spawn_blocking(|| server.unwrap().stop()).await.unwrap();
+            None
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        bench.backend.gate.add_permits(1);
+        assert!(bench.has_ended().await);
+        let seen = bench.seen(1).await;
+        assert_eq!((seen.len(), seen[0].tool, seen[0].error.is_none()), (1, "create_graphic", is_written), "{is_written} {off}");
+        assert_eq!(bench.backend.written.load(Ordering::SeqCst), usize::from(is_written));
+        bench.server = server;
+    }
+}
+
+/// Every tool that exists. None sends a command to CasparCG, touches the rundown, the logo, the
+/// badge, a media file or a setting.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_that_may_read_sees_only_what_reads() {
+    let mut bench = Bench::new(9, LIMITS);
+    let reads = ["get_status", "get_rundown", "list_graphics", "get_graphic", "render_preview", "list_templates", "get_brand_kit"];
+    let writes = ["create_graphic", "update_graphic", "duplicate_graphic", "restore_version", "import_asset"];
+    let names = |answer: Value| -> Vec<String> {
+        answer["result"]["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap().into()).collect()
+    };
+    assert_eq!(names(bench.ask("tools/list", json!({})).await.1), [&reads[..], &writes[..]].concat());
+    bench.token = bench.door.new_token(Permission::Read).unwrap();
+    assert_eq!(names(bench.ask("tools/list", json!({})).await.1), reads);
+    for name in writes {
+        let (_, answer) = bench.ask("tools/call", json!({ "name": name, "arguments": {} })).await;
+        assert!(answer["error"].is_object(), "{answer}");
+    }
+    assert_eq!(bench.backend.inside.load(Ordering::SeqCst), 0);
 }
 
 #[test]

@@ -446,6 +446,17 @@ impl Bank {
     /// Creates a graphic, or adds a version to the one named by `id`. Content that is already
     /// current makes no version.
     pub fn save(&self, graphic: &SaveGraphic, created_by: &str) -> Result<Graphic> {
+        self.save_if(graphic, created_by, |_| Ok(()))
+    }
+
+    /// `check` sees the graphic as it is right before the write, or `None` for a new one. Its error
+    /// leaves everything as it was.
+    pub(super) fn save_if(
+        &self,
+        graphic: &SaveGraphic,
+        created_by: &str,
+        check: impl FnOnce(Option<&Graphic>) -> Result<()>,
+    ) -> Result<Graphic> {
         if !KINDS.contains(&graphic.kind.as_str()) {
             return refuse(format!("Unknown kind of graphic: {}", graphic.kind));
         }
@@ -468,6 +479,7 @@ impl Bank {
             }
             let id = match &graphic.id {
                 None => {
+                    check(None)?;
                     let id = new_id();
                     let new = NewGraphic { id: &id, kind: &graphic.kind, name: &name, template_id: &template_id, created_by };
                     insert_graphic(&tx, &new, &content, &note)?;
@@ -478,6 +490,7 @@ impl Bank {
                     if id == looks::LOOK_ID {
                         return refuse("The look on air is saved from CG Studio, with Deploy.");
                     }
+                    check(Some(&current))?;
                     if current.kind != graphic.kind || current.template_id != template_id {
                         return refuse("The kind and the template of a graphic do not change. Make a new graphic.");
                     }
@@ -510,12 +523,17 @@ impl Bank {
     }
 
     pub fn duplicate(&self, id: &str) -> Result<Graphic> {
+        self.duplicate_as(id, "operator", |_| Ok(()))
+    }
+
+    pub(super) fn duplicate_as(&self, id: &str, created_by: &str, check: impl FnOnce(&Graphic) -> Result<()>) -> Result<Graphic> {
         self.with(|conn| {
             let tx = write(conn)?;
             let from = read_content(&tx, id, None)?;
             if from.graphic.deleted_at.is_some() {
                 return refuse(DELETED);
             }
+            check(&from.graphic)?;
             const SUFFIX: &str = " (αντίγραφο)";
             let room = MAX_NAME_CHARS - SUFFIX.chars().count();
             let name: String = from.graphic.name.chars().take(room).chain(SUFFIX.chars()).collect();
@@ -525,7 +543,7 @@ impl Bank {
                 kind: &from.graphic.kind,
                 name: &name,
                 template_id: &from.graphic.template_id,
-                created_by: "operator",
+                created_by,
             };
             insert_graphic(&tx, &new, &Content::new(&from.data, &from.style)?, &format!("Αντίγραφο του {id}"))?;
             tx.execute(

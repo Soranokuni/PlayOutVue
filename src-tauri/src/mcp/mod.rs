@@ -2,24 +2,26 @@
 //!
 //! A module that starts off, and then there is no port, no thread and no key. On, it listens on
 //! 127.0.0.1 only, and whoever comes needs the key of Settings, MCP. It talks to the same graphics
-//! service as the window; it has no way to the rundown, to CasparCG itself or to the settings.
+//! service as the window. It reads the rundown and cannot change it, and it has no way to CasparCG
+//! itself or to the settings.
 
+mod backend;
 mod door;
+mod preview;
 mod server;
 #[cfg(test)]
 mod server_tests;
 mod tools;
+pub mod window;
 
-use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use serde::Serialize;
-use serde_json::{json, Value};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, Runtime, State};
 
 use crate::secrets::OwnKey;
 use door::{Door, Permission};
-use tools::{Action, Actions, Backend, Caller, Handler, ToolInfo};
+use tools::{Action, Actions, Handler};
 
 /// Fixed, because the clients have it in their settings.
 const PORT: u16 = 4383;
@@ -37,6 +39,7 @@ pub struct McpState {
     running: tokio::sync::Mutex<Option<server::Running>>,
     /// Why it does not listen although it is on.
     problem: Mutex<Option<String>>,
+    questions: window::Questions,
 }
 
 impl Default for McpState {
@@ -46,6 +49,7 @@ impl Default for McpState {
             actions: Arc::default(),
             running: tokio::sync::Mutex::default(),
             problem: Mutex::default(),
+            questions: window::Questions::default(),
         }
     }
 }
@@ -68,7 +72,7 @@ pub async fn follow_settings<R: Runtime>(app: &AppHandle<R>) {
         return;
     }
     let door = state.door.clone();
-    let handler = Handler { backend: Arc::new(Aether(app.clone())), actions: state.actions.clone() };
+    let handler = Handler { backend: Arc::new(backend::Aether(app.clone())), actions: state.actions.clone() };
     let started = tauri::async_runtime::spawn_blocking(move || {
         door.open()?;
         server::start(port(), door, handler, server::LIMITS)
@@ -132,20 +136,4 @@ pub fn mcp_new_token(state: State<'_, McpState>, may_prepare: bool) -> Result<St
 #[tauri::command(async)]
 pub fn mcp_revoke(state: State<'_, McpState>) -> Result<(), String> {
     state.door.revoke()
-}
-
-struct Aether<R: Runtime>(AppHandle<R>);
-
-impl<R: Runtime> Backend for Aether<R> {
-    fn call<'a>(&'a self, tool: &'static ToolInfo, _arguments: Value, _caller: &'a Caller) -> BoxFuture<'a, Result<Value, String>> {
-        Box::pin(async move {
-            match tool.name {
-                "get_status" => Ok(json!({
-                    "aether": env!("CARGO_PKG_VERSION"),
-                    "graphicsOnAir": crate::graphics::air::graphics_on_air(self.0.clone()).await?,
-                })),
-                name => Err(format!("{name} is not there yet.")),
-            }
-        })
-    }
 }

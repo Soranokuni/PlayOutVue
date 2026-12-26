@@ -408,6 +408,7 @@ pub fn run() {
             graphics::air::graphics_reconcile,
             graphics::air::graphics_seen,
             mcp::mcp_status,
+            mcp::window::mcp_answer,
             mcp::mcp_retry,
             mcp::mcp_new_token,
             mcp::mcp_revoke,

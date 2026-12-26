@@ -58,6 +58,16 @@ futures-util = { version = "0.3", default-features = false }
 tokio-util = "0.7"
 
 [target.'cfg(windows)'.dependencies]
+# The versions that wry brings: the pictures of the MCP server are drawn by a WebView2 that nobody sees.
+webview2-com = "0.39"
+windows = { version = "0.62", features = [
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Threading",

@@ -685,6 +685,19 @@ fn plain(text: &str, max: usize) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(max).collect()
 }
 
+/// What the page would get if this graphic went on air now. Without a `version`, the current one.
+pub(crate) async fn page_data<R: Runtime>(app: &AppHandle<R>, id: String, version: Option<i64>) -> Result<Value, String> {
+    let content = app.content(id, version).await?;
+    let name = &content.graphic.name;
+    if content.graphic.deleted_at.is_some() {
+        return Err(format!("{name} has been deleted."));
+    }
+    if CasparLayer::of_graphic(&content.graphic.kind).is_none() {
+        return Err(format!("{name} is not a graphic of the bar."));
+    }
+    data_for(&content, app.look().await.as_ref())
+}
+
 /// The data of `overlay.html`.
 fn data_for(content: &GraphicContent, look: Option<&Value>) -> Result<Value, String> {
     let text = |from: &Value, key: &str| plain(from[key].as_str().unwrap_or_default(), MAX_TEXT_CHARS);
@@ -776,12 +789,12 @@ pub async fn graphics_down<R: Runtime>(app: AppHandle<R>, layer: u16) -> Result<
     air(&app).down(&app, layer).await
 }
 
-/// `stop`: the operator pressed STOP (`Air::all_down`).
 #[tauri::command]
 pub async fn graphics_cancel<R: Runtime>(app: AppHandle<R>, id: String, since: i64) -> Result<bool, String> {
     air(&app).cancel(&app, &id, since).await
 }
 
+/// `stop`: the operator pressed STOP (`Air::all_down`).
 #[tauri::command]
 pub async fn graphics_all_down<R: Runtime>(app: AppHandle<R>, stop: Option<bool>) -> Result<Vec<AirGraphic>, String> {
     air(&app).all_down(&app, stop.unwrap_or(false)).await
