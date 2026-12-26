@@ -337,8 +337,8 @@ pub struct ForkOscState {
     pub frame: i64,
     fetch_in_flight: bool,
     last_fetch_ms: u64,
-    /// Last `offair` of the live layer that the window was told.
-    live_left_seq: Option<u64>,
+    /// Last `offair` of the live layer that the window was told: its number and its tag.
+    live_left: Option<(u64, String)>,
 }
 
 impl ForkOscState {
@@ -348,10 +348,12 @@ impl ForkOscState {
 
     fn live_left(&mut self, message: ForkOscMessage) -> Option<EngineEvent> {
         let ForkOscMessage::Event(event) = message else { return None };
-        if event.kind != "offair" || self.live_left_seq == Some(event.seq) {
+        // A new engine counts from the start, so the number alone is not enough.
+        let this = Some((event.seq, event.tag.clone()));
+        if event.kind != "offair" || self.live_left == this {
             return None;
         }
-        self.live_left_seq = Some(event.seq);
+        self.live_left = this;
         Some(event)
     }
 
@@ -937,7 +939,8 @@ mod tests {
         assert_eq!(told(event("offair", 2, "live:a")).as_deref(), Some("live:a"));
         assert_eq!(told(event("offair", 2, "live:a")), None);
         // A new engine counts from the start.
-        assert_eq!(told(event("offair", 1, "live:b")).as_deref(), Some("live:b"));
+        assert_eq!(told(event("offair", 2, "live:b")).as_deref(), Some("live:b"));
+        assert_eq!(told(event("offair", 1, "live:c")).as_deref(), Some("live:c"));
     }
 
     /// One tick of an AUTO hand-over latches `ended`, `offair` and `onair` in one bundle.

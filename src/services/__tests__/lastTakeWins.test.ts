@@ -1827,6 +1827,19 @@ describe('the sound of the clip under a live source', () => {
         expect([engine.onAir, engine.live]).toEqual(['b', '']);
         isRight();
     });
+    it('Skip, and the next row cannot play either: the one after it still takes the source of the button off', async () => {
+        engine.missingRow = 'a';
+        cut();
+        await pass(1000);
+        take('a');
+        await pass(4000);
+        engine.missingRow = 'b';
+        const { skipFailedTake } = await import('../playRow');
+        void skipFailedTake();
+        await pass(6000);
+        expect([engine.onAir, engine.live]).toEqual(['c', '']);
+        isRight();
+    });
     it('without a live source nothing about sound is sent with a take', async () => {
         const { invoke } = await import('@tauri-apps/api/core');
         vi.mocked(invoke).mockClear();

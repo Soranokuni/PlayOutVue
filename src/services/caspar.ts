@@ -4798,7 +4798,8 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
         setTimeout(() => {
             // The operator may have taken something in that second, or before it.
             if (token !== playToken) return;
-            advanceNext(false).catch(err => {
+            // After Skip or the way back it is still what the operator asked for.
+            advanceNext(false, null, isAsked).catch(err => {
                 console.error('[CasparCG] auto skip failed', err);
             });
         }, INTER_SKIP_DELAY_MS);
