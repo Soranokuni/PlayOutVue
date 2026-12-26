@@ -54,12 +54,15 @@ const onlyClip = (id: string) => ({ clip: id, live: '', queue: BEHIND[id], badge
 const onlyLive = (id: string) => ({ live: `DECKLINK ${id}`, queue: '', badge: ROWS().find((item) => item.id === id).complianceRating, row: id });
 const right = (id: string) => (id === id.toUpperCase() ? onlyLive(id) : onlyClip(id));
 
+/** The real clock of the row on air. */
+let hasClock = false;
+
 async function open() {
     vi.resetModules();
     aether = await import('../caspar');
     const { useRundownStore } = await import('../../stores/rundown');
     const store = useRundownStore();
-    vi.spyOn(store, 'startPlaybackProgressTimer').mockImplementation(() => {});
+    if (!hasClock) vi.spyOn(store, 'startPlaybackProgressTimer').mockImplementation(() => {});
     store.playlists[0]!.items = ROWS();
     engine.tell = (report) => aether.__forkTestHooks.handleEngineEvent(report);
 }
@@ -91,6 +94,7 @@ beforeEach(() => {
     edited = null;
     checkpoints = [];
     boot = null;
+    hasClock = false;
 });
 afterEach(() => {
     aether.isCasparConnected.value = false;
@@ -2296,19 +2300,32 @@ describe('with a fallback, the end of the rundown is never black', () => {
             expect([engine.onAir, engine.live, engine.badge, aether.isCasparPlaying.value, aether.__forkTestHooks.state().currentKey], engine.log.join(', ')).toEqual(['fallback', 'DECKLINK L', '18', true, 'L']);
             engine.log = [];
         };
-        const onScreen = async () => {
-            const { useRundownStore } = await import('../../stores/rundown');
-            return { row: aether.__forkTestHooks.state().currentKey, clock: useRundownStore().playbackCountdownStr };
-        };
-        it('a row that is added under it waits for a take, and the clock does not go below zero', async () => {
+        const onScreen = () => aether.__forkTestHooks.state().currentKey;
+        it('a row that is added under it waits for a take', async () => {
             await held();
             await edit(() => [...edited!, ROWS().find((item) => item.id === 'c')!]);
             await pass(60_000);
             expect(engine.log.filter(isShown)).toEqual([]);
-            expect([engine.live, engine.badge, await onScreen()]).toEqual(['DECKLINK L', '18', { row: 'L', clock: '' }]);
+            expect([engine.live, engine.badge, onScreen()]).toEqual(['DECKLINK L', '18', 'L']);
             take('c');
             await pass(3000);
             expect(now(), engine.log.join(', ')).toMatchObject({ clip: 'c', live: '', badge: '8', row: 'c' });
+        });
+        it('its clock counts down to zero once, and stays empty', async () => {
+            hasClock = true;
+            await setUp('b');
+            await edit((rows) => rows.filter((item) => 'abL'.includes(item.id)).map((item) => (item.id === 'L' ? { ...item, plannedDuration: 5 } : item)));
+            const { useRundownStore } = await import('../../stores/rundown');
+            const store = useRundownStore();
+            take('L');
+            await pass(500);
+            const seen: string[] = [];
+            for (let at = 0; at < 30_000; at += 100) {
+                if (seen.at(-1) !== store.playbackCountdownStr) seen.push(store.playbackCountdownStr);
+                await pass(100);
+            }
+            expect(seen).toEqual(['-00:05', '-00:04', '-00:03', '-00:02', '-00:01', '']);
+            expect([engine.live, onScreen()]).toEqual(['DECKLINK L', 'L']);
         });
         it('the connection is lost and comes back: L goes on, and is not sent again', async () => {
             await held();
@@ -2318,7 +2335,7 @@ describe('with a fallback, the end of the rundown is never black', () => {
             void aether.casparPlayoutService.connect();
             await pass(60_000);
             expect(engine.log.filter(isShown)).toEqual([]);
-            expect([engine.live, engine.badge, (await onScreen()).row]).toEqual(['DECKLINK L', '18', 'L']);
+            expect([engine.live, engine.badge, onScreen()]).toEqual(['DECKLINK L', '18', 'L']);
         });
         for (const isClean of [true, false]) it(`Aether ${isClean ? 'closes' : 'crashes'} and opens again: nothing comes by itself`, async () => {
             await held();
@@ -2351,7 +2368,7 @@ describe('with a fallback, the end of the rundown is never black', () => {
             void aether.casparPlayoutService.connect();
             await pass(60_000);
             expect(engine.log.filter(isShown)).toEqual(['PLAY 1-20 DECKLINK L']);
-            expect([engine.live, engine.badge, (await onScreen()).row]).toEqual(['DECKLINK L', '18', 'L']);
+            expect([engine.live, engine.badge, onScreen()]).toEqual(['DECKLINK L', '18', 'L']);
         });
     });
     it('Live over b, the last row is refused, Skip, and the way back: b keeps its row and its badge', async () => {

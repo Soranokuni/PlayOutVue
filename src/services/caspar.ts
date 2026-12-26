@@ -1867,7 +1867,7 @@ async function endRundown(): Promise<void> {
         const isLive = await isLiveUp();
         if (token !== playToken) return;
         const live = isLive ? liveLayer.last() : null;
-        if (live?.by === 'row' && live.item && queueContainsKey(queuedItems, queueKey(live.item))) return keepLiveRow(live.item);
+        if (live?.by === 'row' && live.item) return keepLiveRow(live.item);
         if (!isFallbackTag(forkForegroundTag) && await adoptForkOnAir() && !lastClip?.ended) return;
         // After a clip the fallback is there, or needs a moment to open. If none played since the last STOP, it does not come by itself.
         if (!isLive && !lastClip && !fallbackHealth.rundownFinished) isFallbackLeft = await probeLayerOccupancy(CASPAR_LAYERS.video) !== 'empty';
