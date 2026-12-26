@@ -24,6 +24,9 @@ export interface PlayoutService {
     readonly supports: PlayoutServiceCapabilities;
     connect(): Promise<void>;
     disconnect(): Promise<void>;
+    /// Its process is about to be ended. What a disconnect still has to send goes nowhere: the next
+    /// engine would get it.
+    engineEnds?(): void;
     play(items: PlayoutItem[], startIndex: number, resumeSeekMs?: number): Promise<void>;
     pause?(): Promise<void>;
     /// `lowerGraphics` is for the STOP of the operator and for a disconnect. Every other end of a

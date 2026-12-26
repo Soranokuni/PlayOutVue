@@ -31,6 +31,10 @@ const engine = {
     missed: [] as string[],
     /** The connection is gone: every command fails. */
     down: false,
+    /** The engine hangs: a command waits for this, which rejects when its process is ended. */
+    hung: null as null | Promise<never>,
+    /** Nothing listens on the port: a command tries for 2 s, and an engine that comes meanwhile gets it. */
+    closed: false,
     /** The template folder answers only then. */
     hang: null as null | Promise<void>,
     /** The disk with the SVGs answers only then. */
@@ -308,6 +312,11 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (cmd: string, args?: any) => {
     if (engine.down && cmd.startsWith('caspar_')) throw new Error('connection lost');
+    if (cmd.startsWith('caspar_') && engine.hung) await engine.hung;
+    if (cmd.startsWith('caspar_') && engine.closed) {
+        await new Promise((done) => setTimeout(done, 2000));
+        if (engine.closed) throw new Error('CasparCG is unreachable');
+    }
     if (cmd === 'caspar_graphics_templates' && engine.hang) await engine.hang;
     if (cmd === 'read_svg_file') await engine.disk;
     if (cmd === 'prepare_caspar_media_path' && engine.hangFile === args.path) await new Promise(() => {});
@@ -389,7 +398,7 @@ beforeEach(async () => {
     vi.spyOn(console, 'info').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     Object.assign(engine, { refuse: null, half: null, noPicture: false, noSvg: false, slowRead: {}, failRead: '', hangFile: '', delay: 0, slowCall: {}, worker: 0, line: Promise.resolve(), live: false, lost: null,
-        mode: 'fork', files: 'new', layers: new Map(), foreground: '', waiting: [], lines: new Map(), log: [], screens: [], fail: [], slow: false, missed: [], down: false, hang: null, disk: null, picture: null, late: null, hook: null, bootInfo: null, checkpoint: null, bar: [], seen: 0,
+        mode: 'fork', files: 'new', layers: new Map(), foreground: '', waiting: [], lines: new Map(), log: [], screens: [], fail: [], slow: false, missed: [], down: false, hung: null, closed: false, hang: null, disk: null, picture: null, late: null, hook: null, bootInfo: null, checkpoint: null, bar: [], seen: 0,
     });
 });
 afterEach(() => {
@@ -2766,6 +2775,36 @@ describe('the graphics of the bar, which Rust keeps', () => {
             await Promise.all([leaving, connecting]);
             expect(aether.isCasparConnected.value).toBe(true);
         });
+    });
+
+    // Settings, Stop Server waits 3 s for the Disconnect and ends the engine. What is left of the
+    // Disconnect goes on by itself, and must not reach what the next engine plays.
+    it.each([200, 1000, 2500, 5000, 9000])('an engine that hangs, Stop, Start and PLAY: what was left of the Disconnect takes nothing off (Start after %i ms)', async (ms) => {
+        await start();
+        await take('a');
+        let end!: (why: Error) => void;
+        engine.hung = new Promise<never>((_, reject) => { end = reject; });
+        engine.hung.catch(() => {});
+        const leaving = aether.casparPlayoutService.disconnect();
+        await pass(3000);
+        aether.casparPlayoutService.engineEnds!();
+        engine.hung = null;
+        engine.closed = true;
+        end(new Error('connection lost'));
+        await pass(ms);
+        Object.assign(engine, { closed: false, layers: new Map(), foreground: '', waiting: [], lines: new Map(), live: false });
+        const connecting = aether.casparPlayoutService.connect!();
+        await pass(300);
+        const items = show();
+        const playing = aether.casparPlayoutService.play(items, 1);
+        await pass(3000);
+        clean();
+        await pass(20_000);
+        await Promise.all([leaving, connecting, playing]);
+        expect(rowOnAir()).toBe('b');
+        expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
+        expect(sent().filter((text) => /CLEAR/.test(text))).toEqual([]);
+        expect(aether.isCasparConnected.value).toBe(true);
     });
 
     it('come down only from the two STOP buttons and from Disconnect', () => {

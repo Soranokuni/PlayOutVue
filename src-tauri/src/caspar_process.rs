@@ -887,6 +887,13 @@ struct SupervisorInner {
     adopted_watchdog: Option<tauri::async_runtime::JoinHandle<()>>,
 }
 
+impl SupervisorInner {
+    /// A Stop came after the one that `stops` counted, also if a Start came after it.
+    fn was_stopped_since(&self, stops: u64) -> bool {
+        self.expected_stop || self.stops != stops
+    }
+}
+
 #[derive(Clone)]
 pub struct CasparProcessSupervisor {
     instance_lock: Arc<InstanceLock>,
@@ -1024,17 +1031,17 @@ impl CasparProcessSupervisor {
         let settings = settings.clone();
         let supervisor = self.clone();
         Box::pin(async move {
-            supervisor.start_internal(&app, &settings, None).await
+            supervisor.start_internal(&app, &settings, None).await.map(|_| ())
         })
     }
 
-    /// The second half of a Restart or of a relaunch: nothing, if a Stop came after `stops`.
+    /// The second half of a Restart or of a relaunch. `false`: a Stop came after `stops`, and this gave way.
     fn start_unless_stopped<H: Host>(
         &self,
         app: &H,
         settings: &RuntimeSettings,
         stops: u64,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'static>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'static>> {
         let app = app.clone();
         let settings = settings.clone();
         let supervisor = self.clone();
@@ -1068,7 +1075,9 @@ impl CasparProcessSupervisor {
         pid: Option<u32>,
     ) {
         let mut inner = self.inner.lock().await;
-        if inner.child.is_some() {
+        // While an engine closes there is nothing to watch: the watchdog would end at once, and its
+        // place would be taken when the next engine needs one.
+        if inner.child.is_some() || inner.expected_stop {
             return;
         }
         // Keep the existing watchdog when it already tracks this identity. For
@@ -1099,7 +1108,7 @@ impl CasparProcessSupervisor {
         app: &H,
         settings: &RuntimeSettings,
         after_stop: Option<u64>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if !self.is_primary() {
             return Err("Cannot start server: This instance is in MONITOR MODE (Read-Only).".to_string());
         }
@@ -1108,11 +1117,12 @@ impl CasparProcessSupervisor {
         {
             let mut inner = self.inner.lock().await;
             if after_stop.is_some_and(|stops| stops != inner.stops) {
-                return Ok(());
+                return Ok(false);
             }
             inner.expected_stop = false;
             inner.circuit_breaker_tripped = false;
         }
+        let gives_way = |inner: &SupervisorInner| inner.was_stopped_since(after_stop.unwrap_or(inner.stops));
         let _one_at_a_time = self.starting.lock().await;
         // An engine that is being closed would still answer, and be taken for a running one.
         drop(self.stopping.lock().await);
@@ -1122,8 +1132,8 @@ impl CasparProcessSupervisor {
             self.inner.lock().await.leaving = None;
         }
         // An operator Stop during the wait wins.
-        if self.inner.lock().await.expected_stop {
-            return Ok(());
+        if gives_way(&*self.inner.lock().await) {
+            return Ok(false);
         }
 
         let port = self.amcp_port;
@@ -1153,8 +1163,8 @@ impl CasparProcessSupervisor {
             let pid = detected_pid;
             {
                 let mut inner = self.inner.lock().await;
-                if inner.expected_stop {
-                    return Ok(());
+                if gives_way(&inner) {
+                    return Ok(false);
                 }
                 inner.state = if port_open {
                     CasparProcessState::Operational
@@ -1174,7 +1184,7 @@ impl CasparProcessSupervisor {
             // Spawn adopted watchdog to monitor process health and crashes
             self.ensure_adopted_watchdog(app, settings, port, pid).await;
 
-            return Ok(());
+            return Ok(true);
         }
 
         let exe_path = resolve_caspar_executable(&settings.casparcg_executable_path)
@@ -1202,8 +1212,8 @@ impl CasparProcessSupervisor {
 
         // Held until the engine is on record: a Stop comes before it, or finds it.
         let mut inner = self.inner.lock().await;
-        if inner.expected_stop {
-            return Ok(());
+        if gives_way(&inner) {
+            return Ok(false);
         }
         let mut child = cmd.spawn().map_err(|e| {
             format!("Failed to spawn CasparCG process '{}': {}", exe_path.display(), e)
@@ -1297,7 +1307,7 @@ impl CasparProcessSupervisor {
             run_process_watchdog(supervisor_clone, app_handle, settings_clone, port).await;
         });
 
-        Ok(())
+        Ok(true)
     }
 
     pub async fn stop<H: Host>(
@@ -1441,7 +1451,7 @@ impl CasparProcessSupervisor {
         let stops = self.stop_counted(app, settings, false).await?;
         tokio::time::sleep(Duration::from_millis(1000)).await;
         self.crash_history.lock().clear();
-        self.start_unless_stopped(app, settings, stops).await
+        self.start_unless_stopped(app, settings, stops).await.map(|_| ())
     }
 }
 
@@ -1491,7 +1501,11 @@ async fn run_adopted_process_watchdog<H: Host>(
 
         let exit_code = pid.and_then(get_process_exit_code).unwrap_or(-1);
         let live_settings = app.settings().unwrap_or_else(|| settings.clone());
-        let expected = supervisor.inner.lock().await.expected_stop;
+        // The Stop that comes after this moment wins, also with a Start right behind it.
+        let (expected, stops) = {
+            let inner = supervisor.inner.lock().await;
+            (inner.expected_stop, inner.stops)
+        };
         let ours = image
             .as_deref()
             .map(|img| is_configured_engine(img, &live_settings))
@@ -1505,6 +1519,9 @@ async fn run_adopted_process_watchdog<H: Host>(
             // launcher may bring it back first (Audit T2-13: never race one).
             {
                 let mut inner = supervisor.inner.lock().await;
+                if inner.was_stopped_since(stops) {
+                    return;
+                }
                 inner.pid = None;
                 inner.leaving = pid;
                 inner.exit_code = Some(exit_code);
@@ -1523,27 +1540,27 @@ async fn run_adopted_process_watchdog<H: Host>(
                 // Until it has gone its port can still answer, and would pass for a new engine.
                 wait_until_gone(dead, LEAVE_LIMIT, has_gone).await;
                 // The start below does not wait for it a second time.
-                supervisor.inner.lock().await.leaving = None;
+                let mut inner = supervisor.inner.lock().await;
+                if inner.was_stopped_since(stops) {
+                    return;
+                }
+                inner.leaving = None;
             }
 
             let grace_started = Instant::now();
             while grace_started.elapsed() < EXTERNAL_RELAUNCH_GRACE {
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                if supervisor.inner.lock().await.expected_stop {
+                if supervisor.inner.lock().await.was_stopped_since(stops) {
                     return;
                 }
                 let port_open = is_port_listening(port).await;
                 let revived = find_engine_pid_async(port, &live_settings).await;
                 if port_open || revived.is_some() {
-                    crate::diagnostics::push_caspar_process_log(
-                        "INFO",
-                        &format!(
-                            "CasparCG came back on its own (PID {:?}, port open: {}); adopting it instead of relaunching",
-                            revived, port_open
-                        ),
-                    );
                     {
                         let mut inner = supervisor.inner.lock().await;
+                        if inner.was_stopped_since(stops) {
+                            return;
+                        }
                         inner.pid = revived;
                         inner.state = if port_open {
                             CasparProcessState::Operational
@@ -1552,6 +1569,13 @@ async fn run_adopted_process_watchdog<H: Host>(
                         };
                         inner.last_error = None;
                     }
+                    crate::diagnostics::push_caspar_process_log(
+                        "INFO",
+                        &format!(
+                            "CasparCG came back on its own (PID {:?}, port open: {}); adopting it instead of relaunching",
+                            revived, port_open
+                        ),
+                    );
                     supervisor
                         .ensure_adopted_watchdog(&app, &live_settings, port, revived)
                         .await;
@@ -1560,7 +1584,7 @@ async fn run_adopted_process_watchdog<H: Host>(
                 }
             }
 
-            handle_crash(&supervisor, &app, exit_code, None, &live_settings).await;
+            handle_crash(&supervisor, &app, exit_code, None, &live_settings, stops).await;
             return;
         }
 
@@ -1635,11 +1659,12 @@ async fn run_process_watchdog<H: Host>(
                     Ok(Some(status)) => {
                         let code = status.code().unwrap_or(-1);
                         let was_expected = inner.expected_stop;
+                        let stops = inner.stops;
                         let dead_pid = inner.pid.take();
                         inner.child = None;
                         inner.stdin = None;
                         inner.exit_code = Some(code);
-                        Some((code, was_expected, dead_pid))
+                        Some((code, was_expected, stops, dead_pid))
                     }
                     Ok(None) => None,
                     Err(e) => {
@@ -1651,9 +1676,9 @@ async fn run_process_watchdog<H: Host>(
             }
         };
 
-        if let Some((code, was_expected, dead_pid)) = poll {
+        if let Some((code, was_expected, stops, dead_pid)) = poll {
             if !was_expected {
-                handle_crash(&supervisor, &app, code, dead_pid, &settings).await;
+                handle_crash(&supervisor, &app, code, dead_pid, &settings, stops).await;
             } else {
                 let mut inner = supervisor.inner.lock().await;
                 inner.state = CasparProcessState::Stopped;
@@ -1716,6 +1741,7 @@ async fn run_process_watchdog<H: Host>(
                 Ok(Some(status)) => {
                     let code = status.code().unwrap_or(-1);
                     let was_expected = inner.expected_stop;
+                    let stops = inner.stops;
                     let dead_pid = inner.pid.take();
                     inner.child = None;
                     inner.stdin = None;
@@ -1723,7 +1749,7 @@ async fn run_process_watchdog<H: Host>(
                     drop(inner);
 
                     if !was_expected {
-                        handle_crash(&supervisor, &app, code, dead_pid, &settings).await;
+                        handle_crash(&supervisor, &app, code, dead_pid, &settings, stops).await;
                     } else {
                         let mut inner = supervisor.inner.lock().await;
                         inner.state = CasparProcessState::Stopped;
@@ -1747,12 +1773,15 @@ async fn run_process_watchdog<H: Host>(
     }
 }
 
+/// `stops` is from the moment the crash was seen: a Stop after it wins, and what the Stop, or a
+/// Start behind it, says about the engine stays.
 async fn handle_crash<H: Host>(
     supervisor: &CasparProcessSupervisor,
     app: &H,
     exit_code: i32,
     dead_pid: Option<u32>,
     fallback_settings: &RuntimeSettings,
+    stops: u64,
 ) {
     log::warn!("[CasparProcess] Process exited unexpectedly with code {}", exit_code);
     crate::diagnostics::push_caspar_process_log(
@@ -1786,6 +1815,9 @@ async fn handle_crash<H: Host>(
     // Check sliding window circuit breaker
     if crash_count_in_window > MAX_CRASHES_BEFORE_TRIP {
         let mut inner = supervisor.inner.lock().await;
+        if inner.was_stopped_since(stops) {
+            return;
+        }
         inner.state = CasparProcessState::Crashed;
         inner.circuit_breaker_tripped = true;
         inner.last_error = Some(format!(
@@ -1809,6 +1841,9 @@ async fn handle_crash<H: Host>(
 
     if !settings.caspar_auto_relaunch_on_crash || !supervisor.is_primary() {
         let mut inner = supervisor.inner.lock().await;
+        if inner.was_stopped_since(stops) {
+            return;
+        }
         inner.state = CasparProcessState::Crashed;
         inner.last_error = Some(format!("Server crashed with exit code {}", exit_code));
         drop(inner);
@@ -1820,6 +1855,9 @@ async fn handle_crash<H: Host>(
     let backoff = relaunch_backoff(crash_count_in_window);
     {
         let mut inner = supervisor.inner.lock().await;
+        if inner.was_stopped_since(stops) {
+            return;
+        }
         inner.state = CasparProcessState::Starting;
         inner.last_error = Some(format!(
             "Server crashed (code {}). Auto-relaunching in {} ms (attempt {} of {})...",
@@ -1843,22 +1881,17 @@ async fn handle_crash<H: Host>(
 
     tokio::time::sleep(backoff).await;
 
-    // An operator Stop during the backoff wins over the relaunch.
-    let stops = {
-        let inner = supervisor.inner.lock().await;
-        if inner.expected_stop {
-            return;
-        }
-        inner.stops
-    };
-
+    // An operator Stop during the backoff wins over the relaunch: `start_unless_stopped` looks.
     let settings_now = app.settings().unwrap_or(settings);
 
     let supervisor_restart = supervisor.clone();
     let app_restart = app.clone();
     tauri::async_runtime::spawn(async move {
         match supervisor_restart.start_unless_stopped(&app_restart, &settings_now, stops).await {
-            Ok(()) => {
+            Ok(false) => {
+                crate::diagnostics::push_caspar_process_log("INFO", "Auto-relaunch gave way to a Stop.");
+            }
+            Ok(true) => {
                 let mut inner = supervisor_restart.inner.lock().await;
                 inner.auto_relaunch_count = inner.auto_relaunch_count.saturating_add(1);
                 drop(inner);
@@ -1873,6 +1906,9 @@ async fn handle_crash<H: Host>(
                     &format!("Auto-relaunch failed to spawn CasparCG: {}", e),
                 );
                 let mut inner = supervisor_restart.inner.lock().await;
+                if inner.was_stopped_since(stops) {
+                    return;
+                }
                 inner.state = CasparProcessState::Crashed;
                 inner.last_error = Some(format!("Auto-relaunch failed: {}", e));
                 drop(inner);
@@ -2375,6 +2411,73 @@ mod tests {
         });
         start.unwrap();
         assert!(pc.has_engine().await, "Start after Stop, inside a Restart");
+        engine.stop(app, settings, false).await.unwrap();
+    }
+
+    /// Stop, and Start right after it, while a relaunch waits: the engine is that of the Start, and
+    /// the relaunch says and counts nothing.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relaunch_gives_way_to_a_stop_also_with_a_start_behind_it() {
+        let _one = ONE_ENGINE_TEST.lock().await;
+        let pc = FakeInstall::new("relaunch", 45_675);
+        let (engine, app, settings) = (&pc.supervisor, &NoWindow, &pc.settings);
+        assert!(settings.caspar_auto_relaunch_on_crash);
+        for starts in [true, false] {
+            // The third crash in a row: 5 s until the relaunch.
+            engine.crash_history.lock().extend([Instant::now(); 2]);
+            engine.inner.lock().await.expected_stop = false;
+            let stops = engine.inner.lock().await.stops;
+            let by_hand = async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert_eq!(engine.inner.lock().await.state, CasparProcessState::Starting);
+                engine.stop(app, settings, false).await.unwrap();
+                if starts {
+                    engine.start(app, settings).await.unwrap();
+                }
+                engine.inner.lock().await.pid
+            };
+            let ((), pid) = tokio::join!(handle_crash(engine, app, 1, None, settings, stops), by_hand);
+            // What a relaunch would still do.
+            tokio::time::sleep(Duration::from_millis(2_500)).await;
+            assert_eq!((pc.has_engine().await, pid.is_some()), (starts, starts));
+            assert_eq!(engine.inner.lock().await.pid, pid);
+            let status = engine.get_status(settings).await;
+            assert_eq!((status.auto_relaunch_count, status.last_error), (0, None));
+            engine.stop(app, settings, false).await.unwrap();
+            engine.crash_history.lock().clear();
+        }
+        // Without a Stop it brings one, and counts it.
+        let stops = engine.inner.lock().await.stops;
+        engine.inner.lock().await.expected_stop = false;
+        handle_crash(engine, app, 1, None, settings, stops).await;
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert!(pc.has_engine().await);
+        assert_eq!(engine.get_status(settings).await.auto_relaunch_count, 1);
+        engine.stop(app, settings, false).await.unwrap();
+    }
+
+    /// The screen asks for the state every half second, also while the old engine closes. A watchdog
+    /// from then would end at once, and the engine of the next Start would have none.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_engine_that_closes_gets_no_watchdog() {
+        let _one = ONE_ENGINE_TEST.lock().await;
+        let port = 45_676;
+        let pc = FakeInstall::new("closing", port);
+        let (engine, app, settings) = (&pc.supervisor, &NoWindow, &pc.settings);
+        engine.stop(app, settings, false).await.unwrap();
+        engine.ensure_adopted_watchdog(app, settings, port, None).await;
+        assert!(engine.inner.lock().await.adopted_watchdog.is_none());
+        // One that runs already, and Start: it is watched, and its end is seen.
+        let old = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        engine.start(app, settings).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert!(engine.inner.lock().await.adopted_watchdog.is_some());
+        assert_eq!(engine.inner.lock().await.state, CasparProcessState::Operational);
+        drop(old);
+        tokio::time::sleep(Duration::from_millis(6_000)).await;
+        assert_eq!(engine.inner.lock().await.state, CasparProcessState::Crashed);
         engine.stop(app, settings, false).await.unwrap();
     }
 

@@ -547,7 +547,7 @@ const handleStopServerFromSettings = async () => {
     if (!confirmed) return;
     try {
         // Not forced: EXIT first, so the outputs close cleanly.
-        await stopCasparServer(false, () => getActivePlayoutService().disconnect().catch(() => {}));
+        await stopCasparServer(false, getActivePlayoutService());
     } catch (e) {
         await message(describeErrorMessage(e, 'Could not stop the CasparCG server.'), {
             title: 'CasparCG Server Error',
