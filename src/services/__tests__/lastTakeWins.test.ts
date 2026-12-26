@@ -463,6 +463,22 @@ describe('the rundown ends under the Live button', () => {
     });
 });
 
+describe('the Live button right after a take over a live row', () => {
+    for (const gap of [0, 70, 200]) it(`${gap} ms later, and the engine reports the clip late: the button stays lit`, async () => {
+        await onAir('M');
+        await studio();
+        engine.eventMs = () => 450;
+        take('a');
+        await pass(gap);
+        void aether.casparPlayoutService.cutToLive!();
+        await pass(4000);
+        expect([engine.live, aether.isLiveActive.value], engine.log.join(', ')).toEqual(['STUDIO', true]);
+        take('f');
+        await pass(3000);
+        expect(now(), engine.log.join(', ')).toMatchObject(right('f'));
+    });
+});
+
 describe('a take that fails right after a STOP', () => {
     beforeEach(() => {
         engine.missingRow = 'd';
