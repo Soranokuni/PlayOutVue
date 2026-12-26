@@ -54,7 +54,8 @@ import { classifyPlayoutFailure, shouldFlagItemFailure } from '../lib/playoutFai
 import { PlaybackCoordinator, type PlaybackIntent } from '../lib/playbackCoordinator';
 import { onCasparProcessStateChange, type CasparProcessStatus } from './casparProcess';
 import { planEngineRecovery, type EngineLossSnapshot } from '../lib/engineRecovery';
-import { createLiveLayer } from '../lib/liveLayer';
+import { createLiveLayer, JUST_PLAYED_MS } from '../lib/liveLayer';
+import { createLiveSound } from '../lib/liveSound';
 import {
     planRelaunchRecovery,
     rebaseOnEngineReplay,
@@ -848,7 +849,17 @@ let forkTakeTakenAt = 0;
 /** Longer than such a report is on its way. If the clock was set meanwhile, it counts no more. */
 const OLD_REPORT_MS = 5_000;
 let isOldReportPossible = false;
-const liveLayer = createLiveLayer<PlayoutItem>((command) => sendRawCommand(command), `CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}`, () => isCasparConnected.value);
+const SOUND_OF_CLIP = `MIXER ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.video} VOLUME`;
+const liveSound = createLiveSound({
+    isAble: () => isForkMode(),
+    isConnected: () => isCasparConnected.value,
+    mute: (tag) => attachForkOnair(tag, [{ kind: 'command', cmd: `${SOUND_OF_CLIP} 0` }], CASPAR_LAYERS.live),
+    restore: () => sendRawCommand(`${SOUND_OF_CLIP} 1`),
+    isLayerEmpty: async () => await probeLayerOccupancy(CASPAR_LAYERS.live) === 'empty',
+});
+const liveLayer = createLiveLayer<PlayoutItem>(
+    (command) => sendRawCommand(command), `CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}`, () => isCasparConnected.value, liveSound,
+);
 /** The source of the Live button is up. */
 export const isLiveActive = liveLayer.isButtonOn;
 /** The live row on its way has no graphics yet, or those of the fallback were drawn after them. */
@@ -875,6 +886,7 @@ let forkSyncDirty = false;
 let forkSyncIdle: Promise<void> = Promise.resolve();
 const forkReleasedAssets = new Map<string, number>();
 let engineEventUnlisten: (() => void) | null = null;
+let liveLeftUnlisten: (() => void) | null = null;
 let engineInstanceUnlisten: (() => void) | null = null;
 
 const advisorySvgCache = createAdvisorySvgCache(
@@ -1063,10 +1075,10 @@ async function forkComplianceActions(item: PlayoutItem, tag: string) {
     return { actions, record: { mode, addsTemplate, addsLogo, clearsLogo, ...style } };
 }
 
-async function attachForkOnair(tag: string, actions: OnairAction[]) {
+async function attachForkOnair(tag: string, actions: OnairAction[], layer: number = CASPAR_LAYERS.video) {
     const replies = await invoke<ForkReply[]>('caspar_fork_onair', {
         channel: PROGRAM_CHANNEL,
-        layer: CASPAR_LAYERS.video,
+        layer,
         tag,
         actions,
     });
@@ -1121,10 +1133,13 @@ async function forkTake(
     }
     if (isStale()) return null;
     // No live row can come from here on: it is older than this take, or this take is over.
-    const clearsLive = !!liveLayer.last() && hold.order === liveOrders && liveLayer.nextTurn();
+    const live = liveLayer.last();
+    const clearsLive = !!live && !(hold.isAutomatic && live.by === 'button') && hold.order === liveOrders && liveLayer.nextTurn();
     const extra: OnairAction[] = clearsLive
         ? [{ kind: 'command', cmd: `CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}` }]
         : [];
+    // On the same frame. Also when nothing is up any more, and the sound is not back yet.
+    if (liveSound.isOff() && (clearsLive || (!liveLayer.last() && hold.order === liveOrders))) extra.push({ kind: 'command', cmd: `${SOUND_OF_CLIP} 1` });
     const graphics = await forkComplianceActions(item, tag);
     await attachForkOnair(tag, [...extra, ...graphics.actions]);
     // A newer take clears this background before it loads its own.
@@ -1168,6 +1183,8 @@ interface TakeHold {
     ended?: EngineEvent;
     hasFailed?: boolean;
     endsRundown?: boolean;
+    /** It came by itself. The source of the Live button stays up over it. */
+    isAutomatic?: boolean;
     /** `liveOrders` as it began. The source of a Live button that was pressed later stays. */
     order: number;
 }
@@ -1206,10 +1223,15 @@ function giveUpRetake(ended: EngineEvent) {
 /** Asks the engine, unless it is known that nothing is there. */
 async function isLiveUp(): Promise<boolean> {
     if (!liveLayer.last()) return false;
-    const turn = liveLayer.nextTurn();
-    if (await probeLayerOccupancy(CASPAR_LAYERS.live) !== 'empty') return true;
-    liveLayer.isCleared(turn);
-    return false;
+    for (;;) {
+        const turn = liveLayer.nextTurn();
+        if (await probeLayerOccupancy(CASPAR_LAYERS.live) !== 'empty') return true;
+        if (!liveLayer.isJustPlayed()) {
+            liveLayer.isSeenEmpty(turn);
+            return false;
+        }
+        await wait(JUST_PLAYED_MS);
+    }
 }
 /** Under the Live button the rundown waits: `followEngine` goes on with the way back. */
 let waitsForWayBack: { token: number; before: string | null; ended?: EngineEvent } | null = null;
@@ -2078,6 +2100,7 @@ export const __forkTestHooks = {
         forkReleasedAssets.clear();
     },
     handleEngineEvent,
+    liveLeft: liveSound.left,
     runForkSync,
     adoptForkOnAir: () => adoptForkOnAir(),
     syncIdle: () => forkSyncIdle,
@@ -2455,6 +2478,10 @@ const disposeFeedbackListener = async () => {
     if (prematureTransitionUnlisten) {
         try { prematureTransitionUnlisten(); } catch { /* ignore */ }
         prematureTransitionUnlisten = null;
+    }
+    if (liveLeftUnlisten) {
+        try { liveLeftUnlisten(); } catch { /* ignore */ }
+        liveLeftUnlisten = null;
     }
     if (engineEventUnlisten) {
         try { engineEventUnlisten(); } catch { /* ignore */ }
@@ -3053,6 +3080,10 @@ const ensureFeedbackListener = async () => {
             });
         }
 
+        if (!liveLeftUnlisten) {
+            liveLeftUnlisten = await listen<string>('caspar://live-left', (event) => liveSound.left(event.payload));
+        }
+
         if (!engineInstanceUnlisten) {
             engineInstanceUnlisten = await listen<{ instance: number | null; reason: string }>('caspar://engine-instance', (event) => {
                 onEngineInstanceChanged(event.payload?.reason || 'new instance');
@@ -3549,7 +3580,9 @@ async function probeLayer(layer: number): Promise<{ occupancy: LayerOccupancy; i
         // An AMCP application error (404: no such layer) means nothing is
         // there; a transport error means we do not know.
         const message = String((error as any)?.message || error || '');
-        return { occupancy: /code 4\d\d/i.test(message) ? 'empty' : 'unknown', info: '' };
+        // On the live layer only a sure answer counts: a source that is still opening is there.
+        const isEmpty = layer === CASPAR_LAYERS.live ? /code 404/i : /code 4\d\d/i;
+        return { occupancy: isEmpty.test(message) ? 'empty' : 'unknown', info: '' };
     }
 }
 /// Once more when the answer was cut off: taking it for "nothing there" would put a second logo on air.
@@ -4129,6 +4162,8 @@ const performHandshake = async () => {
     await sendRawCommandCore('INFO');
     await detectEngineMode();
     isCasparConnected.value = true;
+    // Of an Aether before this one, or lost with the connection.
+    if (isForkMode()) liveSound.look();
     reconnectAttempt = 0;
     clearReconnectTimer();
     startHeartbeat();
@@ -4435,7 +4470,7 @@ function preloadNextItemAfterVerifiedStart(index: number, token: number) {
 /// Play a single queued item by its array index. Registers it with the Rust
 /// state machine (uuid + duration) so Rust owns the advance. No JS advance timer
 /// is set — advance fires from `caspar://advance` (OSC EOF or watchdog deadline).
-async function playItemAt(index: number, token: number, isManual: boolean = false) {
+async function playItemAt(index: number, token: number, isManual: boolean = false, isAsked = isManual) {
     try {
         const snapshotItem = queuedItems[index];
         if (!snapshotItem || token !== playToken) return;
@@ -4459,7 +4494,7 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
         if (item.ingestorStatus === 'error') {
             console.warn(`[CasparCG] Skipping item ${item.filename} because it is flagged with error status.`);
             if (index + 1 < queuedItems.length) {
-                await playItemAt(index + 1, token, isManual);
+                await playItemAt(index + 1, token, isManual, isAsked);
             } else {
                 await endRundown();
             }
@@ -4616,7 +4651,10 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
             // The clock, the progress bar and the checkpoint start on the
             // take's `onair` event; the queue behind it fills at once
             // (`EXPECT` counts a starting take as the foreground).
-            const record = await whileTaking(token, (hold) => forkTakeWithRetry(item, resumeSeekMs, () => token !== playToken, hold), order);
+            const record = await whileTaking(token, (hold) => {
+                hold.isAutomatic = !isAsked;
+                return forkTakeWithRetry(item, resumeSeekMs, () => token !== playToken, hold);
+            }, order);
             if (!record || token !== playToken) return;
             isCasparPlaying.value = true;
             consecutiveSkips = 0;
@@ -4767,7 +4805,8 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
         setTimeout(() => {
             // The operator may have taken something in that second, or before it.
             if (token !== playToken) return;
-            advanceNext(false).catch(err => {
+            // After Skip or the way back it is still what the operator asked for.
+            advanceNext(false, null, isAsked).catch(err => {
                 console.error('[CasparCG] auto skip failed', err);
             });
         }, INTER_SKIP_DELAY_MS);
@@ -4777,7 +4816,7 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
 /// Advance to the next queued item by re-resolving the current key's position in
 /// the (possibly reordered) queue. Identity-based, so edits mid-playback cannot
 /// advance the wrong item (plan §2.2 / §A fix).
-async function advanceToNext(token: number, natural: boolean) {
+async function advanceToNext(token: number, natural: boolean, isAsked: boolean) {
     if (token !== playToken) return;
     if (advanceInFlight) return;
     advanceInFlight = true;
@@ -4999,14 +5038,15 @@ async function advanceToNext(token: number, natural: boolean) {
                 }, 100);
             }
         } else {
-            await playItemAt(nextIndex, playToken);
+            await playItemAt(nextIndex, playToken, false, isAsked);
         }
     } finally {
         advanceInFlight = false;
     }
 }
 
-export async function advanceNext(natural = false, sourceUuid?: string | null) {
+/** `isAsked`: the operator wants it now, as with Skip. */
+export async function advanceNext(natural = false, sourceUuid?: string | null, isAsked = false) {
     // Nothing advances while the engine is lost: an end-guard or watchdog
     // advance would PLAY into a dead server and skip through the rundown.
     if (engineLoss) return;
@@ -5039,7 +5079,7 @@ export async function advanceNext(natural = false, sourceUuid?: string | null) {
     }
 
     const token = playToken;
-    await advanceToNext(token, natural);
+    await advanceToNext(token, natural, isAsked);
 }
 
 export type QualifiedAdvanceEvent = {
@@ -5241,7 +5281,8 @@ async function bringLiveRowBack(): Promise<boolean> {
     if (!isForkMode() || !isOnAirLiveSource()) return false;
     returningLiveSince = playStartTime.value;
     const token = ++playToken;
-    await whileTaking(token, () => playItemAt(queuedItems.findIndex((it) => queueKey(it) === currentKey), token));
+    // If it cannot play, the row after it takes the source off: Return is an order.
+    await whileTaking(token, () => playItemAt(queuedItems.findIndex((it) => queueKey(it) === currentKey), token, false, true));
     return true;
 }
 

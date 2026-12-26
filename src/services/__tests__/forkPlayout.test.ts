@@ -499,7 +499,7 @@ describe('fork mode playout', () => {
         event('ended', 'a', 'ended');
         await settle();
         expect(fork.state().currentKey).toBe('live');
-        expect(engine.log.filter((line) => line === 'PLAY 1-20 DECKLINK 1')).toHaveLength(1);
+        expect(engine.log.filter((line) => /^PLAY 1-20 DECKLINK 1 TAG live:/.test(line))).toHaveLength(1);
     });
 
     it('ignores a late "ended" of an earlier play of the row', async () => {
@@ -577,7 +577,7 @@ describe('fork mode playout', () => {
         await settle();
 
         expect(fork.state().currentKey).toBe('live');
-        expect(engine.log).toContain('PLAY 1-20 DECKLINK 1');
+        expect(engine.log).toContainEqual(expect.stringMatching(/^PLAY 1-20 DECKLINK 1 TAG live:/));
     });
 
     it('removes a queued row before its asset is deleted, and keeps it out', async () => {
