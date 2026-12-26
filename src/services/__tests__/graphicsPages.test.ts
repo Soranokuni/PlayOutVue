@@ -2626,10 +2626,11 @@ describe('the graphics of the bar, which Rust keeps', () => {
             clean();
         });
         /** The playback stopped as ever, and nothing named the layers of the bar. */
-        const isOnlyThePlaybackGone = () => {
+        const isOnlyThePlaybackGone = (hasStopped = true) => {
             const all = JSON.stringify([sent(), [...engine.lines.values()]]);
-            expect(all).toContain('CLEAR 1-10');
-            expect(all).toContain('CLEAR 33');
+            if (hasStopped) expect(all).toContain('CLEAR 1-10');
+            else expect(all).not.toContain('CLEAR 1-10');
+            if (hasStopped) expect(all).toContain('CLEAR 33');
             expect(all).not.toMatch(/\b1?-?3[678]\b/);
             expect(engine.bar).toEqual([]);
         };
@@ -2644,7 +2645,8 @@ describe('the graphics of the bar, which Rust keeps', () => {
             await atRest();
             expect(store.onAirPlaylistId).toBe(store.playlists[1].id);
             expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
-            isOnlyThePlaybackGone();
+            // Our engine cuts to it, without a STOP.
+            isOnlyThePlaybackGone(mode === 'stock');
         });
 
         it('the rundown ends', async () => {

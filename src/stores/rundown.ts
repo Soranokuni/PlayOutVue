@@ -907,8 +907,8 @@ export const useRundownStore = defineStore('rundown', () => {
         return -1;
     };
 
-    const buildPlaybackPayload = (visibleIndex?: number) => {
-        const playlist = currentPlaylist.value;
+    const buildPlaybackPayload = (visibleIndex?: number, playlistId?: string) => {
+        const playlist = playlistId ? getPlaylistById(playlistId) : currentPlaylist.value;
         if (!playlist) return null;
 
         const items = getPlayableItems(playlist.id);
@@ -2719,24 +2719,8 @@ export const useRundownStore = defineStore('rundown', () => {
     };
 
     const playFromIndex = async (index: number) => {
-        const payload = buildPlaybackPayload(index);
-        if (!payload) return;
-
-        const { getActivePlayoutService, isPlayoutPlaying } = await import('../services/playout');
-        const service = getActivePlayoutService();
-        try {
-            if (isPlayoutPlaying.value && onAirPlaylistId.value && onAirPlaylistId.value !== payload.playlistId) {
-                await service.stop();
-                clearOnAirState();
-            }
-
-            setPlaylistOnAir(payload.playlistId, payload.startVisibleIndex);
-            selectedItemId.value = activeItems.value[payload.startVisibleIndex]?.id || null;
-            await service.play(payload.items as any, payload.startIndex);
-        } catch (error) {
-            clearOnAirState();
-            console.error('[Playback] Failed to start playlist', error);
-        }
+        const { playRow } = await import('../services/playRow');
+        await playRow(index);
     };
 
     const triggerPlaylistsUpdate = () => {

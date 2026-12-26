@@ -3176,7 +3176,8 @@ async function adoptForkOnAir(): Promise<boolean> {
         if (!playlistId) return false;
         const queue = store.getPlayableItems(playlistId).map((i: any) => ({ ...i })) as PlayoutItem[];
         if (!queueContainsKey(queue, rowId)) return false;
-        if (store.onAirPlaylistId !== playlistId) store.onAirPlaylistId = playlistId;
+        // Also after a PLAY of another playlist that failed: its row is not the one on air.
+        if (store.onAirPlaylistId !== playlistId) store.setPlaylistOnAir(playlistId, -1);
         queuedItems = queue;
     }
     const index = queuedItems.findIndex((it) => queueKey(it) === rowId);
