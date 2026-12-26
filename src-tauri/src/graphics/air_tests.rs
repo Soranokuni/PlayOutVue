@@ -1291,6 +1291,20 @@ async fn a_connection_that_was_made_again_unseen_does_not_stop_the_time() {
     assert_eq!((titles(&air), fake.picture()), (one(38, "c"), one(38, "c")));
 }
 
+/// `amcp.rs` opens the connection again after half an answer. The engine is the same one.
+#[tokio::test]
+async fn a_new_connection_to_the_same_engine_loads_no_graphic_again() {
+    let (fake, air) = (Fake::new(), Air::default());
+    take(&air, &fake, &fake.save("lower_third", "a")).await.unwrap();
+    take(&air, &fake, &fake.save("clock", "c")).await.unwrap();
+    let (before, told) = (fake.picture(), fake.state().told.len());
+    fake.orders();
+    fake.state().connection += 1;
+    assert!(seen(&air, &fake).await);
+    assert!(!seen(&air, &fake).await);
+    assert_eq!((fake.orders(), fake.picture(), fake.state().told.len()), (vec![], before, told));
+}
+
 fn written_and_told(fake: &Fake) -> (usize, usize) {
     let state = fake.state();
     (state.keeps, state.told.len())

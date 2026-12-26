@@ -29,9 +29,10 @@ pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_millis(3000);
 /// every slow command abort, kill the connection, and get its reply delivered
 /// to `[destroyed-connection]` (the erratic connect/disconnect churn).
 pub(crate) const STATUS_LINE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Read-gap budget once a reply has started arriving (body data streams
-/// continuously; a stall there means the peer hung).
-pub(crate) const READ_GAP_TIMEOUT: Duration = Duration::from_millis(300);
+/// How long the rest of a reply may stay away once a part of it is here. The engine writes a reply in
+/// one go. With every core busy each one came in one piece, but for a list of 10,000 clips, and there
+/// the longest gap was 32 ms. The commands behind it wait as long, also a STOP.
+pub(crate) const READ_GAP_TIMEOUT: Duration = Duration::from_millis(1000);
 
 /// Typed AMCP response.
 #[allow(dead_code)]
@@ -357,26 +358,16 @@ async fn amcp_worker(mut rx: mpsc::Receiver<AmcpRequest>, addr: String, connecti
     let mut stream: Option<TcpStream> = None;
 
     while let Some(req) = rx.recv().await {
+        if let Some(late) = stream.as_ref().and_then(take_late_bytes) {
+            log::warn!("[AMCP] {late} bytes came that no command asked for. Opening the connection again before '{}'.", name_of(&req.cmd));
+            stream = None;
+        }
         // Ensure a live connection.
         if stream.is_none() {
-            match timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr)).await {
-                Ok(Ok(s)) => {
-                    crate::proc_util::disinherit_socket(&s);
-                    connections.fetch_add(1, Ordering::SeqCst);
-                    stream = Some(s);
-                }
-                Ok(Err(e)) => {
-                    let _ = req.reply_tx.send(Err(format!(
-                        "Failed to connect to CasparCG at {}: {}",
-                        addr, e
-                    )));
-                    continue;
-                }
-                Err(_) => {
-                    let _ = req.reply_tx.send(Err(format!(
-                        "Timed out connecting to CasparCG at {}",
-                        addr
-                    )));
+            match open(&addr, &connections).await {
+                Ok(s) => stream = Some(s),
+                Err(e) => {
+                    let _ = req.reply_tx.send(Err(e));
                     continue;
                 }
             }
@@ -411,13 +402,28 @@ async fn amcp_worker(mut rx: mpsc::Receiver<AmcpRequest>, addr: String, connecti
 
         // Read framed reply (status line + body until blank line or timeout).
         match read_framed_reply(s).await {
-            Ok(body) => {
+            Ok((body, flaw)) => {
                 let (code, status) = parse_status(&body);
-                let _ = req.reply_tx.send(Ok(AmcpResponse {
-                    code,
-                    status,
-                    body: body.trim().to_string(),
-                }));
+                let reply = AmcpResponse { code, status, body: body.trim().to_string() };
+                let Some(flaw) = flaw else {
+                    let _ = req.reply_tx.send(Ok(reply));
+                    continue;
+                };
+                // What is left of it would be read as the answer to the next command, and each command
+                // after that would get the answer of the one before.
+                let name = name_of(&req.cmd);
+                log::warn!("[AMCP] The answer to '{name}' {flaw}. Opening the connection again. The command is not sent again.");
+                // A refusal is clear without the line that repeats the command. Anything else may have been
+                // carried out: the caller decides. The text must not read as a lost connection (`followReply`).
+                let _ = req.reply_tx.send(if code == 400 && flaw == HALF {
+                    Ok(reply)
+                } else {
+                    Err(format!("The answer of CasparCG to '{name}' {flaw}."))
+                });
+                // At once, and in this order: the new connection opens first, and then the old one closes. The
+                // engine counts the connections of each address and stops its OSC, and with it the clock and
+                // the cuts on the screen, when none is left. If this fails, the next command tries again.
+                stream = open(&addr, &connections).await.ok();
             }
             Err(e) => {
                 stream = None;
@@ -429,6 +435,38 @@ async fn amcp_worker(mut rx: mpsc::Receiver<AmcpRequest>, addr: String, connecti
         }
     }
 }
+
+async fn open(addr: &str, connections: &AtomicU64) -> Result<TcpStream, String> {
+    let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| format!("Timed out connecting to CasparCG at {addr}"))?
+        .map_err(|e| format!("Failed to connect to CasparCG at {addr}: {e}"))?;
+    crate::proc_util::disinherit_socket(&stream);
+    connections.fetch_add(1, Ordering::SeqCst);
+    Ok(stream)
+}
+
+/// What a command is, for the log: its first word, and its channel and layer. No names of files.
+fn name_of(cmd: &str) -> String {
+    let mut words = cmd.split_whitespace();
+    let verb = words.next().unwrap_or("");
+    match words.next() {
+        Some(place) if place.bytes().all(|b| b.is_ascii_digit() || b == b'-') => format!("{verb} {place}"),
+        _ => verb.to_string(),
+    }
+}
+
+/// How many bytes are there although nothing was asked. A closed connection counts as none: the next
+/// command finds that out, as always.
+fn take_late_bytes(stream: &TcpStream) -> Option<usize> {
+    let mut late = [0u8; 4096];
+    let n = stream.try_read(&mut late).unwrap_or(0);
+    late[..n].iter().any(|b| !b.is_ascii_whitespace()).then_some(n)
+}
+
+const HALF: &str = "stopped in the middle";
+const NO_CODE: &str = "has no status code";
+const TOO_LONG: &str = "goes on after its end";
 
 /// Read a complete AMCP reply, framed by its status code:
 ///
@@ -445,43 +483,48 @@ async fn amcp_worker(mut rx: mpsc::Receiver<AmcpRequest>, addr: String, connecti
 /// The status line is waited on with `STATUS_LINE_TIMEOUT` (CasparCG executes
 /// commands asynchronously and may take seconds to ack a PLAY while the
 /// producer initializes), while body data keeps the short `READ_GAP_TIMEOUT`.
-async fn read_framed_reply(stream: &mut TcpStream) -> Result<String, String> {
+///
+/// With it comes what is wrong with it, if anything: then nothing more can be read from this connection.
+/// Checked in the source of the fork and of its media scanner: each of their replies has this form, `400`
+/// always with its second line and `200` always with the blank one.
+async fn read_framed_reply(stream: &mut TcpStream) -> Result<(String, Option<&'static str>), String> {
     let mut buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 4096];
 
-    // Status line must always arrive; EOF or a gap here is a transport error.
-    read_until(stream, &mut buf, &mut chunk, 0, b"\r\n", true, STATUS_LINE_TIMEOUT).await?;
+    // Status line must always arrive; EOF or nothing at all is a transport error.
+    let Some(line_end) = read_until(stream, &mut buf, &mut chunk, 0, b"\r\n", true, STATUS_LINE_TIMEOUT).await? else {
+        return Ok((String::from_utf8_lossy(&buf).to_string(), Some(HALF)));
+    };
+    let (code, _) = parse_status(&String::from_utf8_lossy(&buf[..line_end]));
+    let end = match code {
+        // Data block until the blank-line terminator.
+        200 => read_until(stream, &mut buf, &mut chunk, 0, b"\r\n\r\n", false, READ_GAP_TIMEOUT).await?,
+        // 201: exactly one more line after the status line.
+        // 400: CasparCG 2.x answers a malformed/unknown command with
+        // `400 ERROR\r\n<echo of the command>\r\n` (audit T2-9).
+        201 | 400 => read_until(stream, &mut buf, &mut chunk, line_end, b"\r\n", false, READ_GAP_TIMEOUT).await?,
+        _ => Some(line_end),
+    };
+    let flaw = match end {
+        // `PING` is the one command whose answer has none.
+        _ if code < 100 && !buf.starts_with(b"PONG") => Some(NO_CODE),
+        None => Some(HALF),
+        Some(end) if buf[end..].iter().any(|b| !b.is_ascii_whitespace()) => Some(TOO_LONG),
+        Some(_) => None,
+    };
+    Ok((String::from_utf8_lossy(&buf).to_string(), flaw))
+}
 
-    let (code, _) = parse_status(&String::from_utf8_lossy(&buf));
-    match code {
-        200 => {
-            // Data block until the blank-line terminator.
-            read_until(stream, &mut buf, &mut chunk, 0, b"\r\n\r\n", false, READ_GAP_TIMEOUT).await?;
-        }
-        201 | 400 => {
-            // 201: exactly one more line after the status line.
-            // 400: CasparCG 2.x answers a malformed/unknown command with
-            // `400 ERROR\r\n<echo of the command>\r\n`. Without draining the
-            // echo line it would be read as the status line of the *next*
-            // command and every subsequent reply would be off by one
-            // (audit T2-9). The drain is best-effort (`require = false`), so
-            // a server that sends a bare `400 ERROR` only costs one read-gap.
-            let first_nl = buf
-                .windows(2)
-                .position(|w| w == b"\r\n")
-                .map(|p| p + 2)
-                .unwrap_or(buf.len());
-            read_until(stream, &mut buf, &mut chunk, first_nl, b"\r\n", false, READ_GAP_TIMEOUT).await?;
-        }
-        _ => {}
-    }
-
-    Ok(String::from_utf8_lossy(&buf).to_string())
+/// Where the first `terminator` after `start` ends.
+fn find(buf: &[u8], start: usize, terminator: &[u8]) -> Option<usize> {
+    let at = buf[start..].windows(terminator.len()).position(|w| w == terminator)?;
+    Some(start + at + terminator.len())
 }
 
 /// Read chunks until `buf[start..]` contains `terminator`, EOF, or the read
-/// timeout fires. When `require` is set, EOF/timeout before any terminator is
-/// an error; otherwise the partial buffer is accepted as complete.
+/// timeout fires. Gives the end of the terminator, or `None`. When `require`
+/// is set, EOF and no byte at all are errors, and once a part is here the rest
+/// has `READ_GAP_TIMEOUT`.
 async fn read_until(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
@@ -490,32 +533,21 @@ async fn read_until(
     terminator: &[u8],
     require: bool,
     gap_timeout: Duration,
-) -> Result<(), String> {
-    let done = |buf: &Vec<u8>| {
-        buf[start.min(buf.len())..]
-            .windows(terminator.len())
-            .any(|w| w == terminator)
-    };
-
-    while !done(buf) {
-        match timeout(gap_timeout, stream.read(chunk)).await {
-            Ok(Ok(0)) => {
-                if require {
-                    return Err("connection closed before AMCP status line".to_string());
-                }
-                break;
-            }
+) -> Result<Option<usize>, String> {
+    loop {
+        if let Some(end) = find(buf, start, terminator) {
+            return Ok(Some(end));
+        }
+        let has_part = require && !buf.is_empty();
+        match timeout(if has_part { READ_GAP_TIMEOUT } else { gap_timeout }, stream.read(chunk)).await {
+            Ok(Ok(0)) if require => return Err("connection closed before AMCP status line".to_string()),
+            Ok(Ok(0)) => return Ok(None),
             Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
             Ok(Err(e)) => return Err(e.to_string()),
-            Err(_) => {
-                if require {
-                    return Err("timed out reading AMCP status line".to_string());
-                }
-                break;
-            }
+            Err(_) if require && !has_part => return Err("timed out reading AMCP status line".to_string()),
+            Err(_) => return Ok(None),
         }
     }
-    Ok(())
 }
 
 /// Parse the 3-digit status code from the first line of an AMCP reply.
@@ -1058,7 +1090,7 @@ mod tests {
     async fn read_framed_reply_202_returns_without_read_gap_stall() {
         let (mut client, server) = serve_reply(b"202 PLAY OK\r\n").await;
         let start = Instant::now();
-        let body = read_framed_reply(&mut client).await.unwrap();
+        let body = whole(&mut client).await;
         let elapsed = start.elapsed();
         assert_eq!(body, "202 PLAY OK\r\n");
         assert!(
@@ -1073,7 +1105,7 @@ mod tests {
     async fn read_framed_reply_200_reads_until_blank_line() {
         let payload = b"200 OK\r\nmedia/A\r\nmedia/B\r\n\r\n";
         let (mut client, server) = serve_reply(payload).await;
-        let body = read_framed_reply(&mut client).await.unwrap();
+        let body = whole(&mut client).await;
         assert_eq!(body, "200 OK\r\nmedia/A\r\nmedia/B\r\n\r\n");
         server.await.unwrap();
     }
@@ -1083,7 +1115,7 @@ mod tests {
     async fn read_framed_reply_201_reads_one_data_line() {
         let payload = b"201 INFO\r\n1 2 3\r\n";
         let (mut client, server) = serve_reply(payload).await;
-        let body = read_framed_reply(&mut client).await.unwrap();
+        let body = whole(&mut client).await;
         assert_eq!(body, "201 INFO\r\n1 2 3\r\n");
         server.await.unwrap();
     }
@@ -1093,7 +1125,7 @@ mod tests {
     async fn read_framed_reply_error_codes_return_immediately() {
         let (mut client, server) = serve_reply(b"404 ERROR\r\n").await;
         let start = Instant::now();
-        let body = read_framed_reply(&mut client).await.unwrap();
+        let body = whole(&mut client).await;
         assert!(
             start.elapsed() < Duration::from_millis(200),
             "404 reply stalled on the read gap"
@@ -1147,6 +1179,153 @@ mod tests {
         server.await.unwrap();
     }
 
+    async fn whole(client: &mut TcpStream) -> String {
+        let (body, flaw) = read_framed_reply(client).await.unwrap();
+        assert_eq!(flaw, None, "{body}");
+        body
+    }
+
+    /// An engine that answers each command with these pieces, each after its pause. A command that is not
+    /// named gets `202 OK`. Gives the client side, what arrived, and the number of connections.
+    async fn engine(script: &'static [(&'static str, &'static [(u64, &'static str)])]) -> (mpsc::Sender<AmcpRequest>, Arc<Mutex<Vec<String>>>, Arc<AtomicU64>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut command = [0u8; 256];
+                    while let Ok(n @ 1..) = sock.read(&mut command).await {
+                        let cmd = String::from_utf8_lossy(&command[..n]).trim().to_string();
+                        log.lock().push(cmd.clone());
+                        let pieces = script.iter().find(|(name, _)| *name == cmd).map_or(&[(0, "202 OK\r\n")][..], |(_, pieces)| pieces);
+                        for (pause, piece) in pieces {
+                            tokio::time::sleep(Duration::from_millis(*pause)).await;
+                            if sock.write_all(piece.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let connections = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = mpsc::channel(8);
+        tokio::spawn(amcp_worker(rx, addr, connections.clone()));
+        (tx, seen, connections)
+    }
+
+    async fn ask(tx: &mpsc::Sender<AmcpRequest>, cmd: &str) -> Result<String, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(AmcpRequest { cmd: format!("{cmd}\r\n"), reply_tx }).await.unwrap();
+        reply_rx.await.unwrap().map(|reply| reply.body)
+    }
+
+    /// The rest of a slow answer was read as the answer to the next command, and each one after it got
+    /// the answer of the one before. The command itself is not sent again: the engine may have
+    /// carried it out.
+    #[tokio::test]
+    async fn half_an_answer_is_an_error_and_the_rest_reaches_no_other_command() {
+        let (tx, seen, connections) = engine(&[
+            ("INFO 1", &[(0, "201 INFO OK\r\n"), (1200, "<channel/>\r\n")]),
+            ("CLS", &[(0, "200 CLS OK\r\na\r\n"), (1200, "b\r\n\r\n")]),
+            ("CLEAR 1", &[(0, "202 CLE"), (1200, "AR OK\r\n")]),
+        ]).await;
+        for (at, half) in ["INFO 1", "CLS", "CLEAR 1"].into_iter().enumerate() {
+            let error = ask(&tx, half).await.unwrap_err();
+            // `followReply` in caspar.ts takes these words for a lost connection.
+            assert!(!["timed out", "connect", "econn", "broken pipe"].iter().any(|word| error.to_lowercase().contains(word)), "{error}");
+            // Long enough for the rest to come, had the connection stayed open.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            // Nothing was asked since: without a connection the engine sends no OSC, and the clock stands still.
+            assert_eq!(connections.load(Ordering::SeqCst), at as u64 + 2);
+            assert_eq!(ask(&tx, "PLAY 1-10").await.unwrap(), "202 OK");
+            assert_eq!(ask(&tx, "STOP 1-10").await.unwrap(), "202 OK");
+            assert_eq!(connections.load(Ordering::SeqCst), at as u64 + 2);
+        }
+        assert_eq!(*seen.lock(), ["INFO 1", "PLAY 1-10", "STOP 1-10", "CLS", "PLAY 1-10", "STOP 1-10", "CLEAR 1", "PLAY 1-10", "STOP 1-10"]);
+    }
+
+    #[test]
+    fn the_log_names_a_command_without_its_files() {
+        assert_eq!(name_of("QUEUE 1-10 INFO\r\n"), "QUEUE 1-10");
+        assert_eq!(name_of("CLS \"CONNECT/NEWS\"\r\n"), "CLS");
+        assert_eq!(name_of("INFO\r\n"), "INFO");
+    }
+
+    /// Slow is not half: a busy PC or a long list.
+    #[tokio::test]
+    async fn a_slow_answer_stays_whole_on_the_same_connection() {
+        let (tx, seen, connections) = engine(&[
+            ("INFO 1", &[(0, "201 INFO OK\r\n"), (600, "<channel>"), (600, "</channel>\r\n")]),
+            ("CLS", &[(0, "200 CLS OK\r\na\r\n"), (600, "b\r\n"), (600, "c\r\n\r"), (600, "\n")]),
+            ("FOO", &[(0, "400 ERROR\r\n"), (600, "FOO\r\n")]),
+        ]).await;
+        assert_eq!(ask(&tx, "INFO 1").await.unwrap(), "201 INFO OK\r\n<channel></channel>");
+        assert_eq!(ask(&tx, "CLS").await.unwrap(), "200 CLS OK\r\na\r\nb\r\nc");
+        assert_eq!(ask(&tx, "FOO").await.unwrap(), "400 ERROR\r\nFOO");
+        assert_eq!(ask(&tx, "PLAY 1-10").await.unwrap(), "202 OK");
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+        assert_eq!(seen.lock().len(), 4);
+    }
+
+    /// A STOP behind an answer that never ends.
+    #[tokio::test]
+    async fn a_stop_does_not_wait_for_seconds_behind_half_an_answer() {
+        let (tx, _, _) = engine(&[("CLS", &[(0, "200 CLS OK\r\n"), (20_000, "a\r\n\r\n")])]).await;
+        let start = Instant::now();
+        let (list, stop) = tokio::join!(ask(&tx, "CLS"), ask(&tx, "STOP 1-10"));
+        assert!(list.is_err());
+        assert_eq!(stop.unwrap(), "202 OK");
+        assert!(start.elapsed() < Duration::from_millis(1500), "{:?}", start.elapsed());
+    }
+
+    /// The caller still learns that the command was refused: that is how a stock engine is told apart.
+    #[tokio::test]
+    async fn a_refusal_without_its_second_line_is_still_a_refusal() {
+        let (tx, _, connections) = engine(&[("QUEUE 1-10 INFO", &[(0, "400 ERROR\r\n"), (1200, "QUEUE 1-10 INFO\r\n")])]).await;
+        assert_eq!(ask(&tx, "QUEUE 1-10 INFO").await.unwrap(), "400 ERROR");
+        assert_eq!(ask(&tx, "PLAY 1-10").await.unwrap(), "202 OK");
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+    }
+
+    /// Answers that are out of order: more than one answer, or no answer at all.
+    #[tokio::test]
+    async fn an_answer_of_another_shape_opens_the_connection_again() {
+        let (tx, seen, connections) = engine(&[
+            ("PLAY 1-10 a", &[(0, "202 PLAY OK\r\n202 PLAY OK\r\n")]),
+            ("INFO 1", &[(0, "201 INFO OK\r\n<channel/>\r\n<more/>\r\n")]),
+            ("VERSION", &[(0, "<channel/>\r\n")]),
+            // The end of the line in two pieces, and a blank line too many: nothing is wrong there.
+            ("LOADBG", &[(0, "202 LOADBG OK\r"), (50, "\n\r\n")]),
+            ("PING", &[(0, "PONG\r\n")]),
+        ]).await;
+        for (at, cmd) in ["PLAY 1-10 a", "INFO 1", "VERSION"].into_iter().enumerate() {
+            assert!(ask(&tx, cmd).await.is_err(), "{cmd}");
+            assert_eq!(ask(&tx, "STOP 1-10").await.unwrap(), "202 OK");
+            assert_eq!(connections.load(Ordering::SeqCst), at as u64 + 2, "{cmd}");
+        }
+        assert_eq!(ask(&tx, "LOADBG").await.unwrap(), "202 LOADBG OK");
+        assert_eq!(ask(&tx, "PING").await.unwrap(), "PONG");
+        assert_eq!(ask(&tx, "STOP 1-10").await.unwrap(), "202 OK");
+        assert_eq!(connections.load(Ordering::SeqCst), 4);
+        assert_eq!(seen.lock().iter().filter(|cmd| cmd.starts_with("PLAY")).count(), 1);
+    }
+
+    /// They come when nothing is asked: found before the next command goes out, which then gets its own answer.
+    #[tokio::test]
+    async fn bytes_that_come_between_two_commands_do_not_answer_the_next_one() {
+        let (tx, seen, connections) = engine(&[("PLAY 1-10 a", &[(0, "202 PLAY OK\r\n"), (100, "404 PLAY FAILED\r\n")])]).await;
+        assert_eq!(ask(&tx, "PLAY 1-10 a").await.unwrap(), "202 PLAY OK");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(ask(&tx, "STOP 1-10").await.unwrap(), "202 OK");
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+        assert_eq!(*seen.lock(), ["PLAY 1-10 a", "STOP 1-10"]);
+    }
+
     /// Regression: CasparCG replies asynchronously AFTER the command executes
     /// (producer init can take ~1s), so the status line may arrive long after
     /// the 300 ms read-gap budget. The status-line wait must tolerate this —
@@ -1165,7 +1344,7 @@ mod tests {
         });
         let mut client = TcpStream::connect(addr).await.unwrap();
         let start = Instant::now();
-        let body = read_framed_reply(&mut client).await.unwrap();
+        let body = whole(&mut client).await;
         let elapsed = start.elapsed();
         assert_eq!(body, "202 PLAY OK\r\n");
         assert!(
@@ -1532,18 +1711,8 @@ mod tests {
     #[tokio::test]
     async fn read_framed_reply_400_drains_echo_line() {
         let (mut client, server) = serve_reply(b"400 ERROR\r\nFOO 1-10\r\n").await;
-        let body = read_framed_reply(&mut client).await.unwrap();
+        let body = whole(&mut client).await;
         assert_eq!(body, "400 ERROR\r\nFOO 1-10\r\n");
-        server.await.unwrap();
-    }
-
-    /// A server that sends a bare `400 ERROR` still gets a complete reply
-    /// (the drain is best-effort and bounded by the read-gap timeout).
-    #[tokio::test]
-    async fn read_framed_reply_400_without_echo_still_completes() {
-        let (mut client, server) = serve_reply(b"400 ERROR\r\n").await;
-        let body = read_framed_reply(&mut client).await.unwrap();
-        assert_eq!(body, "400 ERROR\r\n");
         server.await.unwrap();
     }
 
