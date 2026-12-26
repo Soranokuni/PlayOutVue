@@ -5,6 +5,7 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { useSettingsStore } from '../stores/settings';
 import { afterTemplatesDeployed } from '../services/fallbackMonitor';
 import AppIcon from './ui/AppIcon.vue';
+import { useOpenDialog } from '../composables/useOperatorShortcuts';
 
 const props = defineProps<{
   isOpen: boolean;
@@ -14,6 +15,9 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'close'): void;
 }>();
+
+// Escape does not close it: there is no question before the entries are lost.
+useOpenDialog(() => props.isOpen);
 
 const settings = useSettingsStore();
 

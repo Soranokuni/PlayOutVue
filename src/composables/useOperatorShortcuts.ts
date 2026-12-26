@@ -1,4 +1,4 @@
-import { getCurrentInstance, onMounted, onUnmounted, ref } from 'vue';
+import { getCurrentInstance, onMounted, onScopeDispose, onUnmounted, ref, watch } from 'vue';
 import { useRundownStore } from '../stores/rundown';
 import { activeDragSession } from './useDragSession';
 import {
@@ -12,9 +12,24 @@ import { disarmGraphic } from './graphicsBarControl';
 
 export const activeScope = ref<ShortcutScope>('rundown');
 export const activeModalName = ref<string | null>(null);
-/** How to close each dialog that is open now, the one on top last. `BaseModal` fills it. Without it
- *  Escape reached the list behind a dialog, and its selection was gone. */
-export const openDialogs: Array<() => void> = [];
+/** What Escape does in each dialog that is open now, the one on top last. Without it Escape reached
+ *  the list behind a dialog, and its selection was gone. */
+const openDialogs: Array<() => void> = [];
+
+/** Every dialog calls this, also one that is not a `BaseModal`: else Escape closes the dialog below it.
+ *  Without `onEscape` the key does nothing there. */
+export function useOpenDialog(isOpen: () => boolean, onEscape: () => void = () => {}) {
+  const entry = () => onEscape();
+  const remove = () => {
+    const at = openDialogs.indexOf(entry);
+    if (at >= 0) openDialogs.splice(at, 1);
+  };
+  watch(isOpen, (open) => {
+    remove();
+    if (open) openDialogs.push(entry);
+  }, { immediate: true });
+  onScopeDispose(remove);
+}
 export const activeTrimmerContext = ref<TrimmerCommandContext | null>(null);
 export const activeLibraryContext = ref<LibraryCommandContext | null>(null);
 export const requireTakeConfirmation = ref<boolean>(false);

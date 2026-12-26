@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ask } from '@tauri-apps/plugin-dialog';
 import AppIcon from './AppIcon.vue';
-import { classifyActiveScope, openDialogs } from '../../composables/useOperatorShortcuts';
+import { classifyActiveScope, useOpenDialog } from '../../composables/useOperatorShortcuts';
 
 /**
  * UI F-11: the one dialog chrome.
@@ -145,31 +145,22 @@ const restoreFocus = () => {
   previouslyFocused = null;
 };
 
-const closeFromKeyboard = () => void requestClose();
-const opened = () => {
-  openDialogs.push(closeFromKeyboard);
-  void captureFocus();
-};
-const closed = () => {
-  const at = openDialogs.lastIndexOf(closeFromKeyboard);
-  if (at >= 0) openDialogs.splice(at, 1);
-  restoreFocus();
-};
+useOpenDialog(() => props.open, () => void requestClose());
 
 watch(
   () => props.open,
   (open, wasOpen) => {
-    if (open) opened();
-    else if (wasOpen) closed();
+    if (open) void captureFocus();
+    else if (wasOpen) restoreFocus();
   }
 );
 
 onMounted(() => {
-  if (props.open) opened();
+  if (props.open) void captureFocus();
 });
 
 onBeforeUnmount(() => {
-  if (props.open) closed();
+  if (props.open) restoreFocus();
 });
 
 const panelClasses = computed(() => ['modal-panel', `modal-panel--${props.size}`]);

@@ -12,6 +12,8 @@ import { commandRegistry } from '../../services/commandRegistry';
 import { mount } from '@vue/test-utils';
 import { nextTick } from 'vue';
 import BaseModal from '../ui/BaseModal.vue';
+import DeckLinkWizard from '../DeckLinkWizard.vue';
+import CasparConfigModal from '../CasparConfigModal.vue';
 
 const { ask } = vi.hoisted(() => ({ ask: vi.fn() }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ ask }));
@@ -152,6 +154,31 @@ describe('T1-9 · shortcut scope precedence for inputs inside dialogs', () => {
     expect(store.selectedItemId).toBe('row');
     below.unmount();
     above.unmount();
+  });
+
+  it('Escape that is still held when a dialog gives the focus back to a field does not close that dialog', async () => {
+    const below = mount(BaseModal, { props: { open: true, title: 'below' }, slots: { default: '<input type="text" />' }, attachTo: document.body });
+    await nextTick();
+    document.querySelector<HTMLElement>('.modal-panel input')!.focus();
+    escape('inside', true);
+    expect(below.emitted('close')).toBeUndefined();
+    below.unmount();
+  });
+
+  it.each([['wizard', DeckLinkWizard], ['configurator', CasparConfigModal]] as const)('Escape in the %s does not close Settings under it, or the entries with it', async (_, component) => {
+    store.selectedItemId = 'row';
+    const settings = openDialog();
+    await nextTick();
+    const above = mount(component as typeof CasparConfigModal, { props: { isOpen: true, initialPath: '' }, attachTo: document.body });
+    await nextTick();
+    escape('nowhere');
+    expect(settings.emitted('close')).toBeUndefined();
+    expect(above.emitted('close')).toBeUndefined();
+    expect(store.selectedItemId).toBe('row');
+    above.unmount();
+    escape('nowhere');
+    expect(settings.emitted('close')).toHaveLength(1);
+    settings.unmount();
   });
 
   it.each(['inside', 'nowhere'] as const)('a second Escape before the answer does not ask again (%s)', async (from) => {
