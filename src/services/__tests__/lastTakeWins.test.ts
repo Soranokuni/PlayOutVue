@@ -2172,6 +2172,20 @@ describe('a live row has its rating from the first frame of its source', () => {
                     expect([seen(), badge()]).toEqual(['L', '']);
                 });
             });
+            // The row is on the screen, and the engine does not have its source yet.
+            it.each([100, 150, 200, 300].flatMap((ms) => ['12', ''].map((want) => [want || 'none', ms, want] as const)))('the operator asks for %s, %i ms after the row is on the screen', async (_, ms, want) => {
+                await slow(0);
+                Object.assign(engine, { liveStartMs: 3000, liveMs: 500 });
+                take('a');
+                await pass(2500);
+                take('L');
+                await until(() => now().row === 'L');
+                await pass(ms);
+                expect(engine.live).toBe('');
+                if (want) as(want); else clear();
+                await pass(10_000);
+                expect([seen(), badge()]).toEqual(['L', want]);
+            });
             it(`${Math.max(20, RUNS / 3)} runs: whatever comes between, the last word of the operator is on the row`, async () => {
                 const wrong: string[] = [];
                 await slow(0);
@@ -2181,9 +2195,8 @@ describe('a live row has its rating from the first frame of its source', () => {
                     take('a');
                     await pass(2500);
                     take('L');
-                    // Before that the operator still sees, and means, the row before it.
+                    // Before that the operator still sees, and means, the row before it. Two orders within 100 ms are a known point.
                     await until(() => now().row === 'L');
-                    // Two orders within less than that: see the known points of the handoff.
                     await pass(100 + random() * 400);
                     let want = '18';
                     const steps: string[] = [];
@@ -2967,8 +2980,7 @@ describe('at random', () => {
     const KEYS = ['a', 'b', 'd', 'f', 'L', 'M', 'N', 'STOP'] as const;
     for (const part of [0, 1, 2]) it(`${RUNS / 3} runs, part ${part + 1}`, async () => {
         const wrong: string[] = [];
-        for (let seed = part + Number(process.env.FROM ?? 0); seed < RUNS + Number(process.env.FROM ?? 0); seed += 3) {
-            if (process.env.ONLY && !process.env.ONLY.split(',').includes(String(seed))) continue;
+        for (let seed = part; seed < RUNS; seed += 3) {
             const random = seeded(seed * 7919 + 1);
             engine = new ForkEngine();
             engine.hasFallback = random() < 0.5;
@@ -3001,20 +3013,19 @@ describe('at random', () => {
             const want = { ...right(keys.at(-1)!), ...heard() };
             const is = { ...now(), volume: engine.volume, silence: engine.longestSilence } as Record<string, unknown>;
             const bad = Object.entries(want).filter(([name, value]) => is[name] !== value).map(([name, value]) => `${name} ${is[name]} not ${value}`);
-            if (bad.length) wrong.push(`#${seed} ${keys.join(' ')}: ${bad.join('; ')}${typeof isSoundRefused === 'undefined' ? '' : isSoundRefused ? ' (refuses)' : ' (SAYS YES)'} | ${engine.log.join(', ')}`);
+            if (bad.length) wrong.push(`#${seed} ${keys.join(' ')}: ${bad.join('; ')} | ${engine.log.join(', ')}`);
             // Nothing of this run may reach the next one.
             aether.isCasparConnected.value = false;
             vi.clearAllTimers();
         }
         if (process.env.TAKES) process.stdout.write(`\n${wrong.length} wrong of ${RUNS / 3}\n${wrong.slice(0, 5).join('\n')}\n`);
         expect(wrong.slice(0, 5)).toEqual([]);
-    }, 3_000_000);
+    }, 300_000);
     // d is not there, N is refused, and somebody uses the Live button.
     const FAULTY = ['a', 'b', 'd', 'f', 'L', 'M', 'N', 'LIVE', 'BACK', 'STOP'] as const;
     for (const part of [0, 1, 2]) it(`${RUNS / 3} runs with faults, part ${part + 1}`, async () => {
         const wrong: string[] = [];
-        for (let seed = part + Number(process.env.FROM ?? 0); seed < RUNS + Number(process.env.FROM ?? 0); seed += 3) {
-            if (process.env.ONLY && !process.env.ONLY.split(',').includes(String(seed))) continue;
+        for (let seed = part; seed < RUNS; seed += 3) {
             const random = seeded(seed * 6007 + 11);
             engine = new ForkEngine();
             engine.hasFallback = random() < 0.5;
@@ -3027,7 +3038,6 @@ describe('at random', () => {
             Object.assign(engine, { missingRow: 'd', refusedLive: 'DECKLINK N', startMs: 40 + random() * 400, liveMs: random() < 0.5 ? 0 : random() * 400, refusesSound: () => isSoundRefused && random() < 0.5 });
             const keys = Array.from({ length: 2 + Math.floor(random() * 4) }, () => pick(random, FAULTY));
             for (const key of keys) {
-                if (process.env.TRACE) engine.trace.push(`${Date.now()} >>> ${key}`);
                 if (key === 'LIVE') aether.casparPlayoutService.cutToLive!().catch(() => {});
                 // The way back is there only while the source of the button is up.
                 else if (key === 'BACK') { if (aether.isLiveActive.value) aether.casparPlayoutService.returnFromLive!().catch(() => {}); }
@@ -3051,7 +3061,6 @@ describe('at random', () => {
                 !isSoundRefused && engine.longestSilence > SILENCE_MS && `silent for ${engine.longestSilence} ms`,
                 (is.live === 'STUDIO') !== aether.isLiveActive.value && `button ${aether.isLiveActive.value} on ${seen}`,
             ];
-            if (process.env.TRACE) process.stdout.write(`\n== #${seed} ${keys.join(' ')}: ${bad.filter(Boolean).join('; ')} refuses ${isSoundRefused}\n${engine.trace.join('\n')}\n`);
             // Whatever happened, the next good take is up alone.
             take('f');
             await pass(3000);
@@ -3059,18 +3068,17 @@ describe('at random', () => {
             if (aether.isLiveActive.value) bad.push('then f: button');
             if (!engine.volume) bad.push('then f: silent');
             bad.splice(0, bad.length, ...bad.filter(Boolean));
-            if (bad.length) wrong.push(`#${seed} ${keys.join(' ')}: ${bad.join('; ')}${typeof isSoundRefused === 'undefined' ? '' : isSoundRefused ? ' (refuses)' : ' (SAYS YES)'} | ${engine.log.join(', ')}`);
+            if (bad.length) wrong.push(`#${seed} ${keys.join(' ')}: ${bad.join('; ')} | ${engine.log.join(', ')}`);
             aether.isCasparConnected.value = false;
             vi.clearAllTimers();
         }
-        if (process.env.TAKES) process.stdout.write(`\n${wrong.length} faulty wrong of ${RUNS / 3}\n${wrong.slice(0, 200).join('\n')}\n`);
+        if (process.env.TAKES) process.stdout.write(`\n${wrong.length} faulty wrong of ${RUNS / 3}\n${wrong.slice(0, 6).join('\n')}\n`);
         expect(wrong.slice(0, 5)).toEqual([]);
-    }, 3_000_000);
+    }, 300_000);
     // Short clips, rows that are deleted, files that are not ready or not there. No clip is cut that the operator did not cut.
     for (const part of [0, 1, 2]) it(`${RUNS / 3} runs with clips that end, part ${part + 1}`, async () => {
         const wrong: string[] = [];
-        for (let seed = part + Number(process.env.FROM ?? 0); seed < RUNS + Number(process.env.FROM ?? 0); seed += 3) {
-            if (process.env.ONLY && !process.env.ONLY.split(',').includes(String(seed))) continue;
+        for (let seed = part; seed < RUNS; seed += 3) {
             const random = seeded(seed * 6007 + 29);
             engine = new ForkEngine();
             edited = ROWS().map((item) => (item.id === 'd' && random() < 0.6 ? { ...item, ingestorStatus: 'processing' } : item));
@@ -3124,12 +3132,11 @@ describe('at random', () => {
         }
         if (process.env.TAKES) process.stdout.write(`\n${wrong.length} ending wrong of ${RUNS / 3}\n${wrong.slice(0, 60).join('\n')}\n`);
         expect(wrong.slice(0, 5)).toEqual([]);
-    }, 3_000_000);
+    }, 300_000);
     // Live rows that end by themselves, while the button is used and its source is often refused.
     for (const part of [0, 1, 2]) it(`${RUNS / 3} runs with live rows that end, part ${part + 1}`, async () => {
         const wrong: string[] = [];
-        for (let seed = part + Number(process.env.FROM ?? 0); seed < RUNS + Number(process.env.FROM ?? 0); seed += 3) {
-            if (process.env.ONLY && !process.env.ONLY.split(',').includes(String(seed))) continue;
+        for (let seed = part; seed < RUNS; seed += 3) {
             const random = seeded(seed * 4001 + 7);
             engine = new ForkEngine();
             const seconds = 1 + Math.floor(random() * 5);
@@ -3148,7 +3155,6 @@ describe('at random', () => {
             const keys = Array.from({ length: 1 + Math.floor(random() * 4) }, () => pick(random, ['LIVE', 'LIVE', 'LIVE', 'BACK', 'L', 'b'] as const));
             for (const key of keys) {
                 engine.refusedLive = random() < 0.6 ? 'STUDIO' : '';
-                /* TRACE2 */ if (process.env.TRACE) engine.trace.push(`${Date.now()} >>> ${key} refused ${engine.refusedLive}`);
                 if (key === 'LIVE') aether.casparPlayoutService.cutToLive!().catch(() => {});
                 else if (key === 'BACK') { if (aether.isLiveActive.value) aether.casparPlayoutService.returnFromLive!().catch(() => {}); }
                 else press(key);
@@ -3167,19 +3173,17 @@ describe('at random', () => {
                 engine.longestSilence > SILENCE_MS && `silent for ${engine.longestSilence} ms`,
                 (is.live === 'STUDIO') !== aether.isLiveActive.value && `button ${aether.isLiveActive.value} on ${seen}`,
             ].filter(Boolean);
-            if (process.env.TRACE) process.stdout.write(`\n== #${seed} ${keys.join(' ')}: ${bad.join('; ')}\n${engine.trace.join('\n')}\n`);
             if (bad.length) wrong.push(`#${seed} ${seconds.toFixed(1)} s ${keys.join(' ')}: ${bad.join('; ')} | ${engine.log.join(', ')}`);
             aether.isCasparConnected.value = false;
             vi.clearAllTimers();
         }
-        if (process.env.TAKES) process.stdout.write(`\n${wrong.length} live rows wrong of ${RUNS / 3}\n${wrong.slice(0, 200).join('\n')}\n`);
+        if (process.env.TAKES) process.stdout.write(`\n${wrong.length} live rows wrong of ${RUNS / 3}\n${wrong.slice(0, 6).join('\n')}\n`);
         expect(wrong.slice(0, 5)).toEqual([]);
-    }, 3_000_000);
+    }, 300_000);
     // The row on air is deleted or moved, and the engine sometimes does not say what plays.
     for (const part of [0, 1, 2]) it(`${RUNS / 3} runs with a rundown that changes, part ${part + 1}`, async () => {
         const wrong: string[] = [];
-        for (let seed = part + Number(process.env.FROM ?? 0); seed < RUNS + Number(process.env.FROM ?? 0); seed += 3) {
-            if (process.env.ONLY && !process.env.ONLY.split(',').includes(String(seed))) continue;
+        for (let seed = part; seed < RUNS; seed += 3) {
             const random = seeded(seed * 5003 + 17);
             engine = new ForkEngine();
             edited = null;
@@ -3232,13 +3236,13 @@ describe('at random', () => {
             await pass(3000);
             bad.push(...Object.entries(right('f')).filter(([name, value]) => (now() as any)[name] !== value).map(([name]) => `then f: ${name} ${(now() as any)[name]}`));
             if (aether.isLiveActive.value) bad.push('then f: button');
-            if (bad.length) wrong.push(`#${seed} ${keys.join(' ')}: ${bad.join('; ')}${typeof isSoundRefused === 'undefined' ? '' : isSoundRefused ? ' (refuses)' : ' (SAYS YES)'} | ${engine.log.join(', ')}`);
+            if (bad.length) wrong.push(`#${seed} ${keys.join(' ')}: ${bad.join('; ')} | ${engine.log.join(', ')}`);
             aether.isCasparConnected.value = false;
             vi.clearAllTimers();
         }
-        if (process.env.TAKES) process.stdout.write(`\n${wrong.length} changed wrong of ${RUNS / 3}\n${wrong.slice(0, 200).join('\n')}\n`);
+        if (process.env.TAKES) process.stdout.write(`\n${wrong.length} changed wrong of ${RUNS / 3}\n${wrong.slice(0, 6).join('\n')}\n`);
         expect(wrong.slice(0, 5)).toEqual([]);
-    }, 3_000_000);
+    }, 300_000);
 });
 
 /** A line of the log that puts something on air. */
