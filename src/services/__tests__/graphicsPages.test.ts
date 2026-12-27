@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { underLiveRule } from '../../lib/graphicsLayers';
 import { watch } from 'vue';
 import { readFileSync } from 'node:fs';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -392,7 +393,7 @@ const stop = async () => { await aether.casparPlayoutService.stop({ lowerGraphic
 const sent = () => engine.log.splice(0);
 /** With each connection: an Aether before this one may have left it off. */
 /** What is under a source of before gets its sound and its badge back, on each connection. */
-const isClipBack = (line: string) => /^MIXER 1-(10 VOLUME|32 OPACITY) 1$|^CG 1-32 INVOKE/.test(line);
+const isClipBack = (line: string) => /^MIXER 1-(10 VOLUME|32 OPACITY) 1$|^CG 1-3[02] INVOKE/.test(line);
 const clean = () => { sent(); engine.screens = []; };
 const logos = () => [...new Set(engine.screens.map((s) => s.logos))].sort();
 const on = (...layers: number[]) => layers.map((layer) => engine.layers.get(layer)?.template ?? null);
@@ -2518,6 +2519,7 @@ describe('stock CasparCG', () => {
         expect(logos()).toEqual([1]);
     });
     const source = (isUp: boolean) => { if (isUp) engine.layers.set(20, { template: 'live', data: {}, old: false }); else engine.layers.delete(20); };
+    const [TAG_ON, TAG_OFF] = [true, false].map((isSeen) => `CG 1-30 INVOKE 1 "${underLiveRule(isSeen)}"`) as [string, string];
     const underLive = async () => {
         engine.mode = 'stock';
         await start();
@@ -2534,18 +2536,22 @@ describe('stock CasparCG', () => {
         await pass(700);
         expect(sent()).toEqual([]);
         await pass(500);
-        expect(sent()).toEqual(['MIXER 1-32 OPACITY 0']);
+        expect(sent().sort()).toEqual([TAG_OFF, 'MIXER 1-32 OPACITY 0']);
         void aether.casparPlayoutService.returnFromLive!();
         await pass(100);
         source(false);
-        expect(sent()).toEqual(['MIXER 1-32 OPACITY 1', 'CLEAR 1-20', 'MIXER 1-32 OPACITY 1']);
+        const lines = sent();
+        expect(lines.filter((line) => line !== TAG_ON)).toEqual(['MIXER 1-32 OPACITY 1', 'CLEAR 1-20', 'MIXER 1-32 OPACITY 1']);
+        expect(lines.indexOf(TAG_ON)).toBeLessThan(lines.indexOf('CLEAR 1-20'));
         await pass(5000);
         expect(sent()).toEqual([]);
     });
     it('a source that never opens leaves the badge', async () => {
         await underLive();
         await pass(5000);
-        expect(sent()).not.toContain('MIXER 1-32 OPACITY 0');
+        const lines = sent();
+        expect(lines).not.toContain('MIXER 1-32 OPACITY 0');
+        expect(lines).not.toContain(TAG_OFF);
     });
     it('a source that goes away by itself: a look finds it, and the badge is back', async () => {
         await underLive();
@@ -2554,7 +2560,7 @@ describe('stock CasparCG', () => {
         clean();
         source(false);
         await pass(700);
-        expect(sent()).toEqual(['MIXER 1-32 OPACITY 1']);
+        expect(sent()).toEqual(['MIXER 1-32 OPACITY 1', TAG_ON]);
     });
 });
 

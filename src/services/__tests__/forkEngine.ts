@@ -51,6 +51,12 @@ export class ForkEngine {
     get badge() { return this.isBadgeSeen ? this.page : ''; }
     /** One page draws the logo too: it hides the badge itself, until it is loaded again. */
     hidesItself = false;
+    /** The logo has a page of its own, on 30. */
+    hasLogoPage = false;
+    /** The page of the logo does not draw the show tag. */
+    hidesTag = false;
+    /** The page of the logo does not take the order about its show tag. */
+    refusesTag = false;
     private get isBadgeSeen() { return !!this.opacity && !this.hidesItself; }
     log: string[] = [];
     hasFallback = false;
@@ -113,7 +119,7 @@ export class ForkEngine {
 
     /** Everything it had is gone. */
     crash() {
-        Object.assign(this, { isDown: true, foreground: null, waiting: [], picture: '', live: '', page: '', opacity: 1, hidesItself: false, volume: 1, source: null });
+        Object.assign(this, { isDown: true, foreground: null, waiting: [], picture: '', live: '', page: '', opacity: 1, hidesItself: false, hasLogoPage: false, hidesTag: false, volume: 1, source: null });
     }
 
     private clip(tag: string, auto = false): Clip {
@@ -130,6 +136,7 @@ export class ForkEngine {
 
     private runLine(line: any) {
         if (line.kind === 'command') this.sound(line.cmd) || this.clear(Number(/^CLEAR 1-(\d+)$/.exec(line.cmd)![1]));
+        else if (line.layer === 30) this.hasLogoPage = true;
         else if (line.layer === 32) this.page = line.data.rating;
     }
 
@@ -138,10 +145,12 @@ export class ForkEngine {
         if (volume) this.volume = Number(volume[1]);
         const opacity = /^MIXER 1-32 OPACITY (\d)$/.exec(cmd);
         if (opacity) this.opacity = Number(opacity[1]);
+        const tag = /^CG 1-30 INVOKE 1 "(.*)"$/.exec(cmd);
+        if (tag) this.hidesTag = tag[1]!.includes('opacity:0');
         const invoke = /^CG 1-32 INVOKE 1 "(.*)"$/.exec(cmd);
         if (invoke) this.hidesItself = invoke[1]!.includes('opacity:0');
         this.listen();
-        return !!volume || !!opacity || !!invoke;
+        return !!volume || !!opacity || !!invoke || !!tag;
     }
 
     listen() {
@@ -178,6 +187,7 @@ export class ForkEngine {
         this.log.push(`(clear ${layer})`);
         if (layer === 20) this.dropLive();
         if (layer === 32) [this.page, this.hidesItself] = ['', false];
+        if (layer === 30) this.hasLogoPage = this.hidesTag = false;
         if (layer !== 10) return;
         this.awaited = null;
         const gone = this.foreground;
@@ -287,16 +297,25 @@ export class ForkEngine {
             case 'caspar_cg_add':
             case 'caspar_cg_update':
                 if (args.layer === 32 && !args.data.logo_only) this.page = args.data.rating;
+                if (args.layer === 30) this.hasLogoPage = true;
                 return null;
             case 'caspar_send_command': {
                 const text: string = args.cmd;
                 if (text.startsWith('INFO 1-')) {
                     const layer = text.slice(7);
+                    if (layer === '30') return this.hasLogoPage
+                        ? '201 INFO OK\r\n<foreground><producer>html</producer><path>file://playout/logo.html</path></foreground>\r\n'
+                        : '201 INFO OK\r\n<foreground><producer>empty</producer></foreground>\r\n';
                     const live = Date.now() < this.liveBefore.until ? this.liveBefore.live : this.live;
                     const producer = layer === '20' && !live || layer === '10' && !this.foreground ? 'empty' : 'ffmpeg';
                     return `201 INFO OK\r\n<channel><stage><layer><layer_${layer}><foreground><producer>${producer}</producer></foreground></layer_${layer}></layer></stage></channel>\r\n`;
                 }
                 if (text.startsWith('INFO')) return '201 INFO OK';
+                if (text.startsWith('CG 1-30 INVOKE')) {
+                    if (this.refusesTag || !this.hasLogoPage) throw new Error('Error (code 404)');
+                    this.sound(text);
+                    return '202 OK';
+                }
                 if (/^(MIXER 1-(10 VOLUME|32 OPACITY)|CG 1-32 INVOKE)/.test(text)) {
                     if (this.refusesSound()) throw new Error('Error (code 501)');
                     this.sound(text);

@@ -34,6 +34,14 @@ export function graphicsModeFor(advisoryTemplate: string, files: GraphicsTemplat
 }
 
 /**
+ * What a page does not draw while the source of the Live button is on air: the badge with its texts, and
+ * the show tag next to the logo. Any page has these parts, also one of 3.x or from the Studio. The rule
+ * outlives each update. The tag keeps the room it had, whatever the rows that cut in under it bring: with
+ * the tag on its left the logo would move.
+ */
+export const underLiveRule = (isSeen: boolean) => `(function(d){var s=d.getElementById('under-live')||d.head.appendChild(d.createElement('style')),t=d.getElementById('station-subtitle-tag');s.id='under-live';s.textContent=${isSeen ? "''" : "'#advisory-stage,#station-subtitle-tag{opacity:0!important}#station-subtitle-tag{flex:none;width:'+(t?getComputedStyle(t).width:'auto')+'!important}'"}})(document)`;
+
+/**
  * What plays on one layer, from the answer to `INFO 1-<layer>`. CasparCG 2.5 answers with the
  * whole channel, whatever layer was asked: without this the lowest layer that plays would be
  * taken for each of them. An answer about one layer only is returned as it is, and one that was

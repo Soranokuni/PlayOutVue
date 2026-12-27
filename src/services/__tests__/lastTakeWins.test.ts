@@ -1687,6 +1687,51 @@ describe('the badge of the clip under the Live button', () => {
             engine.longestBare = 0;
             expect(engine.badge).toBe(rating('a'));
         });
+        /** The page of the logo hides the show tag; one page for everything hides it with the badge. */
+        const isTagOff = () => engine.hidesTag || engine.hidesItself;
+        const isBadgeOff = () => !engine.opacity || engine.hidesItself;
+        afterEach(async () => {
+            if (engine.refusesTag) return;
+            await pass(3000);
+            expect(isTagOff(), 'the show tag goes and comes back with the badge').toBe(isBadgeOff());
+        });
+        it('the show tag goes with the first frame of the source, and is back with the badge', async () => {
+            engine.liveStartMs = 700;
+            cut();
+            await pass(600);
+            expect(isTagOff()).toBe(false);
+            await pass(300);
+            expect([isTagOff(), isBadgeOff()]).toEqual([true, true]);
+            back();
+            await pass(300);
+            expect([engine.live, isTagOff(), isBadgeOff()]).toEqual(['', false, false]);
+        });
+        it('the page of the logo takes no order: the badge, the sound and the way back do not wait', async () => {
+            engine.refusesTag = true;
+            cut();
+            await pass(1000);
+            expect([engine.live, engine.badge, engine.volume]).toEqual(['STUDIO', '', 0]);
+            back();
+            await pass(200);
+            expect([engine.live, engine.badge, engine.volume, engine.longestBare]).toEqual(['', rating('a'), 1, 0]);
+        });
+        it('the page of the logo takes the order late: the show tag is back all the same', async () => {
+            cut();
+            await pass(1000);
+            engine.refusesTag = true;
+            back();
+            await pass(1500);
+            engine.refusesTag = false;
+            await pass(1500);
+            expect([engine.live, isTagOff()]).toEqual(['', false]);
+        });
+        it('a live row over the button has its show tag', async () => {
+            cut();
+            await pass(1000);
+            take('L');
+            await pass(3000);
+            expect([engine.live, isTagOff()]).toEqual(['DECKLINK L', false]);
+        });
         const rating = (id: string) => ROWS().find((item) => item.id === id).complianceRating;
 
         it('goes with the first frame of the source, and is there before the clip is seen again', async () => {

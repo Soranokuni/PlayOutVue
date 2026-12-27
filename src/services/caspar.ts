@@ -43,6 +43,7 @@ import {
     type GraphicsTemplates,
     type OnairAction,
     type PageDraw,
+    underLiveRule,
 } from '../lib/graphicsLayers';
 import { registerAssetReleaseHandler } from '../lib/assetRelease';
 import { initEndGuard, registerPlayStart, activeGuard, stopEndGuard } from '../lib/endGuard';
@@ -856,15 +857,13 @@ const SOUND_OF_CLIP = `MIXER ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.video} VOLUME`;
 const PAGE_DRAWS_MS = 100;
 /** One page draws the logo too: its layer has to stay, and the page hides the rest itself. Until it is known, it may do so for an Aether before this one. */
 let isHiddenByPage = true;
-/** Any page has these two parts, also one of 3.x or from the Studio. The rule outlives each update. */
-const hidingRule = (isSeen: boolean) => `(function(d){var s=d.getElementById('under-live')||d.head.appendChild(d.createElement('style'));s.id='under-live';s.textContent='${isSeen ? '' : '#advisory-stage{opacity:0!important}'}'})(document)`;
 /**
  * The badge and the warning of the clip under the Live button. The rows that cut in under it go on
  * drawing theirs, unseen, so that the right ones are there on the way back.
  */
 function badgeUnderLive(isSeen: boolean): string[] {
     const layer = `${PROGRAM_CHANNEL}-${badgePage.layer}`;
-    const byPage = `CG ${layer} INVOKE 1 "${hidingRule(isSeen)}"`;
+    const byPage = `CG ${layer} INVOKE 1 "${underLiveRule(isSeen)}"`;
     if (isSeen) return [`MIXER ${layer} OPACITY 1`, ...(isHiddenByPage && badgePage.loaded ? [byPage] : [])];
     isHiddenByPage = graphicsMode === 'combined';
     if (!isHiddenByPage) return [`MIXER ${layer} OPACITY 0`];
@@ -872,6 +871,27 @@ function badgeUnderLive(isSeen: boolean): string[] {
 }
 const clipBackLines = () => [...(isForkMode() ? [`${SOUND_OF_CLIP} 1`] : []), ...badgeUnderLive(true)];
 const asAction = (cmd: string): OnairAction => ({ kind: 'command', cmd });
+let tagOrders = 0;
+/** The last of them, for a page that Aether has not found yet: it has just opened, or connected again. */
+let tagOwed: (() => void) | null = null;
+/**
+ * The show tag goes and comes back with the badge. With a page of its own the logo stays on air, so
+ * the page hides the tag itself. No law asks for the tag: nothing waits for this, and nothing fails with it.
+ */
+function tagUnderLive(isSeen: boolean, source: string | null = null): void {
+    const order = ++tagOrders;
+    tagOwed = logoPage.loaded ? null : () => tagUnderLive(isSeen, source);
+    const rule = `CG ${PROGRAM_CHANNEL}-${logoPage.layer} INVOKE 1 "${underLiveRule(isSeen)}"`;
+    void (async () => {
+        for (let tries = 0; tries < 10 && order === tagOrders && logoPage.loaded; tries++) {
+            try {
+                return void await (source ? attachForkOnair(source, [asAction(rule)], CASPAR_LAYERS.live) : sendRawCommand(rule));
+            } catch {
+                await wait(1000);
+            }
+        }
+    })();
+}
 /** All of them at once: a source that is asked for next holds the engine while it opens. */
 async function sendAll(commands: string[]): Promise<void> {
     await Promise.all(commands.map((command) => sendRawCommand(command).catch(async (error) => {
@@ -882,10 +902,19 @@ async function sendAll(commands: string[]): Promise<void> {
 const liveSound = createLiveSound({
     isAble: () => isForkMode(),
     isConnected: () => isCasparConnected.value,
-    cover: (tag, by) => attachForkOnair(tag, [`${SOUND_OF_CLIP} 0`, ...(by === 'button' ? badgeUnderLive(false) : [])].map(asAction), CASPAR_LAYERS.live),
-    hideBadge: () => sendAll(badgeUnderLive(false)),
+    cover(tag, by) {
+        const isCovered = attachForkOnair(tag, [`${SOUND_OF_CLIP} 0`, ...(by === 'button' ? badgeUnderLive(false) : [])].map(asAction), CASPAR_LAYERS.live);
+        if (by === 'button') tagUnderLive(false, tag);
+        return isCovered;
+    },
+    hideBadge() {
+        tagUnderLive(false);
+        return sendAll(badgeUnderLive(false));
+    },
     async showBadge() {
-        await sendAll(badgeUnderLive(true));
+        const isShown = sendAll(badgeUnderLive(true));
+        tagUnderLive(true);
+        await isShown;
         // The page draws it a little later, not on the frame of the command.
         return isHiddenByPage ? PAGE_DRAWS_MS : 0;
     },
@@ -895,7 +924,11 @@ const liveSound = createLiveSound({
         if (!gone || isTakeOnItsWay() || (gone.by === 'row' && gone.item?.id !== lastAppliedComplianceItem?.id)) return;
         await (await ratingUnderLive())(() => isStill() && liveLayer.last() === gone && !isTakeOnItsWay());
     },
-    restore: () => sendAll(clipBackLines()),
+    restore() {
+        const isBack = sendAll(clipBackLines());
+        tagUnderLive(true);
+        return isBack;
+    },
     onLayer: () => probeLayerOccupancy(CASPAR_LAYERS.live),
 });
 const liveLayer = createLiveLayer<PlayoutItem>(
@@ -4074,6 +4107,7 @@ async function reconcileGraphicsLayers(freshEngine: boolean): Promise<{ isBadgeU
     logoPage.loaded = found.logoLoaded;
     hadLogoPage = false;
     setGraphicsMode(found.mode, 'its page runs in the engine');
+    if (logoPage.loaded) tagOwed?.();
     if (badge.occupancy === 'present' || found.logoLoaded) graphicsWanted = true;
     const isIdle = await isEngineIdle();
     // Both pages run, and the one on 32 may be of 3.x: it draws the logo whatever it is
