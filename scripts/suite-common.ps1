@@ -136,6 +136,19 @@ function Read-JsonTexts([string]$Json) {
     return , $out
 }
 
+# The installer of the transcoder closes this folder to ordinary users: its config.toml holds the token.
+# Test-Path does not say that: the files can seem not to be there, and a copy without them only warns.
+function Assert-TranscoderReadable([string]$Data) {
+    if (-not $Data -or -not [IO.Directory]::Exists($Data)) { return }
+    $toml = Join-Path $Data 'config.toml'
+    try {
+        if ([IO.Directory]::GetFiles($Data) -contains $toml) { [IO.File]::Open($toml, 'Open', 'Read', 'ReadWrite, Delete').Dispose() }
+    } catch {
+        if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw }
+        throw "Cannot read the transcoder's data: $toml is closed to ordinary users. Open PowerShell with 'Run as administrator', as the same Windows user who opens Aether, and run this again."
+    }
+}
+
 function Resolve-SuitePaths {
     # Order: parameter, what Aether is set to use, the usual install place.
     $id = 'com.playout.client'; if ($AetherProfile) { $id = "$id.$($AetherProfile.ToLowerInvariant())" }

@@ -31,6 +31,11 @@ export class ForkEngine {
     refusesSound = () => false;
     /** How long its yes to the badge takes to come back. */
     badgeAnswerMs = 0;
+    /** How long the question about what plays waits for its answer. */
+    probeAnswerMs = 0;
+    losesProbe = false;
+    /** How long the file of a drawing is on its way, as from a slow share. */
+    svgReadMs = 0;
     /** From `PLAY 1-20` to the first frame of the source. */
     liveStartMs = 40;
     /** Aether is told what leaves layer 20. */
@@ -96,6 +101,8 @@ export class ForkEngine {
     private lastTold = 0;
 
     get onAir() { return this.foreground?.tag.split(':')[0] ?? ''; }
+    /** The source on the live layer has shown its first frame. */
+    get isLiveSeen() { return !!this.source?.shown; }
     get queue() { return this.waiting.map((clip) => clip.tag.split(':')[0]).join(); }
 
     put(tag: string, waiting: string[] = []) {
@@ -322,7 +329,8 @@ export class ForkEngine {
             });
             this.wire = answer.catch(() => {});
             const result = await answer;
-            await sleep(this.random() * this.wayMs + (/^(MIXER 1-32|CG 1-32 INVOKE)/.test(args.cmd) ? this.badgeAnswerMs : 0));
+            if (this.losesProbe && cmd === 'caspar_fork_probe') throw new Error('no answer');
+            await sleep(this.random() * this.wayMs + (/^(MIXER 1-32|CG 1-32 INVOKE)/.test(args.cmd) ? this.badgeAnswerMs : 0) + (cmd === 'caspar_fork_probe' ? this.probeAnswerMs : 0));
             return result;
         }
         switch (cmd) {
@@ -334,6 +342,9 @@ export class ForkEngine {
             case 'prepare_caspar_media_path':
                 await sleep(this.random() * this.prepareMs);
                 return String(args.path).replace('D:/media/', '');
+            case 'read_svg_file':
+                await sleep(this.svgReadMs);
+                return '<svg></svg>';
             case 'compute_frame_trim':
                 return { in_frame: 0, out_frame: 1500, duration_frames: 1500, fps_rational: '25/1' };
             default:

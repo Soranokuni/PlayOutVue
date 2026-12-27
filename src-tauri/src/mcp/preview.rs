@@ -400,9 +400,19 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_title_is_drawn_and_the_rest_is_transparent() {
-        let folder = std::env::temp_dir().join(format!("aether-preview-{}", std::process::id()));
         let data = json!({ "kind": "lower_third", "title": "Δοκιμή", "subtitle": "κάτω", "color": "#ff0000", "version": 1, "look": {} });
-        let (one, two) = tokio::join!(draw(folder.clone(), data.clone()), draw(folder.clone(), data));
+        // The first browser of a busy runner can need longer than `LIMIT`: the caller tries again, so does this.
+        let mut tries = 0;
+        let (folder, one, two) = loop {
+            tries += 1;
+            let folder = std::env::temp_dir().join(format!("aether-preview-{}-{tries}", std::process::id()));
+            let (one, two) = tokio::join!(draw(folder.clone(), data.clone()), draw(folder.clone(), data.clone()));
+            let is_late = [&one, &two].iter().any(|png| png.as_ref().is_err_and(|why| why.contains("too long")));
+            if !is_late || tries == 4 {
+                break (folder, one, two);
+            }
+            let _ = std::fs::remove_dir_all(&folder);
+        };
         for png in [one.unwrap(), two.unwrap()] {
             let picture = image::load_from_memory(&png).unwrap().to_rgba8();
             assert_eq!(picture.dimensions(), (1920, 1080));

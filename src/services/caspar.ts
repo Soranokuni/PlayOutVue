@@ -801,6 +801,8 @@ const FORK_RELEASED_ASSET_HOLD_MS = 60_000;
 
 interface ForkClipRecord extends ForkClip {
     rowId: string;
+    /** As it was then: the row can be deleted while its clip plays on. */
+    item?: PlayoutItem;
     tag: string;
     fingerprint: string;
     /** `forkStyleKey()` of its graphics. A take is drawn with the design of that moment. */
@@ -870,13 +872,12 @@ function badgeUnderLive(isSeen: boolean): string[] {
 }
 const clipBackLines = () => [...(isForkMode() ? [`${SOUND_OF_CLIP} 1`] : []), ...badgeUnderLive(true)];
 const asAction = (cmd: string): OnairAction => ({ kind: 'command', cmd });
+/** All of them at once: a source that is asked for next holds the engine while it opens. */
 async function sendAll(commands: string[]): Promise<void> {
-    for (const command of commands) {
-        await sendRawCommand(command).catch(async (error) => {
-            // A page that is not there hides nothing.
-            if (!command.startsWith('CG ') || await probeLayerOccupancy(badgePage.layer) !== 'empty') throw error;
-        });
-    }
+    await Promise.all(commands.map((command) => sendRawCommand(command).catch(async (error) => {
+        // A page that is not there hides nothing.
+        if (!command.startsWith('CG ') || await probeLayerOccupancy(badgePage.layer) !== 'empty') throw error;
+    })));
 }
 const liveSound = createLiveSound({
     isAble: () => isForkMode(),
@@ -887,6 +888,12 @@ const liveSound = createLiveSound({
         await sendAll(badgeUnderLive(true));
         // The page draws it a little later, not on the frame of the command.
         return isHiddenByPage ? PAGE_DRAWS_MS : 0;
+    },
+    async isGone(isStill) {
+        // What we clear ourselves, and what comes after it, sees to its own rating.
+        const gone = liveLayer.source.value;
+        if (!gone || isTakeOnItsWay() || (gone.by === 'row' && gone.item?.id !== lastAppliedComplianceItem?.id)) return;
+        await (await ratingUnderLive())(() => isStill() && liveLayer.last() === gone && !isTakeOnItsWay());
     },
     restore: () => sendAll(clipBackLines()),
     onLayer: () => probeLayerOccupancy(CASPAR_LAYERS.live),
@@ -1179,7 +1186,7 @@ async function forkTake(
     // A newer take clears this background before it loads its own.
     if (isStale()) return null;
 
-    const record: ForkClipRecord = { ...clip, rowId: item.id, tag, fingerprint: forkFingerprint(item), clearsLive, ...graphics.record };
+    const record: ForkClipRecord = { ...clip, rowId: item.id, item, tag, fingerprint: forkFingerprint(item), clearsLive, ...graphics.record };
     forkClips.set(tag, record);
     forkPendingTakeTag = forkStartingTag = tag;
     forkTakeTakenAt = Infinity;
@@ -1253,6 +1260,41 @@ function giveUpRetake(ended: EngineEvent) {
     if (tagBase(ended.tag) !== currentKey) return;
     playToken += 1;
     void followEngine(ended);
+}
+const RATING_IS_DRAWN_MS = 400;
+/**
+ * A live row draws its rating, also when a take over it or the Live button takes its place on the
+ * screen. For when it is off, and the clip under it is seen: finds that clip, and answers how to draw its own.
+ */
+async function ratingUnderLive(): Promise<(isWanted: () => boolean) => Promise<void>> {
+    const drawn = lastAppliedComplianceItem;
+    if (!isForkMode() || drawn?.type !== 'live') return async () => {};
+    const info = await invoke<ForkQueueInfo | null>('caspar_fork_probe', { channel: PROGRAM_CHANNEL, layer: CASPAR_LAYERS.video }).catch(() => null);
+    const tag = info?.foreground?.tag;
+    const rowId = tag && !isFallbackTag(tag) ? tagBase(tag) : null;
+    const item = rowId
+        ? findLiveItemById(rowId) ?? queuedItems.find((it) => queueKey(it) === rowId) ?? forkClips.get(tag!)?.item
+        : info ? idleStationIdItem() : undefined;
+    return async (isWanted) => {
+        if (!item || lastAppliedComplianceItem !== drawn || !isWanted()) return;
+        // The logo may come from a slow share.
+        await Promise.race([drawGraphics(item), wait(RATING_IS_DRAWN_MS)]);
+    };
+}
+/**
+ * A take failed over a live row, and the Live button took that row off: the clip under it is on air
+ * again, and the rundown goes on from there. Not if it has ended, or its row is not there any more.
+ */
+async function goOnFromClipUnderLive(isWanted: () => boolean): Promise<void> {
+    if (!isForkMode() || (forkForegroundTag && tagBase(forkForegroundTag) === currentKey)) return;
+    const token = playToken;
+    const info = await invoke<ForkQueueInfo | null>('caspar_fork_probe', { channel: PROGRAM_CHANNEL, layer: CASPAR_LAYERS.video }).catch(() => null);
+    const tag = info?.foreground?.tag;
+    if (!tag || token !== playToken || !isWanted() || liveLayer.last() || lastClip?.tag !== tag || lastClip.ended) return;
+    if (tagBase(tag) === currentKey || !queueContainsKey(queuedItems, tagBase(tag))) return;
+    await adoptForkOnAir();
+    // It ended meanwhile, with nothing behind it.
+    if (lastClip?.ended && lastClip.tag === tag && token === playToken && isWanted()) await goOnAfter(lastClip.ended);
 }
 /** Asks the engine, unless it is known that nothing is there. */
 async function isLiveUp(): Promise<boolean> {
@@ -1550,7 +1592,7 @@ async function runForkSync(): Promise<void> {
                 if (reply.code !== 409) flagForkRowError(row, `QUEUE of ${describeForkItem(row)} refused: ${reply.body}`);
                 return reply.code;
             }
-            const record: ForkClipRecord = { ...clip, rowId: row.id, tag, fingerprint: desired[index]!.fingerprint, style, addsTemplate: false };
+            const record: ForkClipRecord = { ...clip, rowId: row.id, item: row, tag, fingerprint: desired[index]!.fingerprint, style, addsTemplate: false };
             forkClips.set(tag, record);
             forkWaitingTags = [...forkWaitingTags, tag];
             const graphics = await forkComplianceActions(row, tag);
@@ -3290,6 +3332,7 @@ async function adoptForkOnAir(): Promise<boolean> {
         durationMs,
         trimInMs,
         rowId,
+        item,
         tag,
         fingerprint: forkFingerprint(item),
         addsTemplate: false,
@@ -5669,8 +5712,13 @@ export const casparPlayoutService: PlayoutService = {
         try {
             await letStopClearFirst();
             if (order !== liveOrders) return;
+            const drawRating = await ratingUnderLive();
+            if (order !== liveOrders) return;
             await liveLayer.clear();
             // A take, a STOP or the way back came after it.
+            if (order !== liveOrders) return;
+            // Until the source opens, and if it never does.
+            await drawRating(() => order === liveOrders);
             if (order !== liveOrders) return;
             await liveLayer.play(liveCommand, { by: 'button' });
         } catch (error) {
@@ -5688,13 +5736,17 @@ export const casparPlayoutService: PlayoutService = {
 
     async returnFromLive() {
         const order = ++liveOrders;
+        const before = liveLayer.lastAsked();
         if (!isCasparConnected.value) liveLayer.releaseButton();
         else if (!isLiveActive.value || !await bringLiveRowBack()) {
-            await liveLayer.clear();
+            await (await ratingUnderLive())(() => order === liveOrders);
+            // Also when a take came meanwhile and failed: only a newer source stays.
+            await liveLayer.clear(before);
             // A take over it failed, and nothing of the rundown was left under it.
             if (order === liveOrders && waitsForWayBack?.token === playToken) await followEngine(waitsForWayBack.ended, waitsForWayBack.before ?? (lastClip?.ended && !queueContainsKey(queuedItems, tagBase(lastClip.tag)) ? lastClip.tag : ''));
             // The rundown ended under the button: nothing else takes the badge of its last row off.
             else if (order === liveOrders && isOffAir && fallbackHealth.rundownFinished) drawFallbackGraphics();
+            else await goOnFromClipUnderLive(() => order === liveOrders);
         }
     },
 

@@ -39,11 +39,15 @@ export function createLiveLayer<Row>(send: (command: string) => Promise<unknown>
         isJustPlayed: () => !!opening.value || Date.now() - playedAt < JUST_PLAYED_MS,
         /** The answer to a question. */
         isSeenEmpty: (turn: number) => settle(turn, null, false),
-        async clear() {
-            const before = lastPlay;
+        /** The number of the last source that was asked for. */
+        lastAsked: () => lastPlay,
+        /** Not a source that was asked for after `before`: for an order that has waited since. */
+        async clear(before = lastPlay) {
+            // A newer source has cleared the layer itself, also one that was refused then. The badge is its own matter.
+            const isLate = () => lastPlay !== before;
+            if (isLate()) return;
             if (sound?.isBadgeOff()) await sound.reveal();
-            // A newer source was asked for meanwhile, and has cleared the layer itself.
-            if (lastPlay !== before) return;
+            if (isLate()) return;
             const turn = ++turns;
             await send(clearCommand);
             settle(turn, null);

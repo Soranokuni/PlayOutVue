@@ -6,6 +6,8 @@
 .DESCRIPTION
   API keys and tokens never enter the copy, also not the ones Aether 4 keeps in Windows Credential
   Manager. suite-restore.ps1 keeps the ones already on the PC.
+  Run it in PowerShell as administrator, as the same Windows user who opens Aether: the data folder of
+  the transcoder is closed to ordinary users, and the settings of Aether belong to that user.
   Close Aether first. The transcoder may keep running: its database is then copied through its
   own backup call. Reads only, apart from the new folder in -Destination.
   The copy holds station data: keep it on the PC or the station's disks, never in a repository.
@@ -26,6 +28,7 @@ $ErrorActionPreference = 'Stop'
 
 $paths = Resolve-SuitePaths
 Assert-AetherClosed
+if (-not $SkipTranscoder) { Assert-TranscoderReadable $paths.transcoderData }
 $target = Join-Path $Destination ('suite-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 if (Test-Path -LiteralPath $target) { throw "Already exists: $target" }
 New-Item -ItemType Directory -Path $target | Out-Null
