@@ -53,6 +53,7 @@ if ($do -contains 'caspar') {
 }
 if (($do -contains 'transcoder') -and -not $TranscoderData) {
     # A portable build that is stopped can only be found through the copy.
+    foreach ($folder in $manifest.sources.transcoderData, $paths.transcoderData) { Assert-TranscoderReadable $folder }
     $found = @(@($manifest.sources.transcoderData, $paths.transcoderData) | Where-Object { Test-HasDatabase $_ } | Select-Object -Unique)
     if ($found.Count -eq 1) { $paths.transcoderData = $found[0] }
     else {
