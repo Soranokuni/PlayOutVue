@@ -28,6 +28,33 @@ describe('the live layer', () => {
         expect(layer.last()).toBeNull();
     });
 
+    describe('the way back shows the badge first', () => {
+        let isShown = () => {}, isBadgeOff = true;
+        beforeEach(() => {
+            isBadgeOff = true;
+            layer = createLiveLayer<string>((command) => new Promise<void>((resolve, reject) => {
+                asked.push({ command, answer: resolve, refuse: () => reject(new Error('404')) });
+            }), 'CLEAR', () => isConnected, {
+                isBadgeOff: () => isBadgeOff, next: () => null, follow: () => {}, refused: () => {}, back: () => {}, seenEmpty: () => {},
+                reveal: () => new Promise<void>((resolve) => { isShown = resolve; }),
+            });
+        });
+        it('and does not take off a source that came meanwhile', async () => {
+            void layer.clear();
+            void play('button');
+            await answer();
+            isShown();
+            await settle();
+            expect(asked).toEqual([]);
+            expect(layer.isButtonOn.value).toBe(true);
+        });
+        it('and waits for nothing when it was not hidden', async () => {
+            isBadgeOff = false;
+            void layer.clear();
+            expect(asked.map((it) => it.command)).toEqual(['CLEAR']);
+        });
+    });
+
     it('refused: what was there stays', async () => {
         void play('button');
         void play('row', 'M');

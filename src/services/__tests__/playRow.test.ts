@@ -117,7 +117,7 @@ describe('PLAY of another playlist is never black', () => {
         expect(engine.picture).toBe(was.picture);
         const isLiveLeft = !!was.live && what === 'a file that is not there';
         expect(engine.live).toBe(isLiveLeft ? was.live : '');
-        expect(engine.badge).toBe(isLiveLeft && over === 'L' ? '18' : isClipOn ? '12' : 'none');
+        expect(engine.badge).toBe(isLiveLeft ? (over === 'L' ? '18' : '') : isClipOn ? '12' : 'none');
         if (isClipOn) {
             expect(now()).toMatchObject({ playlist: 'one', row: 'b', playing: true });
             expect(marks()).toEqual(['one']);

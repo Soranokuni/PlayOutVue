@@ -391,7 +391,8 @@ const stop = async () => { await aether.casparPlayoutService.stop({ lowerGraphic
 /** What went to the engine since the last look at it, graphics and playout alike. */
 const sent = () => engine.log.splice(0);
 /** With each connection: an Aether before this one may have left it off. */
-const SOUND = 'MIXER 1-10 VOLUME 1';
+/** What is under a source of before gets its sound and its badge back, on each connection. */
+const isClipBack = (line: string) => /^MIXER 1-(10 VOLUME|32 OPACITY) 1$|^CG 1-32 INVOKE/.test(line);
 const clean = () => { sent(); engine.screens = []; };
 const logos = () => [...new Set(engine.screens.map((s) => s.logos))].sort();
 const on = (...layers: number[]) => layers.map((layer) => engine.layers.get(layer)?.template ?? null);
@@ -1533,7 +1534,7 @@ describe('a restart', () => {
         engine.bootInfo = { previousHandled: false, previousCheckpoint: { onAir: null, graphics: engine.checkpoint.graphics } };
         clean();
         await start();
-        expect(sent()).toEqual([SOUND, 'CLEAR 31', 'CLEAR 34', 'UPDATE 30 none', 'CLEAR 32', 'ADD 32 none']);
+        expect(sent().filter((line) => !isClipBack(line))).toEqual(['CLEAR 31', 'CLEAR 34', 'UPDATE 30 none', 'CLEAR 32', 'ADD 32 none']);
         expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
         expect(logos()).toEqual([1]);
     });
@@ -1664,7 +1665,7 @@ describe('a restart', () => {
     ])('of both while the logo stood alone, with a checkpoint of %s: only the logo shows, and both pages are there', async (_version, graphics) => {
         engine.bootInfo = { previousHandled: false, previousCheckpoint: { onAir: null, graphics: { crawlActive: false, crawlText: '', ...graphics } } };
         await start();
-        expect(sent()).toEqual([SOUND, 'CLEAR 31', 'CLEAR 34', 'CLEAR 30', 'CLEAR 32', 'ADD 30 none', 'ADD 32 none']);
+        expect(sent().filter((line) => !isClipBack(line))).toEqual(['CLEAR 31', 'CLEAR 34', 'CLEAR 30', 'CLEAR 32', 'ADD 30 none', 'ADD 32 none']);
         expect(screen()).toEqual({ logos: 1, tag: '', rating: '' });
         await take('a');
         expect(engine.log.slice(3, 7)).toEqual(['CLEAR 31', 'CLEAR 34', 'UPDATE 30 movie', 'UPDATE 32 16 row a']);
@@ -2515,6 +2516,45 @@ describe('stock CasparCG', () => {
         await take('b');
         expect(screen()).toEqual({ logos: 1, tag: 'news', rating: '12' });
         expect(logos()).toEqual([1]);
+    });
+    const source = (isUp: boolean) => { if (isUp) engine.layers.set(20, { template: 'live', data: {}, old: false }); else engine.layers.delete(20); };
+    const underLive = async () => {
+        engine.mode = 'stock';
+        await start();
+        settings.updateSettings({ liveInputSourceName: 'STUDIO' });
+        await take('a');
+        clean();
+        void aether.casparPlayoutService.cutToLive!();
+        await pass(100);
+        expect(sent()).toEqual(['CLEAR 1-20', 'PLAY 1-20 STUDIO']);
+    };
+    it('hides the badge under the Live button by the clock, and shows it before the source is off', async () => {
+        await underLive();
+        source(true);
+        await pass(700);
+        expect(sent()).toEqual([]);
+        await pass(500);
+        expect(sent()).toEqual(['MIXER 1-32 OPACITY 0']);
+        void aether.casparPlayoutService.returnFromLive!();
+        await pass(100);
+        source(false);
+        expect(sent()).toEqual(['MIXER 1-32 OPACITY 1', 'CLEAR 1-20', 'MIXER 1-32 OPACITY 1']);
+        await pass(5000);
+        expect(sent()).toEqual([]);
+    });
+    it('a source that never opens leaves the badge', async () => {
+        await underLive();
+        await pass(5000);
+        expect(sent()).not.toContain('MIXER 1-32 OPACITY 0');
+    });
+    it('a source that goes away by itself: a look finds it, and the badge is back', async () => {
+        await underLive();
+        source(true);
+        await pass(3000);
+        clean();
+        source(false);
+        await pass(700);
+        expect(sent()).toEqual(['MIXER 1-32 OPACITY 1']);
     });
 });
 

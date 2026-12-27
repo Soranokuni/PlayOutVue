@@ -29,12 +29,24 @@ export class ForkEngine {
     private silentSince = 0;
     /** `MIXER 1-10 VOLUME 1` gets no answer, or is refused. */
     refusesSound = () => false;
+    /** How long its yes to the badge takes to come back. */
+    badgeAnswerMs = 0;
     /** From `PLAY 1-20` to the first frame of the source. */
     liveStartMs = 40;
     /** Aether is told what leaves layer 20. */
     tellLeft: (tag: string) => void = () => {};
-    /** The rating on layer 32. */
-    badge = '';
+    /** The rating that the page on layer 32 has. */
+    page = '';
+    /** Of layer 32, whatever its page draws. */
+    opacity = 1;
+    /** The longest time that a clip was seen without the badge that its page has. */
+    longestBare = 0;
+    private bareSince = 0;
+    /** The rating that is seen. */
+    get badge() { return this.isBadgeSeen ? this.page : ''; }
+    /** One page draws the logo too: it hides the badge itself, until it is loaded again. */
+    hidesItself = false;
+    private get isBadgeSeen() { return !!this.opacity && !this.hidesItself; }
     log: string[] = [];
     hasFallback = false;
     /** The program does not run: no connection. */
@@ -94,7 +106,7 @@ export class ForkEngine {
 
     /** Everything it had is gone. */
     crash() {
-        Object.assign(this, { isDown: true, foreground: null, waiting: [], picture: '', live: '', badge: '', volume: 1, source: null });
+        Object.assign(this, { isDown: true, foreground: null, waiting: [], picture: '', live: '', page: '', opacity: 1, hidesItself: false, volume: 1, source: null });
     }
 
     private clip(tag: string, auto = false): Clip {
@@ -111,20 +123,27 @@ export class ForkEngine {
 
     private runLine(line: any) {
         if (line.kind === 'command') this.sound(line.cmd) || this.clear(Number(/^CLEAR 1-(\d+)$/.exec(line.cmd)![1]));
-        else if (line.layer === 32) this.badge = line.data.rating;
+        else if (line.layer === 32) this.page = line.data.rating;
     }
 
     private sound(cmd: string) {
         const volume = /^MIXER 1-10 VOLUME (\d)$/.exec(cmd);
         if (volume) this.volume = Number(volume[1]);
+        const opacity = /^MIXER 1-32 OPACITY (\d)$/.exec(cmd);
+        if (opacity) this.opacity = Number(opacity[1]);
+        const invoke = /^CG 1-32 INVOKE 1 "(.*)"$/.exec(cmd);
+        if (invoke) this.hidesItself = invoke[1]!.includes('opacity:0');
         this.listen();
-        return !!volume;
+        return !!volume || !!opacity || !!invoke;
     }
 
     listen() {
         const isSilent = !this.volume && !this.source?.shown && !!this.picture;
         if (this.silentSince) this.longestSilence = Math.max(this.longestSilence, Date.now() - this.silentSince);
         this.silentSince = isSilent ? this.silentSince || Date.now() : 0;
+        const isBare = !this.isBadgeSeen && !!this.page && this.page !== 'none' && !this.source?.shown && !!this.picture;
+        if (this.bareSince) this.longestBare = Math.max(this.longestBare, Date.now() - this.bareSince);
+        this.bareSince = isBare ? this.bareSince || Date.now() : 0;
     }
 
     /** `CLEAR 1-20`, also of somebody else. */
@@ -151,7 +170,7 @@ export class ForkEngine {
     private clear(layer: number) {
         this.log.push(`(clear ${layer})`);
         if (layer === 20) this.dropLive();
-        if (layer === 32) this.badge = '';
+        if (layer === 32) [this.page, this.hidesItself] = ['', false];
         if (layer !== 10) return;
         this.awaited = null;
         const gone = this.foreground;
@@ -260,7 +279,7 @@ export class ForkEngine {
                 return null;
             case 'caspar_cg_add':
             case 'caspar_cg_update':
-                if (args.layer === 32 && !args.data.logo_only) this.badge = args.data.rating;
+                if (args.layer === 32 && !args.data.logo_only) this.page = args.data.rating;
                 return null;
             case 'caspar_send_command': {
                 const text: string = args.cmd;
@@ -271,7 +290,7 @@ export class ForkEngine {
                     return `201 INFO OK\r\n<channel><stage><layer><layer_${layer}><foreground><producer>${producer}</producer></foreground></layer_${layer}></layer></stage></channel>\r\n`;
                 }
                 if (text.startsWith('INFO')) return '201 INFO OK';
-                if (text.startsWith('MIXER 1-10 VOLUME')) {
+                if (/^(MIXER 1-(10 VOLUME|32 OPACITY)|CG 1-32 INVOKE)/.test(text)) {
                     if (this.refusesSound()) throw new Error('Error (code 501)');
                     this.sound(text);
                     return '202 OK';
@@ -303,7 +322,7 @@ export class ForkEngine {
             });
             this.wire = answer.catch(() => {});
             const result = await answer;
-            await sleep(this.random() * this.wayMs);
+            await sleep(this.random() * this.wayMs + (/^(MIXER 1-32|CG 1-32 INVOKE)/.test(args.cmd) ? this.badgeAnswerMs : 0));
             return result;
         }
         switch (cmd) {

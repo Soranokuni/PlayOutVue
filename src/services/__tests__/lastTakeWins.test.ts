@@ -1577,13 +1577,13 @@ describe('the Live button', () => {
             await pass(gap);
             void aether.casparPlayoutService.cutToLive!();
             await pass(3000);
-            expect(now(), engine.log.join(', ')).toMatchObject({ ...right('d'), live: 'STUDIO' });
+            expect(now(), engine.log.join(', ')).toMatchObject({ ...right('d'), live: 'STUDIO', badge: '' });
         });
     }
     it('over a clip and back: the clip and its queue go on', async () => {
         void aether.casparPlayoutService.cutToLive!();
         await pass(1000);
-        expect(now()).toMatchObject({ ...right('a'), live: 'STUDIO' });
+        expect(now()).toMatchObject({ ...right('a'), live: 'STUDIO', badge: '' });
         void aether.casparPlayoutService.returnFromLive!();
         await pass(1000);
         expect(now()).toMatchObject(right('a'));
@@ -1673,6 +1673,119 @@ describe('a report of the engine from before the take', () => {
     }
 });
 
+describe('the badge of the clip under the Live button', () => {
+    const cut = () => { aether.casparPlayoutService.cutToLive!().catch(() => {}); };
+    const back = () => { aether.casparPlayoutService.returnFromLive!().catch(() => {}); };
+    /** One page for everything is what an Aether finds that has not drawn yet. The first take loads two. */
+    for (const mode of ['a page for each', 'one page for everything']) describe(mode, () => {
+        beforeEach(async () => {
+            await onAir('a');
+            await studio();
+            engine.hidesItself = false;
+            // A STOP gives the logo a page of its own.
+            if (mode === 'a page for each') { void aether.casparPlayoutService.stop(); await pass(3000); take('a'); await pass(2000); }
+            engine.longestBare = 0;
+            expect(engine.badge).toBe(rating('a'));
+        });
+        const rating = (id: string) => ROWS().find((item) => item.id === id).complianceRating;
+
+        it('goes with the first frame of the source, and is there before the clip is seen again', async () => {
+            engine.liveStartMs = 700;
+            cut();
+            await pass(600);
+            expect([engine.live, engine.badge]).toEqual(['STUDIO', rating('a')]);
+            await pass(300);
+            expect([engine.badge, engine.hidesItself, engine.opacity]).toEqual(['', mode !== 'a page for each', mode === 'a page for each' ? 0 : 1]);
+            back();
+            await pass(1000);
+            expect([engine.live, engine.badge, engine.longestBare]).toEqual(['', rating('a'), 0]);
+        });
+        it('a source that never opens changes nothing', async () => {
+            engine.liveStartMs = 1e9;
+            cut();
+            await pass(5000);
+            expect(engine.badge).toBe(rating('a'));
+        });
+        it('a clip that changes under it shows no badge, and has its own on the way back', async () => {
+            cut();
+            await pass(1000);
+            engine.endsAt = 0;
+            (engine as any).end(engine.foreground);
+            const next = engine.onAir;
+            expect(next).not.toBe('a');
+            for (let i = 0; i < 40; i++) { await pass(50); expect(engine.badge).toBe(''); }
+            back();
+            await pass(1000);
+            expect([engine.onAir, engine.badge, engine.longestBare]).toEqual([next, rating(next), 0]);
+        });
+        it.each(['b', 'L'])('a take of %s over it brings its own', async (row) => {
+            cut();
+            await pass(1000);
+            take(row);
+            await pass(3000);
+            expect([engine.live, engine.badge, engine.longestBare]).toEqual([row === 'L' ? 'DECKLINK L' : '', rating(row), 0]);
+        });
+        it('the source goes away by itself: the badge is back at once', async () => {
+            cut();
+            await pass(1000);
+            engine.dropLive();
+            await pass(120);
+            expect(engine.badge).toBe(rating('a'));
+            expect(engine.longestBare).toBeLessThanOrEqual(SILENCE_MS + 60);
+        });
+        it.each([0, 100, 450])('Return, the source goes by itself, and Live again: that source stays (the badge answers after %i ms)', async (answerMs) => {
+            for (let gap = 0; gap <= 500; gap += 10) {
+                engine.badgeAnswerMs = 0;
+                take('a');
+                await pass(2000);
+                cut();
+                await pass(1000);
+                engine.badgeAnswerMs = answerMs;
+                back();
+                await pass(5);
+                engine.dropLive();
+                await pass(gap);
+                cut();
+                await pass(2000);
+                expect([engine.live, aether.isLiveActive.value, engine.badge], `${gap} ms`).toEqual(['STUDIO', true, '']);
+                back();
+                await pass(2000);
+                expect([engine.live, engine.badge], `${gap} ms`).toEqual(['', rating('a')]);
+            }
+        });
+        it('refused: it is asked for until the engine says yes', async () => {
+            let isRefused = true;
+            engine.refusesSound = () => isRefused;
+            cut();
+            await pass(1000);
+            back();
+            await pass(2000);
+            isRefused = false;
+            await pass(600);
+            expect(engine.badge).toBe(rating('a'));
+        });
+        it('an Aether that opens again after the source has gone', async () => {
+            cut();
+            await pass(1000);
+            aether.isCasparConnected.value = false;
+            engine.tellLeft = () => {};
+            engine.dropLive();
+            await connected();
+            await pass(1000);
+            expect(engine.badge).toBe(rating('a'));
+        });
+        it('STOP under it, and a take', async () => {
+            cut();
+            await pass(1000);
+            void aether.casparPlayoutService.stop();
+            await pass(20);
+            take('b');
+            await pass(3000);
+            expect([engine.live, engine.badge]).toEqual(['', rating('b')]);
+        });
+    });
+});
+
 describe('the sound of the clip under a live source', () => {
     const cut = () => { aether.casparPlayoutService.cutToLive!().catch(() => {}); };
     const back = () => { aether.casparPlayoutService.returnFromLive!().catch(() => {}); };
@@ -1687,7 +1800,7 @@ describe('the sound of the clip under a live source', () => {
         await pass(300);
         expect(engine.volume).toBe(0);
         back();
-        await pass(100);
+        await pass(200);
         expect([engine.live, engine.volume]).toEqual(['', 1]);
         isRight();
     });
@@ -1878,6 +1991,19 @@ describe('the sound of the clip under a live source', () => {
         expect([engine.onAir, engine.live]).toEqual(['c', '']);
         isRight();
     });
+    it('Skip, and the next row cannot play either: the one after it still takes the source of the button off', async () => {
+        engine.missingRow = 'a';
+        cut();
+        await pass(1000);
+        take('a');
+        await pass(4000);
+        engine.missingRow = 'b';
+        const { skipFailedTake } = await import('../playRow');
+        void skipFailedTake();
+        await pass(6000);
+        expect([engine.onAir, engine.live]).toEqual(['c', '']);
+        isRight();
+    });
     it('without a live source nothing about sound is sent with a take', async () => {
         const { invoke } = await import('@tauri-apps/api/core');
         vi.mocked(invoke).mockClear();
@@ -1969,6 +2095,9 @@ describe('at random', () => {
                 !seen && !keys.includes('STOP') && 'black',
                 seen && keys.at(-1) === 'STOP' && `${seen} after STOP`,
                 rating && is.badge !== rating && `rating ${is.badge} on ${seen}`,
+                is.live === 'STUDIO' && is.badge && `rating ${is.badge} on the button`,
+                !is.live && !engine.opacity && 'a badge that nobody sees',
+                !isSoundRefused && engine.longestBare > SILENCE_MS && `no badge for ${engine.longestBare} ms`,
                 !is.live && rating && is.queue !== BEHIND[seen] && `queue ${is.queue} behind ${seen}`,
                 engine.volume !== heard().volume && `volume ${engine.volume} on ${seen}`,
                 !isSoundRefused && engine.longestSilence > SILENCE_MS && `silent for ${engine.longestSilence} ms`,
@@ -2473,7 +2602,7 @@ describe('with a fallback, the end of the rundown is never black', () => {
             void aether.casparPlayoutService.connect();
         }
         await pass(45_000);
-        expect([engine.onAir, engine.badge], engine.log.join(', ')).toEqual(['fallback', over === 'L' && how !== 'an Aether that opens again' ? '18' : 'none']);
+        expect([engine.onAir, engine.badge], engine.log.join(', ')).toEqual(['fallback', over === 'the button' ? '' : how !== 'an Aether that opens again' ? '18' : 'none']);
     });
     for (const marked of ['', 'N']) it(`L was taken over b, its time ends, and the last row is ${marked ? 'marked' : 'refused'}: b goes on with its badge`, async () => {
         await setUp('b');
