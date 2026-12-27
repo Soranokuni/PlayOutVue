@@ -59,6 +59,8 @@ export class ForkEngine {
     get badge() { return this.isBadgeSeen ? this.page : ''; }
     /** One page draws the logo too: it hides the badge itself, until it is loaded again. */
     hidesItself = false;
+    /** The templates can draw the logo on a page of its own. */
+    hasSplit = true;
     /** The logo has a page of its own, on 30. */
     hasLogoPage = false;
     /** The page of the logo does not draw the show tag. */
@@ -382,7 +384,7 @@ export class ForkEngine {
         }
         switch (cmd) {
             case 'caspar_graphics_templates':
-                return { split: true, reason: '' };
+                return { split: this.hasSplit, reason: '' };
             case 'verify_playback_ready':
                 await sleep(this.random() * this.prepareMs);
                 return { ready: true, fileExists: true, hasDbEntry: true, hasSidecar: true, qcPassed: true, mezzanineOk: true, warnings: [], durationMs: 60_000, fpsNum: 25, fpsDen: 1, error: '' };

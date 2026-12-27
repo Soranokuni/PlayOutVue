@@ -1329,10 +1329,14 @@ async function isLiveSeen(tag: string): Promise<boolean> {
  * that has it too early: what the engine does not take for sure is drawn now.
  */
 async function drawLiveRow(item: PlayoutItem, tag: string | null): Promise<void> {
+    const before = lastAppliedComplianceItem;
     try {
-        if (tag && arePagesLoaded()) {
+        const isReady = arePagesLoaded();
+        if (tag && isReady) {
             const { actions } = await forkComplianceActions(item, tag);
-            if (liveSound.tag() !== tag) return;
+            // The operator corrected or cleared it meanwhile.
+            const drawn = lastAppliedComplianceItem;
+            if (liveSound.tag() !== tag || (drawn !== before && (!drawn || drawn.id === item.id))) return;
             lastAppliedComplianceItem = item;
             graphicsOrders += 1;
             graphicsWanted = true;
@@ -1347,6 +1351,8 @@ async function drawLiveRow(item: PlayoutItem, tag: string | null): Promise<void>
             if (liveSound.tag() !== tag || !now || (now !== item && now.id === item.id)) return;
         }
         await casparPlayoutService.applyComplianceForItem?.(item, tag ?? undefined);
+        // What waited for the first frame before the page was loaded again finds a page now: this comes behind it.
+        if (tag && !isReady && arePagesLoaded() && liveSound.opening() === tag && lastAppliedComplianceItem === item) await drawLiveRow(item, tag);
     } catch (error) {
         // The source is up: the row is on air, and its time runs.
         forkFault(`The rating of the live row ${describeForkItem(item)} could not be drawn: ${String((error as any)?.message || error)}`, 'error');
@@ -1855,9 +1861,13 @@ async function clipEndedUnderLive(): Promise<void> {
     if (live?.by !== 'row' || !live.item || !tag || !arePagesLoaded() || await isLiveSeen(tag).catch(() => true)) return;
     if (liveSound.tag() !== tag) return;
     const drawn = lastAppliedComplianceItem;
+    // The operator clears it at this moment.
+    if (!drawn) return;
     await drawGraphics(idleStationIdItem());
     // Its first frame may have come meanwhile. Also with another take on its way: until that is seen the row is on air.
-    if (liveSound.tag() === tag) await drawLiveRow(drawn?.id === live.item.id ? drawn : live.item, tag);
+    // What the operator corrected or cleared meanwhile stays so.
+    const now = lastAppliedComplianceItem;
+    if (liveSound.tag() === tag && now) await drawLiveRow([now, drawn].find((item) => item.id === live.item!.id) ?? live.item, tag);
 }
 
 /** The source of a live row was refused, and its rating is drawn: the fallback, if that is what is seen, has none. */
@@ -6012,7 +6022,7 @@ export const casparPlayoutService: PlayoutService = {
     /// The logo on layer 30 stays, with its tag, and the page of 32 comes back empty.
     async clearCompliance() {
         if (!isCasparConnected.value) return;
-        const item = itemForGraphics();
+        const item = (liveSound.opening() && liveLayer.last()?.item) || itemForGraphics();
         const logoStays = graphicsMode === 'split' && graphicsWanted;
         if (!logoStays) graphicsWanted = false;
         await clearBadge();

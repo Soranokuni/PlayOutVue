@@ -2102,6 +2102,38 @@ describe('a live row has its rating from the first frame of its source', () => {
                 engine.startMs = 80;
             }
         });
+        it.each(['corrected', 'cleared'])('the clip under it ends, and its rating is %s then: it stays so', async (what) => {
+            for (let gap = 0; gap <= 120; gap += 10) {
+                take('a');
+                await pass(3000);
+                engine.hasFallback = true;
+                engine.liveStartMs = 1e6;
+                take('L');
+                await pass(500);
+                engine.liveStartMs = 40;
+                take('M');
+                await pass(100);
+                engine.liveStartMs = engine.endsAt - Date.now() + 1000;
+                take('L');
+                await pass(engine.endsAt - Date.now() + gap);
+                if (what === 'corrected') void correct(); else void aether.casparPlayoutService.clearCompliance!();
+                await pass(900 - gap);
+                if (what === 'cleared') expect([seen(), badge()], `${gap} ms`).toEqual(['fallback', '']);
+                await pass(4000);
+                expect([seen(), badge()], `${gap} ms`).toEqual(['L', what === 'corrected' ? '12' : '']);
+            }
+        });
+        it('its rating is cleared, and then corrected, before the source opens', async () => {
+            engine.hasSplit = pages !== 'one page';
+            engine.liveStartMs = 2000;
+            take('L');
+            await pass(500);
+            void aether.casparPlayoutService.clearCompliance!();
+            await pass(500);
+            void correct();
+            await pass(8000);
+            expect([seen(), badge()]).toEqual(['L', '12']);
+        });
         it.each([40, 1000])('its page is gone, and the source opens after %i ms', async (ms) => {
             engine.liveStartMs = ms;
             [engine.hasLostPage, engine.page] = [true, ''];
