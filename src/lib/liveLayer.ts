@@ -9,7 +9,7 @@ export const JUST_PLAYED_MS = 100;
  * What is on the live layer. Each change has the number of its turn at the engine. Its answer says
  * what is there from then on, whoever asked, unless a later turn was answered before it.
  */
-export function createLiveLayer<Row>(send: (command: string) => Promise<unknown>, clearCommand: string, isConnected: () => boolean, sound?: Pick<LiveSound, 'isOff' | 'next' | 'follow' | 'reveal' | 'refused' | 'back' | 'seenEmpty'>) {
+export function createLiveLayer<Row>(send: (command: string) => Promise<unknown>, clearCommand: string, isConnected: () => boolean, sound?: Pick<LiveSound, 'isBadgeOff' | 'next' | 'follow' | 'reveal' | 'refused' | 'back' | 'seenEmpty'>) {
     /** By the last answer: it is up, or may be. */
     const source = shallowRef<LiveSource<Row> | null>(null);
     /** Asked for, not answered yet: what was there before is still seen. */
@@ -40,7 +40,10 @@ export function createLiveLayer<Row>(send: (command: string) => Promise<unknown>
         /** The answer to a question. */
         isSeenEmpty: (turn: number) => settle(turn, null, false),
         async clear() {
-            if (sound?.isOff()) await sound.reveal();
+            const before = lastPlay;
+            if (sound?.isBadgeOff()) await sound.reveal();
+            // A newer source was asked for meanwhile, and has cleared the layer itself.
+            if (lastPlay !== before) return;
             const turn = ++turns;
             await send(clearCommand);
             settle(turn, null);

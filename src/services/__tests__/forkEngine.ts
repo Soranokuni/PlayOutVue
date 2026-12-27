@@ -29,6 +29,8 @@ export class ForkEngine {
     private silentSince = 0;
     /** `MIXER 1-10 VOLUME 1` gets no answer, or is refused. */
     refusesSound = () => false;
+    /** How long its yes to the badge takes to come back. */
+    badgeAnswerMs = 0;
     /** From `PLAY 1-20` to the first frame of the source. */
     liveStartMs = 40;
     /** Aether is told what leaves layer 20. */
@@ -320,7 +322,7 @@ export class ForkEngine {
             });
             this.wire = answer.catch(() => {});
             const result = await answer;
-            await sleep(this.random() * this.wayMs);
+            await sleep(this.random() * this.wayMs + (/^(MIXER 1-32|CG 1-32 INVOKE)/.test(args.cmd) ? this.badgeAnswerMs : 0));
             return result;
         }
         switch (cmd) {

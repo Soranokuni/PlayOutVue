@@ -27,7 +27,7 @@ export function createLiveSound(engine: {
     /** Answers how long after it the badge is seen, in milliseconds. */
     showBadge: () => Promise<number>;
     restore: () => Promise<unknown>;
-    isLayerEmpty: () => Promise<boolean>;
+    onLayer: () => Promise<'empty' | 'present' | 'unknown'>;
 }) {
     const started = Date.now().toString(36);
     let sources = 0, turn = 0;
@@ -49,12 +49,18 @@ export function createLiveSound(engine: {
         last = done.catch(() => {});
         return done;
     };
-    const restore = async (mine: number) => {
+    const restore = (mine: number) => {
         isOwed = true;
-        await pay(mine);
+        return pay(mine);
     };
+    let paying: { turn: number; done: Promise<void> } | null = null;
     /** Until it is said yes to, once, however many wait for it. */
-    const pay = async (mine: number) => {
+    const pay = (mine: number) => {
+        if (!isOwed || mine !== turn) return Promise.resolve();
+        if (paying?.turn !== mine) paying = { turn: mine, done: goOnPaying(mine) };
+        return paying.done;
+    };
+    const goOnPaying = async (mine: number) => {
         while (mine === turn && isOwed) {
             try {
                 if (engine.isConnected()) await inOrder(mine, async () => {
@@ -66,45 +72,41 @@ export function createLiveSound(engine: {
             }
             if (isOwed) await wait(AGAIN_MS);
         }
+        if (paying?.turn === mine) paying = null;
     };
     /** A sure end of the source. */
     const back = async () => {
         const mine = ++turn;
         isUp = false;
+        tag = by = null;
         if (!isOff) return;
         await restore(mine);
         if (mine === turn) isOff = isBadgeOff = false;
     };
     const cover = async (mine: number) => {
-        const [source, who] = [tag, by!];
+        const [source, who] = [tag, by];
         isTold = true;
         if (who === 'button') isBadgeOff = true;
-        await inOrder(mine, () => source ? engine.cover(source, who) : engine.hideBadge()).catch((error) => {
+        await inOrder(mine, () => source ? engine.cover(source, who!) : engine.hideBadge()).catch((error) => {
             // The next look asks again.
             if (tag === source) isTold = false;
             console.warn('[CasparCG] The clip under the live source keeps its sound or badge', error);
         });
     };
-    /** A row has a badge of its own, and the way back of the button before it was refused. */
-    const showBadgeOfRow = async (mine: number) => {
-        while (isBadgeOff && mine === turn) {
-            await inOrder(mine, engine.showBadge).then(() => { if (mine === turn) isBadgeOff = false; }, () => wait(AGAIN_MS));
-        }
-    };
-    /** Without a line for the first frame the badge goes by the clock. */
-    const isDue = () => !!tag || (by === 'button' && Date.now() - since >= FIRST_FRAME_MS);
+    /** Without a line for the first frame the badge goes by the clock, if a source is there for sure. */
+    const isDue = (isPresent: boolean) => !!tag || (isPresent && by === 'button' && Date.now() - since >= FIRST_FRAME_MS);
     const watch = async (mine: number, isFirstAtOnce: boolean) => {
         let isBack = false;
         for (let at = 0; mine === turn; at += 1) {
             if (at || !isFirstAtOnce) await wait(engine.isAble() ? LOOK_MS : LOOK_WITHOUT_REPORT_MS);
             if (mine !== turn) return;
             if (!engine.isConnected()) continue;
-            const isEmpty = await engine.isLayerEmpty();
+            const seen = await engine.onLayer();
             if (mine !== turn) return;
-            if (!isEmpty) {
+            if (seen !== 'empty') {
                 isBack = false;
                 if (isOwed) void pay(mine);
-                else if (!isTold && isDue()) void cover(mine);
+                else if (!isTold && isDue(seen === 'present')) void cover(mine);
             } else if (!isUp) return void back();
             else if (!isBack) {
                 // The answer can be wrong, and the first frame still to come: a sure end sends it again.
@@ -120,6 +122,7 @@ export function createLiveSound(engine: {
     };
     return {
         isOff: () => isOff,
+        isBadgeOff: () => isBadgeOff,
         /** The tag of a source that is asked for now. */
         next: () => engine.isAble() ? asked = `live:${started}-${++sources}` : null,
         /** The engine took the source, or may have. Until its first frame the clip is seen and heard. */
@@ -129,8 +132,13 @@ export function createLiveSound(engine: {
             if (!source && who === 'row' && !isBadgeOff) return void (turn += 1);
             isOff = isUp = true;
             const mine = ++turn;
-            void pay(mine).then(() => source && mine === turn ? cover(mine) : null);
-            if (who === 'row') void showBadgeOfRow(mine);
+            // Refused, or not asked yet, on the way back of the button before it: a row has a badge of its own.
+            if (who === 'row' && isBadgeOff) isOwed = true;
+            void pay(mine).then(() => {
+                if (mine !== turn) return;
+                if (who === 'row') isBadgeOff = false;
+                if (source) void cover(mine);
+            });
             void watch(mine, false);
         },
         /** The source goes off with the next command. The badge is there before the picture under it. */

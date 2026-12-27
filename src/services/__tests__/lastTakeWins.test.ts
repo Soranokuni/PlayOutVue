@@ -1733,6 +1733,26 @@ describe('the badge of the clip under the Live button', () => {
             expect(engine.badge).toBe(rating('a'));
             expect(engine.longestBare).toBeLessThanOrEqual(SILENCE_MS + 60);
         });
+        it.each([0, 100, 450])('Return, the source goes by itself, and Live again: that source stays (the badge answers after %i ms)', async (answerMs) => {
+            for (let gap = 0; gap <= 500; gap += 10) {
+                engine.badgeAnswerMs = 0;
+                take('a');
+                await pass(2000);
+                cut();
+                await pass(1000);
+                engine.badgeAnswerMs = answerMs;
+                back();
+                await pass(5);
+                engine.dropLive();
+                await pass(gap);
+                cut();
+                await pass(2000);
+                expect([engine.live, aether.isLiveActive.value, engine.badge], `${gap} ms`).toEqual(['STUDIO', true, '']);
+                back();
+                await pass(2000);
+                expect([engine.live, engine.badge], `${gap} ms`).toEqual(['', rating('a')]);
+            }
+        });
         it('refused: it is asked for until the engine says yes', async () => {
             let isRefused = true;
             engine.refusesSound = () => isRefused;

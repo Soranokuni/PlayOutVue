@@ -889,7 +889,7 @@ const liveSound = createLiveSound({
         return isHiddenByPage ? PAGE_DRAWS_MS : 0;
     },
     restore: () => sendAll(clipBackLines()),
-    isLayerEmpty: async () => await probeLayerOccupancy(CASPAR_LAYERS.live) === 'empty',
+    onLayer: () => probeLayerOccupancy(CASPAR_LAYERS.live),
 });
 const liveLayer = createLiveLayer<PlayoutItem>(
     (command) => sendRawCommand(command), `CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}`, () => isCasparConnected.value, liveSound,

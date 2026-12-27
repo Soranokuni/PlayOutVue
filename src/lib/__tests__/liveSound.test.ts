@@ -4,7 +4,7 @@ import { createLiveSound } from '../liveSound';
 describe('the sound under a live source', () => {
     let sent: string[] = [];
     let answers: Array<() => Promise<void>> = [];
-    let isEmpty = false, isConnected = true, isAble = true;
+    let isEmpty = false, isKnown = true, isConnected = true, isAble = true;
     const say = (what: string) => async () => { sent.push(what); await (answers.shift() ?? (async () => {}))(); };
     const make = () => createLiveSound({
         isAble: () => isAble,
@@ -13,14 +13,14 @@ describe('the sound under a live source', () => {
         hideBadge: say('badge off'),
         showBadge: async () => { await say('badge on')(); return 0; },
         restore: say('on'),
-        isLayerEmpty: async () => isEmpty,
+        onLayer: async () => (!isKnown ? 'unknown' : isEmpty ? 'empty' : 'present'),
     });
     const no = async () => { throw new Error('refused'); };
     const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
     beforeEach(() => {
         vi.useFakeTimers();
         vi.spyOn(console, 'warn').mockImplementation(() => {});
-        [sent, answers, isEmpty, isConnected, isAble] = [[], [], false, true, true];
+        [sent, answers, isEmpty, isKnown, isConnected, isAble] = [[], [], false, true, true, true];
     });
     afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
@@ -181,6 +181,47 @@ describe('the sound under a live source', () => {
         expect(sent).toEqual(['off with 1']);
         await pass(5000);
         expect(sent).toEqual(['off with 1', 'off with 1']);
+    });
+    describe('an engine without reports: a layer that does not answer hides no badge', () => {
+        beforeEach(() => { isAble = false; });
+        it.each(['Aether took it off, and connects again', 'it went by itself'])('%s', async (how) => {
+            const sound = make();
+            sound.follow(sound.next(), 'button');
+            await pass(2000);
+            expect(sent).toEqual(['badge off']);
+            isEmpty = true;
+            if (how.startsWith('Aether')) sound.back();
+            await pass(700);
+            isKnown = false;
+            if (how.startsWith('Aether')) sound.look();
+            await pass(5000);
+            expect(sent.filter((x) => x === 'badge off')).toHaveLength(1);
+            expect(sent).toContain('on');
+        });
+    });
+    it.each([true, false])('the way back of the button is refused, and a live row comes: its badge is seen (with reports: %s)', async (able) => {
+        isAble = able;
+        const sound = make();
+        sound.follow(sound.next(), 'button');
+        await pass(2000);
+        answers = [no, no];
+        void sound.reveal();
+        sound.follow(sound.next(), 'row');
+        await pass(1000);
+        expect([sent.filter((x) => x === 'on').length, sound.isBadgeOff()]).toEqual([3, false]);
+    });
+    it('refused for long under a source: one line at a time asks for it', async () => {
+        const sound = make();
+        sound.follow(sound.next()!, 'row');
+        await pass(1);
+        answers = Array.from({ length: 500 }, () => no);
+        sound.back();
+        isEmpty = false;
+        sound.look();
+        await pass(10_000);
+        const before = sent.length;
+        await pass(10_000);
+        expect(sent.length - before).toBeLessThanOrEqual(41);
     });
     it('an Aether that does not know what is up asks', async () => {
         const sound = make();
