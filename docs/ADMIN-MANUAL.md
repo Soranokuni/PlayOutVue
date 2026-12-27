@@ -217,9 +217,11 @@ AMCP verbs; `KILL`, `RESTART` and similar are blocked.
 | Written into the media root | `__sota_caspar\` (aliases for non-ASCII paths), `.playout_media_index.json`, `playout\emergency.png` |
 | CasparCG config backups | `casparcg.<unixsecs>.config.bak`, `casparcg.config.bak-YYYYMMDD-HHMMSS` |
 
-**Backup**: close Aether and run `scripts\suite-backup.ps1 -Destination <folder>`. It copies the settings, the
+**Backup**: close Aether, open PowerShell with *Run as administrator* as the same Windows user who opens Aether,
+and run `scripts\suite-backup.ps1 -Destination <folder>`. The transcoder's data folder is closed to ordinary
+users, because its `config.toml` holds the token. The script copies the settings, the
 rundowns, the databases, the CasparCG config and the templates, without the API key and the token.
-`suite-restore.ps1` puts them back; with `-Plan` it only shows what it would do. Do not copy
+`suite-restore.ps1` puts them back, also as administrator and as that user; with `-Plan` it only shows what it would do. Do not copy
 `%APPDATA%\com.playout.client\` by hand: the folder of a 3.x version holds the two keys in plain text.
 On another PC, or for another Windows user, type the two keys again.
 

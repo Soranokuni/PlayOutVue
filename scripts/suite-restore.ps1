@@ -72,7 +72,7 @@ if ($do -contains 'caspar') {
     $exeDir = Split-Path -Parent $paths.casparConfig
     if (Get-Process -Name casparcg -ErrorAction SilentlyContinue | Where-Object { -not $_.Path -or (Split-Path -Parent $_.Path) -in $exeDir, $presentEngine }) { throw 'Close CasparCG first.' }
 }
-if ($do -contains 'transcoder') { Assert-TranscoderStopped $paths.transcoderData }
+if ($do -contains 'transcoder') { Assert-TranscoderReadable $paths.transcoderData; Assert-TranscoderStopped $paths.transcoderData }
 
 $suffix = '.before-restore-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
 $undo = New-Object Collections.Stack
