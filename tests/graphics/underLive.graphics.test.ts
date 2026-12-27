@@ -69,8 +69,8 @@ it('only the logo stays, to the pixel, in every ready look and place, and all is
 }, 300_000)
 
 it('the logo stays where it is while rows change under Live, also with the tag on its left', async () => {
-  for (const look of [styling, flipped(styling)]) {
-    await send(look, row('movie'))
+  for (const look of [styling, flipped(styling)]) for (const first of ['movie', 'none']) {
+    await send(look, row(first))
     await at(5)
     await invoke(false)
     const box = await logoBox()
@@ -79,7 +79,7 @@ it('the logo stays where it is while rows change under Live, also with the tag o
       await at(10)
       // Asked again, as after an answer that was lost.
       await invoke(false)
-      expect(await logoBox(), tag).toEqual(box)
+      expect(await logoBox(), `${first}, then ${tag}`).toEqual(box)
     }
     await invoke(true)
     const back = await logoBox()
