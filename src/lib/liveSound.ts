@@ -26,6 +26,8 @@ export function createLiveSound(engine: {
     hideBadge: () => Promise<unknown>;
     /** Answers how long after it the badge is seen, in milliseconds. */
     showBadge: () => Promise<number>;
+    /** The source has gone: what is under it is seen from now on. */
+    isGone: (isStill: () => boolean) => Promise<unknown>;
     restore: () => Promise<unknown>;
     onLayer: () => Promise<'empty' | 'present' | 'unknown'>;
 }) {
@@ -38,6 +40,8 @@ export function createLiveSound(engine: {
     let isUp = false;
     /** It was asked for again, and the engine has not said yes. */
     let isOwed = false;
+    /** How many ways back were asked for. */
+    let debts = 0;
     /** The source that is up, and whether the engine knows what goes with its first frame. */
     let tag: string | null = null, by: 'button' | 'row' | null = null, since = 0, isTold = false;
     /** The last one that was asked for. */
@@ -51,6 +55,7 @@ export function createLiveSound(engine: {
     };
     const restore = (mine: number) => {
         isOwed = true;
+        debts += 1;
         return pay(mine);
     };
     let paying: { turn: number; done: Promise<void> } | null = null;
@@ -64,8 +69,10 @@ export function createLiveSound(engine: {
         while (mine === turn && isOwed) {
             try {
                 if (engine.isConnected()) await inOrder(mine, async () => {
+                    const debt = debts;
                     if (isOwed) await engine.restore();
-                    isOwed = false;
+                    // Its yes says nothing about a source that had its first frame, and went, meanwhile.
+                    if (debt === debts) isOwed = false;
                 });
             } catch (error) {
                 console.warn('[CasparCG] The clip under the live source does not have its sound and badge back yet', error);
@@ -80,7 +87,10 @@ export function createLiveSound(engine: {
         isUp = false;
         tag = by = null;
         if (!isOff) return;
-        await restore(mine);
+        // At once: a source that comes next can hold the engine while it opens.
+        const isBack = restore(mine);
+        void engine.isGone(() => mine === turn).catch(() => {});
+        await isBack;
         if (mine === turn) isOff = isBadgeOff = false;
     };
     const cover = async (mine: number) => {

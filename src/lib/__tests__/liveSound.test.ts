@@ -12,6 +12,7 @@ describe('the sound under a live source', () => {
         cover: (tag) => say(`off with ${tag.split('-')[1]}`)(),
         hideBadge: say('badge off'),
         showBadge: async () => { await say('badge on')(); return 0; },
+        isGone: async () => {},
         restore: say('on'),
         onLayer: async () => (!isKnown ? 'unknown' : isEmpty ? 'empty' : 'present'),
     });
@@ -209,6 +210,22 @@ describe('the sound under a live source', () => {
         sound.follow(sound.next(), 'row');
         await pass(1000);
         expect([sent.filter((x) => x === 'on').length, sound.isBadgeOff()]).toEqual([3, false]);
+    });
+    it('the source goes while an older way back is still being answered: it is asked for again', async () => {
+        const sound = make();
+        const source = sound.next()!;
+        sound.follow(source, 'button');
+        await pass(1);
+        // Not up yet by the look, so it is asked for. Then its first frame comes, and it goes.
+        let answer = () => {};
+        answers = [() => new Promise<void>((done) => { answer = done; })];
+        isEmpty = true;
+        await pass(2000);
+        expect(sent).toEqual(['off with 1', 'on']);
+        sound.left(source);
+        answer();
+        await pass(1);
+        expect([sent, sound.isOff()]).toEqual([['off with 1', 'on', 'on'], false]);
     });
     it('refused for long under a source: one line at a time asks for it', async () => {
         const sound = make();

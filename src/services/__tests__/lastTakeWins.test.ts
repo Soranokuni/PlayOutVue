@@ -1786,6 +1786,171 @@ describe('the badge of the clip under the Live button', () => {
     });
 });
 
+describe('the clip under a live row is seen again: its own rating, not the one of that row', () => {
+    const cut = () => { aether.casparPlayoutService.cutToLive!().catch(() => {}); };
+    const back = () => { aether.casparPlayoutService.returnFromLive!().catch(() => {}); };
+    const seen = () => [engine.live.replace('DECKLINK ', '') || engine.onAir, engine.badge];
+    /** L over a clip, and a take over it of a file that is not there. */
+    const failed = async () => { engine.missingRow = 'd'; take('d'); await pass(2500); };
+    beforeEach(async () => { await onAir('a'); await studio(); take('L'); await pass(1500); });
+
+    it('a take that failed, the Live button, and Return', async () => {
+        await failed();
+        expect(seen()).toEqual(['L', '18']);
+        cut();
+        await pass(1000);
+        back();
+        await pass(1000);
+        expect(seen()).toEqual(['a', '16']);
+    });
+    it('a take that failed, and the source of the button goes away by itself', async () => {
+        await failed();
+        cut();
+        await pass(1000);
+        engine.dropLive();
+        await pass(200);
+        expect(seen()).toEqual(['a', '16']);
+    });
+    it('a take that failed, and the button is refused', async () => {
+        await failed();
+        engine.refusedLive = 'STUDIO';
+        cut();
+        await pass(2000);
+        expect(seen()).toEqual(['a', '16']);
+    });
+    it('the button over the live row, and its source does not open: at once', async () => {
+        engine.liveStartMs = 1e9;
+        cut();
+        await until(() => engine.live !== 'DECKLINK L');
+        await pass(60);
+        expect(engine.badge).toBe('16');
+        back();
+        await pass(2000);
+        expect(seen()).toEqual(['L', '18']);
+    });
+    it.each(['the live row', 'the button over it'])('the source of %s goes away by itself', async (which) => {
+        if (which !== 'the live row') { cut(); await pass(1000); }
+        engine.dropLive();
+        await pass(200);
+        expect(seen()).toEqual(['a', '16']);
+        take('b');
+        await pass(2000);
+        expect(now()).toMatchObject(right('b'));
+    });
+    it('also when the row of that clip was deleted meanwhile', async () => {
+        await edit((rows) => rows.filter((item) => item.id !== 'a'));
+        engine.dropLive();
+        await pass(200);
+        expect(seen()).toEqual(['a', '16']);
+    });
+    describe('after a take that failed over it, the Live button and Return, the rundown goes on from that clip', () => {
+        const wayBack = async () => { await failed(); cut(); await pass(1000); back(); await pass(1500); };
+        /** The rows in the order in which they came on air from here on, and the most that was black. */
+        const played = async (ms: number) => {
+            const rows: string[] = [];
+            let black = 0, most = 0;
+            for (let at = 0; at < ms; at += 20) {
+                const { clip, live } = now(), is = live.replace('DECKLINK ', '') || clip;
+                black = is ? 0 : black + 20;
+                most = Math.max(most, black);
+                if (is && is !== rows.at(-1)) rows.push(is);
+                await pass(20);
+            }
+            return { rows: rows.join(''), most };
+        };
+        it('its queue is behind it, once each', async () => {
+            engine.log = [];
+            await wayBack();
+            expect(now()).toEqual(right('a'));
+            const sent = engine.log.slice(engine.log.lastIndexOf('CLEAR 1-20'));
+            expect(['b', 'c'].map((id) => sent.filter((line) => line.startsWith('QUEUE ') && line.endsWith(` ${id}`)).length)).toEqual([1, 1]);
+        });
+        it('the next ones come in their turn, without a gap', async () => {
+            await wayBack();
+            expect(await played(120_000)).toEqual({ rows: 'abc', most: 0 });
+        });
+        it('a live row right behind it comes too', async () => {
+            await edit((rows) => rows.filter((item) => item.id !== 'b' && item.id !== 'c'));
+            take('a');
+            await pass(1500);
+            const usual = await played(80_000);
+            expect(usual.rows).toBe('aL');
+            take('a');
+            await pass(1500);
+            take('M');
+            await pass(1500);
+            await wayBack();
+            const { rows, most } = await played(80_000);
+            expect(rows).toBe('aL');
+            expect(most).toBeLessThanOrEqual(usual.most + 20);
+        });
+        it('but not when it has ended, or its row was deleted', async () => {
+            await edit((rows) => rows.filter((item) => item.id !== 'a'));
+            await wayBack();
+            expect([now().clip, now().queue, now().row]).toEqual(['a', '', 'd']);
+        });
+        it.each([['b', 0], ['b', 15], ['b', 30], ['STOP', 0], ['STOP', 15], ['STOP', 30]] as const)('nor when %s comes %i ms after Return', async (key, gap) => {
+            await failed();
+            cut();
+            await pass(1000);
+            back();
+            await pass(gap);
+            press(key);
+            await pass(3000);
+            expect(now()).toMatchObject(key === 'STOP' ? { clip: '', live: '', row: null } : right(key));
+        });
+    });
+    it('its badge is back before a live row that comes next holds the engine', async () => {
+        for (const gap of [0, 3, 10, 20, 40, 80, 150, 250, 300]) for (let start = 0; start <= 160; start += 10) {
+            Object.assign(engine, { liveMs: 0, hidesItself: false });
+            take('a');
+            await pass(1000);
+            Object.assign(engine, { liveMs: 280, liveStartMs: start });
+            cut();
+            await pass(gap);
+            engine.longestBare = 0;
+            take('L');
+            await pass(1500);
+            expect(engine.longestBare, `${gap} ms, first frame after ${start} ms`).toBeLessThanOrEqual(60);
+        }
+    });
+    it('and none when nothing is under it', async () => {
+        engine.foreground = null;
+        engine.dropLive();
+        await pass(200);
+        expect(seen()).toEqual(['', 'none']);
+    });
+});
+
+// The order of buttons of the random run 340, at each moment: the take is tried again, or has just failed.
+it('a take that fails over a live row, the Live button and Return: the rating is the one of what is seen, at 1892 moments', async () => {
+    const wrong: string[] = [];
+    for (let toButton = 0; toButton <= 1700; toButton += 20) for (const toReturn of [0, 5, 10, 15, 20, 25, 30, 40, 60, 100, 200]) for (const hasFallback of [true, false]) {
+        const random = seeded(toButton * 977 + toReturn * 31 + 7);
+        engine = new ForkEngine();
+        engine.hasFallback = hasFallback;
+        await connected();
+        await studio();
+        take('a');
+        await pass(1000);
+        take('L');
+        await pass(1000);
+        Object.assign(engine, { random, missingRow: 'd', startMs: 100 });
+        take('d');
+        await pass(toButton);
+        aether.casparPlayoutService.cutToLive!().catch(() => {});
+        await pass(toReturn);
+        if (aether.isLiveActive.value) aether.casparPlayoutService.returnFromLive!().catch(() => {});
+        await pass(8000);
+        const is = engine.live.replace('DECKLINK ', '') || engine.onAir;
+        const rating = is === 'STUDIO' ? '' : ROWS().find((item) => item.id === is)?.complianceRating ?? '';
+        if (engine.badge !== rating) wrong.push(`${toButton} ${toReturn} ${hasFallback}: ${JSON.stringify(now())}`);
+        aether.isCasparConnected.value = false;
+        vi.clearAllTimers();
+    }
+    expect(wrong).toEqual([]);
+}, 120_000);
+
 describe('the sound of the clip under a live source', () => {
     const cut = () => { aether.casparPlayoutService.cutToLive!().catch(() => {}); };
     const back = () => { aether.casparPlayoutService.returnFromLive!().catch(() => {}); };
