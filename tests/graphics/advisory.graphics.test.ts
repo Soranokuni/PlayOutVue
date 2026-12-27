@@ -17,7 +17,7 @@ import { dataFaults, templateFaults } from './mutations.mjs'
  * the frames of a few rows in tests/graphics/out; GRAPHICS_COMBINED=1 tests
  * advisory.html alone, as it draws with a payload without `logo_layer`.
  */
-declare const load: any, compare: any, update: any, seek: any, stop: any, texts: any, standsStill: any
+declare const lines: any, load: any, compare: any, update: any, seek: any, stop: any, texts: any, standsStill: any
 
 const FULL = !!process.env.GRAPHICS_FULL
 const OUT = path.resolve(__dirname, 'out')
@@ -323,6 +323,70 @@ describe('timing and content, without the reference', () => {
     )
     near(warning.from, 1.28)
     near(warning.to, 1.28 + HOLD)
+  })
+
+  describe('a warning with an empty caption', () => {
+    type Words = Record<string, string>
+    const EMPTY = { violence: '', sex: '', drugs: '', language: '' }
+    const words = (texts: Words) => ({ ...styling, descriptorTexts: { ...styling.descriptorTexts, ...texts } })
+    const MOMENTS = [0.2, 1.1, 1.28, 5, 30, 31.1, 31.6, 45, 62, 62.7]
+    /** What is painted over the life of a row, and the texts among it. */
+    const life = async (page: any, r: Row, look: object, root?: string) => {
+      await open(page, root)
+      await page.run((p: any) => (update('candidate', p), null), forLayers(livePayload(r, look)))
+      const at: { all: string[]; texts: string[]; icon: string[]; right: number }[] = []
+      for (const t of MOMENTS) {
+        const all: string[] = await page.run((x: number) => (seek('candidate', x), lines('candidate')), t)
+        // The strokes of the icon, at their height. Without a text beside it the icon is next to the badge.
+        const drawing = (line: string) => line.replace(/^(\w+) \S+ \S+ /, '$1 ').replace(/cut to [\d.]+,/, 'cut to ')
+        at.push({ all, texts: all.filter((l) => l.startsWith('text ')).map((l) => l.split('"')[1]!), icon: all.filter((l) => /^(path|circle|line|rect|polygon|ellipse) /.test(l)).map(drawing).sort(), right: Math.round(Math.max(...all.map((l) => / cut to ([\d.]+),[\d.]+ ([\d.]+)x\S+ r50%/.exec(l)).filter(Boolean).map((m) => Number(m![1]) + Number(m![2])))) })
+      }
+      return at
+    }
+    const CAPTION = /ΠΕΡΙΕΧΕΙ|ΒΙΑΣ|ΣΕΞ|ΟΥΣΙΩΝ|ΦΡΑΣΕΟΛΟΓΙΑ/
+
+    it.each([
+      ['one, empty', 'violence', { violence: '' }],
+      ['one, of spaces alone', 'violence', { violence: '   ' }],
+      ['two, both empty', 'violence sex', EMPTY],
+      ['all, all empty', 'violence sex drugs language', EMPTY],
+    ] as [string, string, Words][])('%s: the icon alone, with the movement and the time of the text', async (_, descriptors, texts) => {
+      for (const badgeOnly of [true, false]) {
+        // Without a text there is no third line to make room for: the icon of two.
+        const like = descriptors.split(' ').slice(0, 2).join(' ')
+        const want = await life(stage.pages[0], row('16', like, { badgeOnly }), styling)
+        const got = await life(stage.pages[0], row('16', descriptors, { badgeOnly }), words(texts))
+        got.forEach((moment, i) => {
+          expect(moment.icon, `${MOMENTS[i]} s`).toEqual(want[i]!.icon)
+          expect(moment.texts, `${MOMENTS[i]} s`).toEqual(want[i]!.texts.filter((text) => !CAPTION.test(text)))
+        })
+        expect(want.some((moment) => moment.texts.some((text) => CAPTION.test(text)))).toBe(true)
+        // As in the approved picture: its edge is where that of the text was, 1784 of 1920.
+        const shown = got.filter((moment) => moment.icon.length && moment.right > 0).map((moment) => moment.right)
+        expect(shown.length).toBeGreaterThan(0)
+        shown.forEach((right) => expect(Math.abs(right - 1784)).toBeLessThanOrEqual(1))
+      }
+    })
+
+    it('one empty among others: the icon of the group, and the text of the others', async () => {
+      const page = stage.pages[1]
+      const three = await life(page, row('16', 'violence sex language', { badgeOnly: true }), words({ sex: '' }))
+      const two = await life(page, row('16', 'violence language', { badgeOnly: true }), styling)
+      expect(three).toEqual(two)
+      const [one, alone] = [
+        await life(page, row('16', 'violence sex', { badgeOnly: true }), words({ sex: '' })),
+        await life(page, row('16', 'violence', { badgeOnly: true }), styling),
+      ]
+      expect(one.map((m) => m.texts)).toEqual(alone.map((m) => m.texts))
+      expect(one.map((m) => m.icon)).toEqual(two.map((m) => m.icon))
+      expect(one.some((m, i) => m.icon.join() !== alone[i]!.icon.join())).toBe(true)
+    })
+
+    it('a preset that never had captions keeps those of the page', async () => {
+      const { descriptorTexts, ...old } = styling
+      expect(descriptorTexts).toBeTruthy()
+      expect(await life(stage.pages[2], row('16', 'violence', { badgeOnly: true }), old)).toEqual(await life(stage.pages[2], row('16', 'violence', { badgeOnly: true }), styling))
+    })
   })
 
   it('keeps the badge, ΤΠ and the tag for the whole programme', async () => {

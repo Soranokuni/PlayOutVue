@@ -6322,18 +6322,20 @@
       
       const parsedWarnings = rawWarnings
         .map(normalizeWarning)
-        .filter((w, idx, self) => w && self.indexOf(w) === idx && dTexts[w] !== '');
+        .filter((w, idx, self) => w && self.indexOf(w) === idx);
+      // A warning with an empty caption shows its icon alone. In a group the others keep their text.
+      const captioned = parsedWarnings.filter(w => dTexts[w] !== '');
 
       const warningSlots = [];
       const warningWidths = [];
       const warningHeights = [];
 
-      if (parsedWarnings.length > 1) {
+      if (captioned.length > 1) {
         const wSlotCombo = document.createElement('div');
         wSlotCombo.className = 'slot-content';
         wSlotCombo.id = 'slot-warning-combo';
         
-        const comboLines = formatComboLines(parsedWarnings);
+        const comboLines = formatComboLines(captioned);
         wSlotCombo.innerHTML = `
           <div class="warning-icon-wrapper">${WARNING_GLYPHS.combo}</div>
           <div class="warning-text-group combo-group ${comboLines.is3Lines ? 'has-3-lines' : ''}">
@@ -6360,8 +6362,8 @@
         warningSlots.push(wSlotCombo);
         warningWidths.push(w);
         warningHeights.push(comboLines.is3Lines ? 56 : 44);
-      } else if (parsedWarnings.length === 1) {
-        const cat = parsedWarnings[0];
+      } else if (parsedWarnings.length > 0) {
+        const cat = captioned[0] ?? parsedWarnings[0];
         const wSlot = document.createElement('div');
         wSlot.className = 'slot-content';
         wSlot.id = `slot-warning-${cat}`;
@@ -6385,12 +6387,13 @@
         }
 
         wSlot.innerHTML = `
-          <div class="warning-icon-wrapper">${warningGlyphMarkup(cat)}</div>
+          <div class="warning-icon-wrapper">${parsedWarnings.length > 1 ? WARNING_GLYPHS.combo : warningGlyphMarkup(cat)}</div>
           <div class="warning-text-group ${is3L ? 'has-3-lines' : ''}">
             <span class="warning-lead">${escapeHtml(dTexts.lead)}</span>
             ${bodyHtml}
           </div>
         `;
+        if (!captioned.length) wSlot.querySelector('.warning-text-group').style.display = 'none';
         textSlotMask.appendChild(wSlot);
 
         wSlot.style.visibility = 'hidden';
