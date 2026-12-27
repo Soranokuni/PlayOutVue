@@ -57,6 +57,10 @@ export class ForkEngine {
     hidesTag = false;
     /** The page of the logo does not take the order about its show tag. */
     refusesTag = false;
+    /** How long the engine holds that order, and all that comes behind it. */
+    tagHoldMs = 0;
+    /** The next update of that page does not find it. */
+    losesLogoPage = false;
     private get isBadgeSeen() { return !!this.opacity && !this.hidesItself; }
     log: string[] = [];
     hasFallback = false;
@@ -296,6 +300,10 @@ export class ForkEngine {
                 return null;
             case 'caspar_cg_add':
             case 'caspar_cg_update':
+                if (cmd === 'caspar_cg_update' && args.layer === 30 && this.losesLogoPage) {
+                    this.losesLogoPage = false;
+                    throw new Error('Error (code 404)');
+                }
                 if (args.layer === 32 && !args.data.logo_only) this.page = args.data.rating;
                 if (args.layer === 30) this.hasLogoPage = true;
                 return null;
@@ -342,7 +350,7 @@ export class ForkEngine {
         if (/^caspar_(fork_|cg_|clear_layer|send_command|engine_detect)/.test(cmd)) {
             const there = this.random() * this.wayMs;
             const answer = this.wire.then(async () => {
-                await sleep(there + (String(args.cmd).startsWith('PLAY 1-20') ? this.liveMs : 0));
+                await sleep(there + (String(args.cmd).startsWith('PLAY 1-20') ? this.liveMs : 0) + (String(args.cmd).startsWith('CG 1-30 INVOKE') ? this.tagHoldMs : 0));
                 if (this.isDown) throw new Error('connection refused');
                 return this.command(cmd, args);
             });

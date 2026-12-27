@@ -871,26 +871,38 @@ function badgeUnderLive(isSeen: boolean): string[] {
 }
 const clipBackLines = () => [...(isForkMode() ? [`${SOUND_OF_CLIP} 1`] : []), ...badgeUnderLive(true)];
 const asAction = (cmd: string): OnairAction => ({ kind: 'command', cmd });
-let tagOrders = 0;
-/** The last of them, for a page that Aether has not found yet: it has just opened, or connected again. */
-let tagOwed: (() => void) | null = null;
+/** What was last asked for the show tag, and whether the page of the logo took it. */
+let tagWanted: { isSeen: boolean; source: string | null; isDone: boolean } = { isSeen: true, source: null, isDone: true };
 /**
  * The show tag goes and comes back with the badge. With a page of its own the logo stays on air, so
  * the page hides the tag itself. No law asks for the tag: nothing waits for this, and nothing fails with it.
  */
 function tagUnderLive(isSeen: boolean, source: string | null = null): void {
-    const order = ++tagOrders;
-    tagOwed = logoPage.loaded ? null : () => tagUnderLive(isSeen, source);
+    tagWanted = { isSeen, source, isDone: false };
+    void sendTag();
+}
+/** Its answer says nothing about the connection: that belongs to the handshake, which finds the page again. */
+async function sendTag(): Promise<void> {
+    const order = tagWanted;
+    const { isSeen, source } = order;
     const rule = `CG ${PROGRAM_CHANNEL}-${logoPage.layer} INVOKE 1 "${underLiveRule(isSeen)}"`;
-    void (async () => {
-        for (let tries = 0; tries < 10 && order === tagOrders && logoPage.loaded; tries++) {
+    order.isDone = false;
+    for (let tries = 0; tries < 10 && order === tagWanted && !order.isDone && logoPage.loaded;) {
+        if (isCasparConnected.value) {
+            tries += 1;
             try {
-                return void await (source ? attachForkOnair(source, [asAction(rule)], CASPAR_LAYERS.live) : sendRawCommand(rule));
-            } catch {
-                await wait(1000);
-            }
+                await (source ? attachForkOnair(source, [asAction(rule)], CASPAR_LAYERS.live) : sendRawCommandCore(rule));
+                order.isDone = true;
+                return;
+            } catch { /* Asked again. */ }
         }
-    })();
+        await wait(1000);
+    }
+}
+/** A page that was just loaded shows the tag. */
+function logoPageIsNew(): void {
+    logoPage.loaded = true;
+    if (!tagWanted.isSeen) void sendTag();
 }
 /** All of them at once: a source that is asked for next holds the engine while it opens. */
 async function sendAll(commands: string[]): Promise<void> {
@@ -912,9 +924,8 @@ const liveSound = createLiveSound({
         return sendAll(badgeUnderLive(false));
     },
     async showBadge() {
-        const isShown = sendAll(badgeUnderLive(true));
-        tagUnderLive(true);
-        await isShown;
+        // Without the tag: an engine that is slow to answer would hold the way back.
+        await sendAll(badgeUnderLive(true));
         // The page draws it a little later, not on the frame of the command.
         return isHiddenByPage ? PAGE_DRAWS_MS : 0;
     },
@@ -1866,7 +1877,7 @@ function onForkOnAir(event: EngineEvent) {
     if (item) lastAppliedComplianceItem = item;
     graphicsWanted = true;
     if (record?.addsTemplate) badgePage.loaded = true;
-    if (record?.addsLogo) logoPage.loaded = true;
+    if (record?.addsLogo) logoPageIsNew();
     if (record?.clearsLogo) forgetPage(logoPage);
 
     isCasparPlaying.value = true;
@@ -3750,7 +3761,9 @@ async function drawPage(draw: PageDraw, isWanted: () => boolean): Promise<void> 
         play: true,
         data: draw.data
     }).then(() => {
-        if (page.cleared === cleared) page.loaded = true;
+        if (page.cleared !== cleared) return;
+        if (page === logoPage) logoPageIsNew();
+        else page.loaded = true;
     }).catch((e: any) => {
         console.warn(`[CasparCG] Failed to add CG on layer ${draw.layer}`, e);
     });
@@ -3913,7 +3926,7 @@ function convertToSplit(): void {
         try {
             await invoke('caspar_cg_add', { channel: PROGRAM_CHANNEL, layer: logo!.layer, template: logo!.template, play: true, data: logo!.data });
             // Two pages draw it now: a row that comes up meanwhile clears layer 30.
-            logoPage.loaded = true;
+            logoPageIsNew();
             for (let waited = 0; waited < CONVERSION_OVERLAP_MS && !isStale(); waited += 50) await wait(50);
         } catch (error) {
             console.warn('[CasparCG] The page of the logo could not be loaded', error);
@@ -4107,7 +4120,8 @@ async function reconcileGraphicsLayers(freshEngine: boolean): Promise<{ isBadgeU
     logoPage.loaded = found.logoLoaded;
     hadLogoPage = false;
     setGraphicsMode(found.mode, 'its page runs in the engine');
-    if (logoPage.loaded) tagOwed?.();
+    // It was not known until now, or the order was lost with the connection.
+    if (logoPage.loaded && !(tagWanted.isSeen && tagWanted.isDone)) void sendTag();
     if (badge.occupancy === 'present' || found.logoLoaded) graphicsWanted = true;
     const isIdle = await isEngineIdle();
     // Both pages run, and the one on 32 may be of 3.x: it draws the logo whatever it is

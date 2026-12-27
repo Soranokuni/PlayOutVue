@@ -1725,6 +1725,45 @@ describe('the badge of the clip under the Live button', () => {
             await pass(1500);
             expect([engine.live, isTagOff()]).toEqual(['', false]);
         });
+        it.each([0, 300, 2000])('an engine that holds the order for the show tag %i ms does not hold the way back', async (ms) => {
+            cut();
+            await pass(1000);
+            engine.tagHoldMs = ms;
+            back();
+            await pass(250);
+            expect(engine.live).toBe('');
+            await pass(2 * ms + 1000);
+            expect(isTagOff()).toBe(false);
+        });
+        it.each([
+            ['the templates are loaded again', () => aether.casparPlayoutService.reloadComplianceTemplate!()],
+            ['the page of the logo was lost, and is loaded again', () => {
+                engine.losesLogoPage = true;
+                return aether.casparPlayoutService.applyComplianceForItem!(ROWS().find((item) => item.id === 'a') as any);
+            }],
+        ])('%s under it: still without the show tag, which is back with the badge', async (_, load) => {
+            cut();
+            await pass(1000);
+            void load();
+            await pass(2500);
+            // One page keeps the badge and the tag then, until the way back: as before.
+            if (mode === 'a page for each') expect([engine.live, engine.hasLogoPage, isTagOff(), isBadgeOff()]).toEqual(['STUDIO', true, true, true]);
+            back();
+            await pass(1500);
+            expect([engine.live, isTagOff(), isBadgeOff()]).toEqual(['', false, false]);
+        });
+        it.each([300, 1500, 2500, 4500, 8000])('no answers for %i ms from the way back on: Aether finds the engine again, with its row', async (ms) => {
+            cut();
+            await pass(1000);
+            engine.isDown = true;
+            back();
+            await pass(ms);
+            engine.isDown = false;
+            await pass(40_000);
+            expect([aether.isCasparConnected.value, aether.isCasparPlaying.value, engine.onAir]).toEqual([true, true, 'a']);
+            expect(aether.engineRecovery.value.phase).not.toBe('outage');
+            expect(isTagOff()).toBe(isBadgeOff());
+        });
         it('a live row over the button has its show tag', async () => {
             cut();
             await pass(1000);
