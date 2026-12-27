@@ -18,7 +18,7 @@ pub const SCHEMA_VERSION: i64 = STEPS.len() as i64;
 const DB_FILE: &str = "bank.db";
 /// Next to the database while it is being moved aside, so that a move that was cut short is finished.
 const MOVING_FILE: &str = "bank.db.moving";
-const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The same list is in the CHECK of `SCHEMA`; a test compares them.
 pub const KINDS: [&str; 11] = [

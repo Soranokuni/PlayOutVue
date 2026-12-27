@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { moveFocus } from '../../lib/moveFocus';
 import { ask } from '@tauri-apps/plugin-dialog';
 import AppIcon from './AppIcon.vue';
 import { classifyActiveScope, useOpenDialog } from '../../composables/useOperatorShortcuts';
@@ -137,7 +138,8 @@ const onKeyDown = (event: KeyboardEvent) => {
 const captureFocus = async () => {
   previouslyFocused = document.activeElement as HTMLElement | null;
   await nextTick();
-  initialFocusTarget()?.focus();
+  // Enter on what opened a question, still held down, does not answer it.
+  moveFocus(initialFocusTarget());
 };
 
 const restoreFocus = () => {

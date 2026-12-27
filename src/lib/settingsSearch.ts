@@ -65,6 +65,7 @@ export const SETTINGS_INDEX: SettingsIndexEntry[] = [
 
   { section: 'graphics', title: 'CG Studio', terms: ['open cg studio', 'deploy templates', 'templates folder', 'advisory graphics'] },
   { section: 'graphics', title: 'Station logo', terms: ['station id bug', 'logo', 'keep on air'] },
+  { section: 'graphics', title: 'Brand Kit', terms: ['λογότυπα', 'χρώματα', 'γραμματοσειρές', 'θέσεις ασφαλείας', 'εισαγωγή', 'εξαγωγή', 'logos', 'colours', 'colors', 'fonts', 'safe area', 'safe positions', 'import', 'export', 'versions'] },
   { section: 'graphics', title: 'Template identifiers', terms: ['advisory template', 'layer 32', 'crawl template', 'layer 33', 'ticker'] },
 
   { section: 'qc', title: 'Warning sensitivity', terms: ['qc', 'compliance', 'strict', 'lenient', 'production', 'warnings'] },
