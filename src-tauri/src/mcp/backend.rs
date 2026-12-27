@@ -4,8 +4,10 @@ use futures_util::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::time::Duration;
 use tauri::{AppHandle, Manager, Runtime};
 
+use super::requests::{Subject, Wish, LONGEST, MAX_MESSAGE_CHARS, SHORTEST, WAITS};
 use super::tools::{Answer, Backend, Caller, ToolInfo};
 use super::{preview, window};
 use crate::graphics;
@@ -45,6 +47,21 @@ struct Restore {
     /// The one that the client has read.
     version: i64,
     restore: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ask {
+    id: String,
+    #[serde(default)]
+    message: String,
+    seconds: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct About {
+    request_id: String,
 }
 
 #[derive(Deserialize)]
@@ -135,8 +152,36 @@ impl<R: Runtime> Aether<R> {
                     "height": picture.asset.height, "hasTransparency": picture.asset.has_alpha, "warnings": picture.warnings,
                 }))
             }
+            "request_air" => {
+                let Ask { id, message, seconds } = read(arguments)?;
+                let content = graphics::run(app, move |bank| bank.get(&id, None)).await?;
+                // The same reasons for which a take would fail, told before the operator is asked.
+                graphics::air::page_data(app, content.graphic.id.clone(), None).await?;
+                self.ask(caller, &message, seconds, Wish::Take, Subject::of(&content))
+            }
+            "request_off_air" => {
+                let Ask { id, message, seconds } = read(arguments)?;
+                let up = graphics::air::air(app).on_air().into_iter().find(|up| up.id == id).ok_or("This graphic is not on air.")?;
+                let version = up.version;
+                let content = graphics::run(app, move |bank| bank.get(&id, Some(version))).await?;
+                self.ask(caller, &message, seconds, Wish::Down, Subject::on_air(&content, up))
+            }
+            "get_request" => {
+                let About { request_id } = read(arguments)?;
+                app.state::<super::McpState>().requests.look(&request_id)
+            }
             name => Err(format!("{name} is not there.")),
         }
+    }
+
+    /// The card opens whole or not at all: nothing waits between the look at the key and the card.
+    fn ask(&self, caller: &Caller, message: &str, seconds: Option<u64>, wish: Wish, subject: Subject) -> Result<Value, String> {
+        if caller.ended.is_cancelled() {
+            return Err("Nobody was asked: the key was revoked, or the client left.".into());
+        }
+        let waits = seconds.map_or(WAITS, |seconds| Duration::from_secs(seconds.clamp(SHORTEST, LONGEST)));
+        let message: String = graphics::one_line(message).chars().take(MAX_MESSAGE_CHARS).collect();
+        self.0.state::<super::McpState>().requests.ask(&self.0, &caller.client, &message, wish, subject, waits)
     }
 
     async fn saved(

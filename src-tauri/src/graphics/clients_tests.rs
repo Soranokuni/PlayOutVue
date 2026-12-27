@@ -52,6 +52,9 @@ fn a_name_is_given_only_to_what_was_read() {
     for read in [json!({ "name": "b" }), json!({ "name": "b", "updatedAt": made.updated_at }), json!({ "folder": "b", "title": "c" })] {
         assert!(bank.change_for_client(change(&made, read.clone()), YES).is_err(), "{read}");
     }
+    // Between the look and the write.
+    let next = super::super::tests::title(Some(&made.id), "b");
+    assert!(bank.save_over(&made, 1, &next, YES).is_err());
     let next = bank.change_for_client(change(&now, json!({ "name": "b", "updatedAt": now.updated_at })), YES).unwrap();
     assert_eq!((next.name.as_str(), next.current_version), ("b", 1));
 }

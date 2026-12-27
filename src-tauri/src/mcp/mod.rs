@@ -6,8 +6,10 @@
 //! itself or to the settings.
 
 mod backend;
+pub mod desk;
 mod door;
 mod preview;
+mod requests;
 mod server;
 #[cfg(test)]
 mod server_tests;
@@ -40,6 +42,7 @@ pub struct McpState {
     /// Why it does not listen although it is on.
     problem: Mutex<Option<String>>,
     questions: window::Questions,
+    requests: requests::Requests,
 }
 
 impl Default for McpState {
@@ -50,6 +53,7 @@ impl Default for McpState {
             running: tokio::sync::Mutex::default(),
             problem: Mutex::default(),
             questions: window::Questions::default(),
+            requests: requests::Requests::default(),
         }
     }
 }
@@ -68,6 +72,7 @@ pub async fn follow_settings<R: Runtime>(app: &AppHandle<R>) {
     }
     if let Some(server) = running.take() {
         let _ = tauri::async_runtime::spawn_blocking(|| server.stop()).await;
+        state.requests.drop_all(app);
         log::info!("[MCP] Off.");
         return;
     }
@@ -129,11 +134,15 @@ pub async fn mcp_retry<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
 
 /// The token is told here and never again. The old one stops working at once.
 #[tauri::command(async)]
-pub fn mcp_new_token(state: State<'_, McpState>, may_prepare: bool) -> Result<String, String> {
-    state.door.new_token(if may_prepare { Permission::Prepare } else { Permission::Read })
+pub fn mcp_new_token<R: Runtime>(app: AppHandle<R>, state: State<'_, McpState>, may_prepare: bool) -> Result<String, String> {
+    let token = state.door.new_token(if may_prepare { Permission::Prepare } else { Permission::Read });
+    state.requests.drop_all(&app);
+    token
 }
 
 #[tauri::command(async)]
-pub fn mcp_revoke(state: State<'_, McpState>) -> Result<(), String> {
-    state.door.revoke()
+pub fn mcp_revoke<R: Runtime>(app: AppHandle<R>, state: State<'_, McpState>) -> Result<(), String> {
+    let revoked = state.door.revoke();
+    state.requests.drop_all(&app);
+    revoked
 }

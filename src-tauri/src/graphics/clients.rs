@@ -118,12 +118,12 @@ fn check_change(graphic: &Graphic) -> Result<()> {
 
 /// Signs that are not seen but turn the letters around them, or hide between them: the operator
 /// would approve something else than what is read on air.
-fn is_hidden(c: char) -> bool {
+pub(crate) fn is_hidden(c: char) -> bool {
     matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
 }
 
 /// As the page shows it: on one line.
-fn one_line(text: &str) -> String {
+pub fn one_line(text: &str) -> String {
     text.replace(is_hidden, "").replace(char::is_control, " ").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -227,7 +227,7 @@ impl Bank {
     }
 
     /// Only if the graphic is still what `read` says, at the version that the program knows.
-    fn save_over(&self, read: &Graphic, version: i64, next: &SaveGraphic, still_wanted: StillWanted<'_>) -> Result<Graphic> {
+    pub(super) fn save_over(&self, read: &Graphic, version: i64, next: &SaveGraphic, still_wanted: StillWanted<'_>) -> Result<Graphic> {
         self.save_if(next, BY, |now| {
             if let Some(now) = now {
                 check_change(now)?;

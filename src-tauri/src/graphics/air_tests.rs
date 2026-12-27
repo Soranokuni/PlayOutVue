@@ -1,6 +1,6 @@
 //! The graphics of the bar against an engine that keeps what is on its layers.
 
-use super::air::{Air, AirGraphic, Shown, Station};
+use super::air::{Air, AirGraphic, By, Shown, Station};
 use super::bank::{Bank, GraphicContent, OnAirEntry, SaveGraphic};
 use super::tests::Home;
 use crate::amcp::{AmcpResponse, AmcpStatus};
@@ -1374,9 +1374,10 @@ async fn one_that_is_too_old_does_not_take_the_place_of_the_other() {
     let fake = Fake::new();
     let now = fake.now();
     let shown = |layer: u16, title: &str, since: i64, seen_at: i64| Shown {
-        graphic: AirGraphic { layer, id: title.into(), version: 1, kind: "x".into(), name: title.into(), title: title.into(), since, requested_by: String::new() },
+        graphic: AirGraphic { layer, id: title.into(), version: 1, kind: "x".into(), name: title.into(), title: title.into(), since, requested_by: String::new(), approved_by: None },
         data: json!({ "title": title }),
         seen_at,
+        until: None,
     };
     for (old, young) in [(36, 37), (37, 36)] {
         fake.restart();
@@ -1585,4 +1586,41 @@ async fn the_last_of_two_takes_with_a_lost_reply_wins() {
     air.reconcile(&fake).await;
     tokio::time::sleep(LEFT).await;
     assert_eq!((fake.picture(), titles(&air)), (one(36, "a"), one(36, "a")));
+}
+
+/// The yes of the operator to a program has an end. With the reply lost, the graphic comes on air
+/// before it or not at all, also when Aether starts again in between.
+#[tokio::test]
+async fn a_take_with_an_end_does_not_come_on_air_after_it() {
+    for case in 0..16 {
+        let [is_late, starts_again, did_run] = [1, 2, 4].map(|bit| case & bit != 0);
+        let next = if case & 8 == 0 { "next_up" } else { "breaking" };
+        let case = format!("late {is_late}, starts again {starts_again}, ran {did_run}, {next}");
+        let (fake, mut air) = (Fake::new(), Air::default());
+        take(&air, &fake, &fake.save("lower_third", "a")).await.unwrap();
+        let b = fake.save(next, "b");
+        fake.state().lose = Some(("ADD", did_run));
+        let by = By { requested: "claude", approved: Some("operator"), until: Some(fake.now() + 30 * SECOND) };
+        air.take_if(&fake, b, None, by, |_| Ok(())).await.unwrap_err();
+        if is_late {
+            fake.pass(31 * SECOND);
+        }
+        if starts_again {
+            air = relaunched(&fake);
+        }
+        air.reconcile(&fake).await;
+        tokio::time::sleep(LEFT).await;
+        let has = |title: &str| fake.picture().iter().any(|(_, shown)| shown == title);
+        assert_eq!(has("b"), !is_late, "{case}");
+        assert_eq!(titles(&air).iter().any(|(_, title)| title == "b"), !is_late, "{case}");
+        // The one beside it has a layer of its own, and it is known.
+        assert_eq!(has("a"), is_late && next == "breaking", "{case}");
+        // Once it is there it stays, and comes back with the engine like any other.
+        if !is_late {
+            fake.pass(MINUTE);
+            fake.restart();
+            air.reconcile(&fake).await;
+            assert!(has("b"), "{case}");
+        }
+    }
 }

@@ -609,6 +609,19 @@ impl Bank {
         })
     }
 
+    /// Only programs ever saved it, it was never on air, and the operator has not made it theirs.
+    pub fn is_only_a_proposal(&self, id: &str) -> Result<bool> {
+        self.with(|conn| {
+            Ok(conn.query_row(
+                "SELECT count(*) FROM graphic g WHERE id = ?1 AND deleted_at IS NULL AND locked = 0 AND favorite IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM graphic_version v WHERE v.graphic_id = g.id AND v.created_by <> 'mcp')
+                 AND NOT EXISTS (SELECT 1 FROM onair_log l WHERE l.graphic_id = g.id)",
+                [id],
+                |r| r.get::<_, i64>(0),
+            )? > 0)
+        })
+    }
+
     pub fn undelete(&self, id: &str) -> Result<Graphic> {
         self.with(|conn| {
             let tx = write(conn)?;
