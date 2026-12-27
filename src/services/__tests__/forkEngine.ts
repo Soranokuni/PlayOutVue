@@ -59,6 +59,8 @@ export class ForkEngine {
     get badge() { return this.isBadgeSeen ? this.page : ''; }
     /** One page draws the logo too: it hides the badge itself, until it is loaded again. */
     hidesItself = false;
+    /** The files of the logo and the badges cannot be read. */
+    failsSvg = false;
     /** The templates can draw the logo on a page of its own. */
     hasSplit = true;
     /** The logo has a page of its own, on 30. */
@@ -393,6 +395,7 @@ export class ForkEngine {
                 return String(args.path).replace('D:/media/', '');
             case 'read_svg_file':
                 await sleep(this.svgReadMs);
+                if (this.failsSvg) throw new Error('no file');
                 return '<svg></svg>';
             case 'compute_frame_trim':
                 return { in_frame: 0, out_frame: 1500, duration_frames: 1500, fps_rational: '25/1' };

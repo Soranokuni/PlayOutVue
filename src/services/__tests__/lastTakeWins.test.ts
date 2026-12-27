@@ -2123,6 +2123,89 @@ describe('a live row has its rating from the first frame of its source', () => {
                 expect([seen(), badge()], `${gap} ms`).toEqual(['L', what === 'corrected' ? '12' : '']);
             }
         });
+        describe('while a logo is still being read', () => {
+            let logos = 0;
+            /** The next reads take so long, and nothing read before will do. */
+            const slow = async (ms: number) => {
+                engine.svgReadMs = ms;
+                const { useSettingsStore } = await import('../../stores/settings');
+                const settings = useSettingsStore();
+                settings.updateSettings({ cgAdvisoryConfig: { ...settings.cgAdvisoryConfig, customLogoSvgPath: `asked-${logos += 1}.svg` } } as any);
+            };
+            const clear = () => { void aether.casparPlayoutService.clearCompliance!(); };
+            describe.each([['read', false], ['cannot be read', true]])('%s', (_, fails) => {
+                beforeEach(() => { engine.failsSvg = fails as boolean; engine.liveStartMs = 5000; });
+                it.each([0, 20, 40, 100, 200, 290, 310, 600, 1100, 2100])('corrected, or cleared, %i ms after the engine took the source', async (at) => {
+                    for (const [act, want] of [[correct, '12'], [clear, '']] as const) {
+                        await slow(1000);
+                        take('L');
+                        await until(() => engine.live === 'DECKLINK L');
+                        // Its answer comes back.
+                        await pass(12 + at);
+                        void act();
+                        await pass(12_000);
+                        expect([seen(), badge()], want || 'cleared').toEqual(['L', want]);
+                        engine.svgReadMs = 0;
+                        take('a');
+                        await pass(3000);
+                    }
+                });
+                it.each([[1500, 20], [20, 1500], [1500, 400], [250, 40]])('the first read takes %i ms, and that of the operator %i ms', async (first, second) => {
+                    for (const [act, want] of [[correct, '12'], [clear, '']] as const) for (const at of [30, 120, 280]) {
+                        await slow(first);
+                        take('L');
+                        await until(() => engine.live === 'DECKLINK L');
+                        await pass(12 + at);
+                        await slow(second);
+                        void act();
+                        await pass(12_000);
+                        expect([seen(), badge()], `${want || 'cleared'} after ${at} ms`).toEqual(['L', want]);
+                        engine.svgReadMs = 0;
+                        take('a');
+                        await pass(3000);
+                    }
+                });
+                it.each([40, 100, 200])('twice, %i ms apart: the last one counts', async (gap) => {
+                    const as = (complianceRating: string) => void aether.casparPlayoutService.applyComplianceForItem!({ ...ROWS().find(({ id }) => id === 'L')!, complianceRating } as any);
+                    for (const [one, two, want] of [[() => as('12'), () => as('8'), '8'], [clear, () => as('12'), '12'], [() => as('12'), clear, '']] as const) {
+                        await slow(1000);
+                        take('L');
+                        await until(() => engine.live === 'DECKLINK L');
+                        await pass(40);
+                        one();
+                        await pass(gap);
+                        two();
+                        await pass(12_000);
+                        expect([seen(), badge()], want || 'cleared').toEqual(['L', want]);
+                        engine.svgReadMs = 0;
+                        take('a');
+                        await pass(3000);
+                    }
+                });
+                it.each([-200, -60, -20, 0, 20, 40, 60, 100, 200])('the clip under it ends, and it is corrected or cleared %i ms after that', async (at) => {
+                    for (const [act, want] of [[correct, '12'], [clear, '']] as const) {
+                        take('a');
+                        await pass(3000);
+                        engine.hasFallback = true;
+                        engine.liveStartMs = engine.endsAt - Date.now() + 5000;
+                        take('L');
+                        await pass(engine.endsAt - Date.now() - 250);
+                        await slow(1000);
+                        await pass(250 + at);
+                        void act();
+                        await pass(9000);
+                        expect([seen(), badge()], want || 'cleared').toEqual(['L', want]);
+                        engine.svgReadMs = 0;
+                    }
+                });
+                it('nobody touches it: it has its rating', async () => {
+                    await slow(1000);
+                    take('L');
+                    await pass(5200);
+                    expect([seen(), badge()]).toEqual(['L', '18']);
+                });
+            });
+        });
         it('its rating is cleared, and then corrected, before the source opens', async () => {
             engine.hasSplit = pages !== 'one page';
             engine.liveStartMs = 2000;
