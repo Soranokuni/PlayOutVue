@@ -1291,7 +1291,11 @@ async function goOnFromClipUnderLive(isWanted: () => boolean): Promise<void> {
     const info = await invoke<ForkQueueInfo | null>('caspar_fork_probe', { channel: PROGRAM_CHANNEL, layer: CASPAR_LAYERS.video }).catch(() => null);
     const tag = info?.foreground?.tag;
     if (!tag || token !== playToken || !isWanted() || liveLayer.last() || lastClip?.tag !== tag || lastClip.ended) return;
-    if (tagBase(tag) !== currentKey && queueContainsKey(queuedItems, tagBase(tag))) await adoptForkOnAir();
+    if (tagBase(tag) === currentKey || !queueContainsKey(queuedItems, tagBase(tag))) return;
+    await adoptForkOnAir();
+    // It ended meanwhile, with nothing behind it.
+    const { tag: now, ended } = lastClip;
+    if (ended && now === tag && token === playToken && isWanted()) await goOnAfter(ended);
 }
 /** Asks the engine, unless it is known that nothing is there. */
 async function isLiveUp(): Promise<boolean> {
@@ -3329,6 +3333,7 @@ async function adoptForkOnAir(): Promise<boolean> {
         durationMs,
         trimInMs,
         rowId,
+        item,
         tag,
         fingerprint: forkFingerprint(item),
         addsTemplate: false,
@@ -5732,10 +5737,12 @@ export const casparPlayoutService: PlayoutService = {
 
     async returnFromLive() {
         const order = ++liveOrders;
+        const before = liveLayer.lastAsked();
         if (!isCasparConnected.value) liveLayer.releaseButton();
         else if (!isLiveActive.value || !await bringLiveRowBack()) {
             await (await ratingUnderLive())(() => order === liveOrders);
-            await liveLayer.clear();
+            // Also when a take came meanwhile and failed: only a newer source stays.
+            await liveLayer.clear(before);
             // A take over it failed, and nothing of the rundown was left under it.
             if (order === liveOrders && waitsForWayBack?.token === playToken) await followEngine(waitsForWayBack.ended, waitsForWayBack.before ?? (lastClip?.ended && !queueContainsKey(queuedItems, tagBase(lastClip.tag)) ? lastClip.tag : ''));
             // The rundown ended under the button: nothing else takes the badge of its last row off.
