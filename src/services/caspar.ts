@@ -1294,8 +1294,7 @@ async function goOnFromClipUnderLive(isWanted: () => boolean): Promise<void> {
     if (tagBase(tag) === currentKey || !queueContainsKey(queuedItems, tagBase(tag))) return;
     await adoptForkOnAir();
     // It ended meanwhile, with nothing behind it.
-    const { tag: now, ended } = lastClip;
-    if (ended && now === tag && token === playToken && isWanted()) await goOnAfter(ended);
+    if (lastClip?.ended && lastClip.tag === tag && token === playToken && isWanted()) await goOnAfter(lastClip.ended);
 }
 /** Asks the engine, unless it is known that nothing is there. */
 async function isLiveUp(): Promise<boolean> {

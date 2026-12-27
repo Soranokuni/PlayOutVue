@@ -1916,6 +1916,32 @@ describe('the clip under a live row is seen again: its own rating, not the one o
             }
             expect(stands).toEqual([]);
         });
+        it('STOP while the logo of that clip is still read: nothing is on air, and Return says no error', async () => {
+            const { useSettingsStore } = await import('../../stores/settings');
+            const settings = useSettingsStore();
+            const wrong: string[] = [];
+            for (let gap = 100; gap <= 1500; gap += 50) {
+                engine.missingRow = '';
+                engine.svgReadMs = 0;
+                await onAir('a');
+                take('L');
+                await pass(1500);
+                await failed();
+                cut();
+                await pass(1000);
+                engine.svgReadMs = 1500;
+                settings.updateSettings({ cgAdvisoryConfig: { ...settings.cgAdvisoryConfig, customLogoSvgPath: `stop-${gap}.svg` } } as any);
+                let error = '';
+                aether.casparPlayoutService.returnFromLive!().catch((why) => { error = String(why); });
+                await pass(gap);
+                press('STOP');
+                await pass(4000);
+                const { clip, live, row } = now();
+                if (error || clip || live || row) wrong.push(`${gap} ms: ${error} ${clip} ${live} ${row}`);
+                engine = new ForkEngine();
+            }
+            expect(wrong).toEqual([]);
+        });
         const wayBack = async () => { await failed(); cut(); await pass(1000); back(); await pass(1500); };
         /** The rows in the order in which they came on air from here on, and the most that was black. */
         const played = async (ms: number) => {
@@ -2117,6 +2143,43 @@ describe('Return with the rating of a live row to take off, and an order after i
         }
         expect(wrong).toEqual([]);
     }, 60_000);
+});
+
+describe('the Live button of TAKE HELD, which is there also while the source is up', () => {
+    const cut = () => { aether.casparPlayoutService.cutToLive!().catch(() => {}); };
+    const press: Record<string, () => void> = { L: () => take('L'), M: () => take('M'), d: () => take('d'), LIVE: cut, BACK: () => { aether.casparPlayoutService.returnFromLive!().catch(() => {}); } };
+    let logos = 0;
+    for (const order of ['LIVE d LIVE M', 'L LIVE d LIVE M', 'L LIVE d LIVE L', 'L LIVE d BACK LIVE', 'L LIVE d LIVE BACK', 'L d LIVE LIVE'])
+        it.each(['', 'STUDIO', 'DECKLINK M'])(`${order}: what is on air has its own rating (refused: %s)`, async (refused) => {
+            const { useSettingsStore } = await import('../../stores/settings');
+            const settings = useSettingsStore();
+            const wrong: string[] = [];
+            for (const slow of ['nothing', 'the logo', 'the engine']) for (let gap = 0; gap <= 600; gap += 40) {
+                engine = new ForkEngine();
+                engine.random = seeded(gap + 3);
+                await onAir('a');
+                await studio();
+                engine.missingRow = 'd';
+                const keys = order.split(' '), last = keys.pop()!, before = keys.pop()!;
+                for (const key of keys) { press[key]!(); await pass(1500); }
+                if (slow === 'the engine') engine.probeAnswerMs = 200;
+                if (slow === 'the logo') {
+                    engine.svgReadMs = 1500;
+                    settings.updateSettings({ cgAdvisoryConfig: { ...settings.cgAdvisoryConfig, customLogoSvgPath: `held-${logos += 1}.svg` } } as any);
+                }
+                engine.refusedLive = refused;
+                press[before]!();
+                await pass(gap);
+                press[last]!();
+                await pass(8000);
+                const seen = engine.live.replace('DECKLINK ', '') || engine.onAir;
+                const rating = ROWS().find((item) => item.id === seen)?.complianceRating ?? '';
+                if (engine.badge !== rating) wrong.push(`${slow}, ${gap} ms: ${engine.badge} on ${seen}`);
+                aether.isCasparConnected.value = false;
+                vi.clearAllTimers();
+            }
+            expect(wrong).toEqual([]);
+        }, 60_000);
 });
 
 describe('the sound of the clip under a live source', () => {
