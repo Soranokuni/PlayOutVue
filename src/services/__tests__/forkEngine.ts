@@ -101,6 +101,8 @@ export class ForkEngine {
     private lastTold = 0;
 
     get onAir() { return this.foreground?.tag.split(':')[0] ?? ''; }
+    /** The source on the live layer has shown its first frame. */
+    get isLiveSeen() { return !!this.source?.shown; }
     get queue() { return this.waiting.map((clip) => clip.tag.split(':')[0]).join(); }
 
     put(tag: string, waiting: string[] = []) {

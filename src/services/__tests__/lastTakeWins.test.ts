@@ -2050,14 +2050,19 @@ describe('Return with the rating of a live row to take off, and an order after i
         'a clip that plays': { order: () => take('e'), live: '' },
         'a clip that fails': { order: () => take('g'), live: '' },
         'nothing': { order: () => {}, live: '' },
+        // It takes off what was there before the engine refuses it.
+        'a live row that is refused': { order: () => { engine.refusedLive = 'DECKLINK N'; take('N'); }, live: '' },
+        'the Live button, refused': { order: () => { engine.refusedLive = 'STUDIO'; aether.casparPlayoutService.cutToLive!().catch(() => {}); }, live: '' },
     };
+    let logos = 0;
     const slow: Record<string, () => Promise<void>> = {
         'as it is': async () => {},
         'a logo that takes 1 s': async () => {
             const { useSettingsStore } = await import('../../stores/settings');
             const settings = useSettingsStore();
-            settings.updateSettings({ cgAdvisoryConfig: { ...settings.cgAdvisoryConfig, customLogoSvgPath: 'slow.svg' } } as any);
             engine.svgReadMs = 1000;
+            // Each file is read once.
+            settings.updateSettings({ cgAdvisoryConfig: { ...settings.cgAdvisoryConfig, customLogoSvgPath: `slow-${logos += 1}.svg` } } as any);
         },
         'an engine that takes 200 ms to say what plays': async () => { engine.probeAnswerMs = 200; },
     };
@@ -2080,6 +2085,33 @@ describe('Return with the rating of a live row to take off, and an order after i
             const is = engine.live.replace('DECKLINK ', '') || engine.onAir;
             const rating = is === 'STUDIO' ? '' : ROWS().find((item) => item.id === is)?.complianceRating ?? '';
             if (engine.live !== wanted || engine.badge !== rating || (what === 'a clip that plays' && is !== 'e')) wrong.push(`${gap} ms: ${JSON.stringify(now())}`);
+            aether.isCasparConnected.value = false;
+            vi.clearAllTimers();
+        }
+        expect(wrong).toEqual([]);
+    }, 60_000);
+
+    for (const [start, begin] of Object.entries(before)) it.each(Object.keys(slow))(`${start}; Return, then the Live button: no badge over the new source, from its first frame on (%s)`, async (how) => {
+        const wrong: string[] = [];
+        for (const liveMs of [0, 200]) for (let gap = 0; gap <= 600; gap += 20) {
+            engine = new ForkEngine();
+            engine.random = seeded(gap + 3);
+            await onAir('a');
+            await studio();
+            await begin();
+            await pass(1500);
+            await slow[how]!();
+            engine.liveMs = liveMs;
+            aether.casparPlayoutService.returnFromLive!().catch(() => {});
+            await pass(gap);
+            const plays = engine.log.length;
+            aether.casparPlayoutService.cutToLive!().catch(() => {});
+            let seen = 0;
+            for (let at = 0; at < 3500; at += 10) {
+                await pass(10);
+                if (engine.log.slice(plays).some((line) => line.startsWith('PLAY 1-20')) && engine.live && engine.isLiveSeen && engine.badge) seen += 10;
+            }
+            if (seen || !engine.live) wrong.push(`${gap} ms, opens in ${liveMs}: ${seen} ms, on air ${engine.live}`);
             aether.isCasparConnected.value = false;
             vi.clearAllTimers();
         }
