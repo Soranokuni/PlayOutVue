@@ -2540,9 +2540,8 @@ describe('stock CasparCG', () => {
         void aether.casparPlayoutService.returnFromLive!();
         await pass(100);
         source(false);
-        const lines = sent();
-        expect(lines.filter((line) => line !== TAG_ON)).toEqual(['MIXER 1-32 OPACITY 1', 'CLEAR 1-20', 'MIXER 1-32 OPACITY 1']);
-        expect(lines.indexOf(TAG_ON)).toBeLessThan(lines.indexOf('CLEAR 1-20'));
+        // The show tag comes after it: nothing waits for that order.
+        expect(sent()).toEqual(['MIXER 1-32 OPACITY 1', 'CLEAR 1-20', 'MIXER 1-32 OPACITY 1', TAG_ON]);
         await pass(5000);
         expect(sent()).toEqual([]);
     });

@@ -1735,6 +1735,14 @@ describe('the badge of the clip under the Live button', () => {
             await pass(2 * ms + 1000);
             expect(isTagOff()).toBe(false);
         });
+        it('nor the badge, which goes with the first frame of the source', async () => {
+            Object.assign(engine, { sendsLinesApart: true, tagHoldMs: 2000, liveStartMs: 250 });
+            cut();
+            await pass(400);
+            expect([engine.isLiveSeen, engine.volume, isBadgeOff()]).toEqual([true, 0, true]);
+            await pass(3000);
+            expect(isTagOff()).toBe(true);
+        });
         it.each([
             ['the templates are loaded again', () => aether.casparPlayoutService.reloadComplianceTemplate!()],
             ['the page of the logo was lost, and is loaded again', () => {

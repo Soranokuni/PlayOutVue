@@ -59,6 +59,8 @@ export class ForkEngine {
     refusesTag = false;
     /** How long the engine holds that order, and all that comes behind it. */
     tagHoldMs = 0;
+    /** The lines for one tag go one at a time, each after the answer to the one before it, as Rust sends them. */
+    sendsLinesApart = false;
     /** The next update of that page does not find it. */
     losesLogoPage = false;
     private get isBadgeSeen() { return !!this.opacity && !this.hidesItself; }
@@ -347,10 +349,15 @@ export class ForkEngine {
 
     /** `invoke` of Tauri. */
     invoke = async (cmd: string, args: any = {}): Promise<unknown> => {
+        if (this.sendsLinesApart && cmd === 'caspar_fork_onair' && args.actions.length > 1) {
+            const replies: any[] = [];
+            for (const action of args.actions) if (!replies.some(({ code }) => code >= 400)) replies.push(...await this.invoke(cmd, { ...args, actions: [action] }) as any[]);
+            return replies;
+        }
         if (/^caspar_(fork_|cg_|clear_layer|send_command|engine_detect)/.test(cmd)) {
             const there = this.random() * this.wayMs;
             const answer = this.wire.then(async () => {
-                await sleep(there + (String(args.cmd).startsWith('PLAY 1-20') ? this.liveMs : 0) + (String(args.cmd).startsWith('CG 1-30 INVOKE') ? this.tagHoldMs : 0));
+                await sleep(there + (String(args.cmd).startsWith('PLAY 1-20') ? this.liveMs : 0) + (/^CG 1-30 INVOKE/.test(args.cmd ?? args.actions?.[0]?.cmd) ? this.tagHoldMs : 0));
                 if (this.isDown) throw new Error('connection refused');
                 return this.command(cmd, args);
             });

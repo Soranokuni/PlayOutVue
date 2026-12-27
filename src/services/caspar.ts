@@ -915,13 +915,12 @@ const liveSound = createLiveSound({
     isAble: () => isForkMode(),
     isConnected: () => isCasparConnected.value,
     cover(tag, by) {
-        const isCovered = attachForkOnair(tag, [`${SOUND_OF_CLIP} 0`, ...(by === 'button' ? badgeUnderLive(false) : [])].map(asAction), CASPAR_LAYERS.live);
-        if (by === 'button') tagUnderLive(false, tag);
-        return isCovered;
+        // The show tag last: the engine answers one line at a time, and the badge does not wait for it.
+        return attachForkOnair(tag, [`${SOUND_OF_CLIP} 0`, ...(by === 'button' ? badgeUnderLive(false) : [])].map(asAction), CASPAR_LAYERS.live)
+            .finally(() => { if (by === 'button') tagUnderLive(false, tag); });
     },
     hideBadge() {
-        tagUnderLive(false);
-        return sendAll(badgeUnderLive(false));
+        return sendAll(badgeUnderLive(false)).finally(() => tagUnderLive(false));
     },
     async showBadge() {
         // Without the tag: an engine that is slow to answer would hold the way back.
