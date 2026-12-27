@@ -252,4 +252,6 @@ function standsStill(name, payloads, text, mid, until, step) {
   return { from: from * step, to: to * step }
 }
 
-Object.assign(window, { load, move, update, stop, seek, show, compare, texts, standsStill })
+const lines = (name) => painted(sides[name])
+
+Object.assign(window, { lines, load, move, update, stop, seek, show, compare, texts, standsStill })
