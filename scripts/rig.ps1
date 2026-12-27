@@ -263,6 +263,13 @@ poll_secs = 2
 "@
 
     Write-Host 'Starting'
+    # A transcoder that was ended leaves its lock, and Windows gives the number in it to another program.
+    $oldLock = Join-Path $Root 'transcoder\playout-transcode.lock'
+    if (Test-Path -LiteralPath $oldLock) {
+        $holder = Get-Process -Id ([int](Get-Content -LiteralPath $oldLock -TotalCount 1)) -ErrorAction SilentlyContinue
+        if ($holder -and $holder.ProcessName -like 'PlayoutTranscode*') { throw "A transcoder (pid $($holder.Id)) still uses $Root." }
+        Remove-Item -LiteralPath $oldLock
+    }
     $transcoderExe = (Resolve-Path -LiteralPath $Transcoder).Path
     [void](Start-Part 'transcoder' $transcoderExe @('--data-dir', "`"$(Join-Path $Root 'transcoder')`"", 'run') (Split-Path -Parent $transcoderExe))
     $api = "http://127.0.0.1:$TranscoderPort"
