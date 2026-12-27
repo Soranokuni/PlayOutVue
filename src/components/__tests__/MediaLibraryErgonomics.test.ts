@@ -7,6 +7,8 @@ import { nextTick } from 'vue';
 import MediaLibrary from '../MediaLibrary.vue';
 import { useMediaLibraryStore } from '../../stores/mediaLibrary';
 import { usePanelLayout } from '../../composables/usePanelLayout';
+import { useRundownStore } from '../../stores/rundown';
+import { resetShortcutsMountedStateForTesting, useOperatorShortcuts } from '../../composables/useOperatorShortcuts';
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn().mockImplementation((cmd: string) => {
@@ -386,5 +388,24 @@ describe('Round 3 §2 · Library toolbar', () => {
       expect(b.classes()).toContain('btn');
     }
     wrapper.unmount();
+  });
+
+  it('Escape cancels the question about a permanent delete, and the selection behind it stays', async () => {
+    const shortcuts = useOperatorShortcuts();
+    shortcuts.mountShortcuts();
+    const rundown = useRundownStore();
+    rundown.selectedItemId = 'row';
+    const wrapper = mount(MediaLibrary, { attachTo: document.body });
+    await nextTick();
+    (wrapper.vm as any).promptPurgeFolder('/old');
+    await nextTick();
+    expect(document.querySelector('.purge-dialog-box')).not.toBeNull();
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await nextTick();
+    expect(document.querySelector('.purge-dialog-box')).toBeNull();
+    expect(rundown.selectedItemId).toBe('row');
+    wrapper.unmount();
+    shortcuts.unmountShortcuts();
+    resetShortcutsMountedStateForTesting();
   });
 });

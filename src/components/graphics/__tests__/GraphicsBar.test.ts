@@ -12,6 +12,7 @@ import { useRundownStore } from '../../../stores/rundown';
 import * as graphicsAir from '../../../services/graphicsAir';
 import { updateGraphic } from '../../../services/graphicsBank';
 import { clearToasts, runToastAction, showToast, toasts } from '../../../lib/toasts';
+import { lowerAllFromAir } from '../../../composables/graphicsAirActions';
 import { tooltipTextOf } from '../../../lib/tooltip';
 import ToastHost from '../../ui/ToastHost.vue';
 import GraphicsBar from '../GraphicsBar.vue';
@@ -357,6 +358,70 @@ describe('the graphics bar', () => {
       expect(state(1)).toBe('');
       expect(screen.findAll('.gb-chip')).toHaveLength(0);
       expect(toasts.value.at(-1)).toMatchObject({ tone: 'error', message: 'Δεν βγήκε στον αέρα: Πρωινή παρέα', hint: 'Πρωινή παρέα · σήμα', detail: 'CasparCG did not find the graphics page.' });
+    });
+
+    const lost = (n: number) => ({
+      message: 'CasparCG did not answer: timeout',
+      waiting: { id: card(n).attributes('data-graphic-id'), name: 'Κάτι που περιμένει', layer: 36, version: 1, since: Date.now(), kind: 'lower_third', title: 'x' },
+    });
+    const waiting = () => toasts.value.find((toast) => toast.message === 'Δεν βγήκε ακόμα: Κάτι που περιμένει');
+
+    it('a take whose answer was lost says that it still comes, and can be cancelled from there', async () => {
+      await open();
+      mock.fail(lost(2));
+      await take(2);
+      expect(state(2)).toBe('');
+      expect(toasts.value).toEqual([waiting()]);
+      const toast = waiting()!;
+      expect(toast).toMatchObject({ tone: 'warning', action: { label: 'Κάτω' } });
+      expect(toast.detail).toContain('timeout Θα βγει στον επόμενο έλεγχο');
+      expect(toast.detail).toContain('Το «Κάτω» το ακυρώνει');
+      mock.calls.length = 0;
+      runToastAction(toast.id);
+      await settle();
+      expect(mock.calls.filter((command) => command.startsWith('graphics_'))).toEqual(['graphics_cancel']);
+      expect(toasts.value).toMatchObject([{ tone: 'info', message: 'Κατέβηκε: Κάτι που περιμένει' }]);
+    });
+
+    it('a cancel that comes too late says so', async () => {
+      await open();
+      mock.fail(lost(2));
+      await take(2);
+      mock.takePlaceOfWaiting();
+      runToastAction(waiting()!.id);
+      await settle();
+      expect(toasts.value).toMatchObject([{ message: 'Δεν κατέβηκε: Κάτι που περιμένει', detail: 'Στο μεταξύ άλλαξε κάτι στην ίδια θέση.' }]);
+    });
+
+    it.each([
+      ['another graphic', (failure: ReturnType<typeof lost>) => (failure.waiting.id = 'another')],
+      ['an earlier version', (failure: ReturnType<typeof lost>) => (failure.waiting.version = 7)],
+    ])('a take that fails while %s waits says both, with the reason', async (_what, change) => {
+      await open();
+      const failure = lost(1);
+      change(failure);
+      mock.fail(failure);
+      await take(1);
+      expect(toasts.value).toHaveLength(2);
+      expect(toasts.value).toContainEqual(expect.objectContaining({ tone: 'error', message: 'Δεν βγήκε στον αέρα: Πρωινή παρέα', detail: failure.message }));
+      expect(waiting()).toBeTruthy();
+    });
+
+    it('the message goes when it is on air, when another one takes its place, and when its place is emptied', async () => {
+      await open();
+      const waits = async () => {
+        mock.fail(lost(2));
+        await take(2);
+        expect(waiting()).toBeTruthy();
+      };
+      await waits();
+      await take(1); // The corner: another place.
+      expect(waiting()).toBeTruthy();
+      await take(3);
+      expect(waiting()).toBeUndefined();
+      await waits();
+      await lowerAllFromAir();
+      expect(waiting()).toBeUndefined();
     });
 
     it('a down that failed says why, and what is still up still says so', async () => {

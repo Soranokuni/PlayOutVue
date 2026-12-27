@@ -1,5 +1,6 @@
 import { computed } from 'vue';
 import type { RundownItem } from '../stores/rundown';
+import { fallbackHealth } from '../lib/fallbackHealth';
 import { casparPlayoutService, currentCasparDurationMs, currentCasparMs, currentCasparTime, isCasparConnected, isCasparPlaying, isLiveActive } from './caspar';
 
 export type PlayoutEngine = 'casparcg';
@@ -23,6 +24,9 @@ export interface PlayoutService {
     readonly supports: PlayoutServiceCapabilities;
     connect(): Promise<void>;
     disconnect(): Promise<void>;
+    /// Its process is about to be ended. What a disconnect still has to send goes nowhere: the next
+    /// engine would get it.
+    engineEnds?(): void;
     play(items: PlayoutItem[], startIndex: number, resumeSeekMs?: number): Promise<void>;
     pause?(): Promise<void>;
     /// `lowerGraphics` is for the STOP of the operator and for a disconnect. Every other end of a
@@ -65,6 +69,8 @@ export const activePlayoutCapabilities = computed(() => getActivePlayoutService(
 export const isPlayoutConnected = computed(() => isCasparConnected.value);
 export const isPlayoutPlaying = computed(() => isCasparPlaying.value);
 export const isPlayoutLive = computed(() => isLiveActive.value);
+/** No row plays, but the fallback or the source of the Live button is on air: STOP takes it off. */
+export const isOnAirWithoutRow = computed(() => !isCasparPlaying.value && isCasparConnected.value && (isLiveActive.value || !!fallbackHealth.onAir));
 export const currentPlayoutTime = computed(() => currentCasparTime.value);
 export const currentPlayoutMs = computed(() => currentCasparMs.value);
 export const currentTotalPlayoutMs = computed(() => currentCasparDurationMs.value);

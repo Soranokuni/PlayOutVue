@@ -35,11 +35,30 @@ export const appProfile = ref<AppProfile>({
   problem: null,
 });
 
+let stopAnswering: Promise<() => void> | null = null;
+
+/** The MCP server asks the window about the rundown. Without the module the code for that is not even loaded. */
+function followMcp(isOn: boolean): void {
+  if (isOn === !!stopAnswering) return;
+  if (!isOn) {
+    void stopAnswering?.then((stop) => stop());
+    stopAnswering = null;
+    return;
+  }
+  const answering = import('./mcpWindow').then(({ answerMcp }) => answerMcp());
+  stopAnswering = answering;
+  answering.catch((error) => {
+    if (stopAnswering === answering) stopAnswering = null;
+    console.warn('[MCP] The window cannot answer about the rundown', error);
+  });
+}
+
 /** The stylesheet switches blur and motion off for the light profile. */
 function show(next: AppProfile | null): void {
   if (!next) return;
   appProfile.value = next;
   document.documentElement.setAttribute('data-app-profile', next.profile);
+  followMcp(next.modules.mcp);
 }
 
 export async function loadAppProfile(): Promise<void> {

@@ -660,6 +660,13 @@ fn process_decoded_packet<R: Runtime>(
                 &args,
             ) {
                 playback_state.lock().fork.observe(message);
+            } else if let Some(message) = crate::caspar_fork::parse_fork_osc(
+                crate::caspar_layers::PROGRAM_CHANNEL,
+                CasparLayer::Live.layer(),
+                &address,
+                &args,
+            ) {
+                crate::caspar_fork::observe_live(app, playback_state, message);
             }
             // PERF-PLAN G1: every message used to be re-emitted to the WebView
             // as `caspar-osc` (thousands a second at 50 Hz, each formatted and

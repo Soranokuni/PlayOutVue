@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { describeErrorMessage } from '../lib/describeError';
+import { useOpenDialog } from '../composables/useOperatorShortcuts';
 
 type ScreenConsumer = {
   device: number;
@@ -77,6 +78,9 @@ const emit = defineEmits<{
   (e: 'close'): void;
   (e: 'update:path', value: string): void;
 }>();
+
+// Escape does not close it: there is no question before the entries are lost.
+useOpenDialog(() => props.isOpen);
 
 const configPath = ref('');
 const activeTab = ref<'structured' | 'raw'>('structured');

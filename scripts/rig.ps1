@@ -8,6 +8,7 @@
 
   It keeps its own data: everything is under -Root, and Aether runs with AETHER_PROFILE=rig, so
   your settings, rundown and library are never touched. It needs port 5250 free, Node and ffmpeg.
+  The screen stays on until it has finished. With -Keep and -NoCheck not after that.
 .EXAMPLE
   .\rig.ps1
 .EXAMPLE
@@ -48,6 +49,7 @@ $ErrorActionPreference = 'Stop'
 if (-not $Transcoder) { $Transcoder = Join-Path $PSScriptRoot '..\..\PlayoutTranscode\target\release\PlayoutTranscode.exe' }
 if (-not $Aether) { $Aether = Join-Path $PSScriptRoot '..\src-tauri\target\x86_64-pc-windows-msvc\release\playout_app.exe' }
 . "$PSScriptRoot\webview-storage.ps1"
+. "$PSScriptRoot\rig\awake.ps1"
 $profileName = 'rig'
 $identifier = "com.playout.client.$profileName"
 $Root = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Root)
@@ -151,6 +153,8 @@ Write-Text $marker 'Made by scripts/rig.ps1. Everything in this folder can be de
 foreach ($port in 5250, $TranscoderPort, $DebugPort) { if (Test-Port $port) { throw "Port $port is in use. Close the program that holds it (Get-NetTCPConnection -LocalPort $port) and run this again." } }
 
 $total = [Diagnostics.Stopwatch]::StartNew()
+$began = Get-Date
+$awakeBefore = Set-Awake
 $exit = 1
 try {
     Write-Host 'Preparing'
@@ -263,6 +267,13 @@ poll_secs = 2
 "@
 
     Write-Host 'Starting'
+    # A transcoder that was ended leaves its lock, and Windows gives the number in it to another program.
+    $oldLock = Join-Path $Root 'transcoder\playout-transcode.lock'
+    if (Test-Path -LiteralPath $oldLock) {
+        $holder = Get-Process -Id ([int](Get-Content -LiteralPath $oldLock -TotalCount 1)) -ErrorAction SilentlyContinue
+        if ($holder -and $holder.ProcessName -like 'PlayoutTranscode*') { throw "A transcoder (pid $($holder.Id)) still uses $Root." }
+        Remove-Item -LiteralPath $oldLock
+    }
     $transcoderExe = (Resolve-Path -LiteralPath $Transcoder).Path
     [void](Start-Part 'transcoder' $transcoderExe @('--data-dir', "`"$(Join-Path $Root 'transcoder')`"", 'run') (Split-Path -Parent $transcoderExe))
     $api = "http://127.0.0.1:$TranscoderPort"
@@ -328,6 +339,9 @@ poll_secs = 2
 } finally {
     if ($Keep) { Set-TestTitle $false }
     if ($Keep -or $NoCheck) { Write-Host "Left running. Stop it with: .\rig.ps1 -Stop -Root $Root" } else { Write-Host 'Stopping'; Stop-Rig }
+    [void](Set-Awake $awakeBefore)
 }
+$standby = Get-Standby $began
+if ($standby) { Write-Host "RIG FAILED: this round does not count, the PC was in standby (screen off) at $standby." -ForegroundColor Red; $exit = 1 }
 Write-Host ("{0:0} s" -f $total.Elapsed.TotalSeconds)
 exit $exit

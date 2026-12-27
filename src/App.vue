@@ -32,7 +32,8 @@ import { applyTheme, applyUiScale } from './lib/theme';
 import { appProfile, loadAppProfile, saveAppProfile } from './services/appProfile';
 import { showToast } from './lib/toasts';
 import { SECRET_IDS, secrets, startSecrets } from './services/secrets';
-import { activePlayoutCapabilities, activePlayoutLabel, currentPlayoutTime, getActivePlayoutService, isPlayoutConnected, isPlayoutPlaying, isPlayoutLive } from './services/playout';
+import { playFromBar, retryFailedTake, skipFailedTake, stopFromScreen } from './services/playRow';
+import { activePlayoutCapabilities, activePlayoutLabel, currentPlayoutTime, getActivePlayoutService, isOnAirWithoutRow, isPlayoutConnected, isPlayoutPlaying, isPlayoutLive } from './services/playout';
 import { useSettingsStore } from './stores/settings';
 import type { SettingsSection } from './lib/settingsSearch';
 import { usePanelLayout, clampLibraryWidth, LIBRARY_WIDTH_DEFAULT } from './composables/usePanelLayout';
@@ -40,7 +41,7 @@ import { useRundownStore } from './stores/rundown';
 import { useIngestorStatusStore } from './stores/ingestorStatus';
 import { useMediaLibraryStore } from './stores/mediaLibrary';
 import { useOperatorShortcuts, activeModalName, closeCommandPalette, activeInspectorItem, openInspectorModal, closeInspectorModal } from './composables/useOperatorShortcuts';
-import { advanceNext, manualTakeFailure, engineRecovery, dismissEngineRecovery, engineMode } from './services/caspar';
+import { manualTakeFailure, engineRecovery, dismissEngineRecovery, engineMode } from './services/caspar';
 import { APP_VERSION } from './lib/appVersion';
 import { persistenceFault, clearPersistenceFault } from './lib/persistenceStorage';
 import { frontendFaults, dismissFrontendFault } from './lib/frontendFaults';
@@ -50,6 +51,7 @@ import {
   processState,
   isPrimaryInstance,
   isStarting,
+  isStopping,
   startCasparServer,
   restartCasparServer,
   initCasparProcessListener,
@@ -610,6 +612,7 @@ const handleConnectionAction = async () => {
   if (!isRunning && (processState.value === 'stopped' || processState.value === 'crashed')) {
     try {
       await startCasparServer();
+      if (isStopping.value || processState.value === 'stopped') return; // Stop was pressed meanwhile.
       await service.connect();
     } catch (e) {
       console.warn('[ConnectionAction] Failed to start and connect:', e);
@@ -623,31 +626,6 @@ const handleConnectionAction = async () => {
   } catch (e) {
     console.warn('[ConnectionAction] Connect failed:', e);
   }
-};
-
-const playSelected = async () => {
-  const payload = rundown.buildPlaybackPayload();
-  if (!payload) return;
-
-  const service = getActivePlayoutService();
-  if (isPlayoutPlaying.value && rundown.onAirPlaylistId && rundown.onAirPlaylistId !== payload.playlistId) {
-    await service.stop();
-    rundown.clearOnAirState();
-  }
-
-  rundown.setPlaylistOnAir(payload.playlistId, payload.startVisibleIndex);
-  rundown.selectedItemId = rundown.activeItems[payload.startVisibleIndex]?.id || null;
-  try {
-    await service.play(payload.items as any, payload.startIndex);
-  } catch (error) {
-    rundown.clearOnAirState();
-    throw error;
-  }
-};
-
-const stopPlayback = async () => {
-  await getActivePlayoutService().stop({ lowerGraphics: true });
-  rundown.clearOnAirState();
 };
 
 const toggleStream = async () => {
@@ -781,6 +759,7 @@ watch(
     connectionActionLabel.value,
     isLiveCutArmed.value,
     isPlayoutLive.value,
+    isOnAirWithoutRow.value,
     !!manualTakeFailure.value,
     nextUpItemTitle.value,
     settings.uiScale,
@@ -826,15 +805,6 @@ const returnFromLive = async () => {
   }
 };
 
-const retryFailedTake = async () => {
-  manualTakeFailure.value = null;
-  await getActivePlayoutService().take?.();
-};
-
-const skipFailedTake = async () => {
-  manualTakeFailure.value = null;
-  await advanceNext(false);
-};
 const handleInspectorOpenEvent = (event: any) => {
   openInspectorModal(event.detail);
 };
@@ -1145,25 +1115,26 @@ onUnmounted(() => {
 
       <!-- PLAY / STOP — the main call-to-action -->
       <div class="ctrl-section ctrl-play-wrap">
+        <!-- After the rundown ends STOP stays where it was, and PLAY comes next to it. -->
         <button
-          v-if="!isPlayoutPlaying"
-          class="btn ctrl-btn btn-play"
-          :disabled="!isPlayoutConnected || !rundown.activeItems.length || rundown.isRundownLocked || !isPrimaryInstance"
-          @click="playSelected"
-          v-tooltip="!isPrimaryInstance ? 'Disabled in Monitor Mode (Read-Only)' : (rundown.isRundownLocked ? 'Rundown is Locked (Unlock to Play)' : 'Play playlist from selected item (or beginning)')"
-        >
-          <AppIcon name="play" :stroke-width="2.5" />
-          <span>PLAY</span>
-        </button>
-        <button
-          v-else
+          v-if="isPlayoutPlaying || isOnAirWithoutRow"
           class="btn ctrl-btn btn-stop"
           :disabled="!isPrimaryInstance"
-          @click="stopPlayback"
+          @click="stopFromScreen"
           title="Stop playback"
         >
           <AppIcon name="stop" :stroke-width="2.5" />
           <span>STOP</span>
+        </button>
+        <button
+          v-if="!isPlayoutPlaying"
+          class="btn ctrl-btn btn-play"
+          :disabled="!isPlayoutConnected || !rundown.activeItems.length || rundown.isRundownLocked || !isPrimaryInstance"
+          @click="playFromBar"
+          v-tooltip="!isPrimaryInstance ? 'Disabled in Monitor Mode (Read-Only)' : (rundown.isRundownLocked ? 'Rundown is Locked (Unlock to Play)' : 'Play playlist from selected item (or beginning)')"
+        >
+          <AppIcon name="play" :stroke-width="2.5" />
+          <span>PLAY</span>
         </button>
       </div>
 
@@ -1207,7 +1178,7 @@ onUnmounted(() => {
       </div>
 
       <div v-if="manualTakeFailure" class="take-failure" role="alert">
-        <span>TAKE HELD: {{ manualTakeFailure.filename }}</span>
+        <span class="take-failure-name" :title="manualTakeFailure.filename">TAKE HELD: {{ manualTakeFailure.filename }}</span>
         <button type="button" class="btn ctrl-btn" @click="retryFailedTake">Retry</button>
         <button type="button" class="btn ctrl-btn" @click="skipFailedTake">Skip</button>
         <button type="button" class="btn ctrl-btn btn-live-now" @click="cutToLive">Live</button>
@@ -2141,6 +2112,13 @@ onUnmounted(() => {
 .control-bar:is([data-step='4'], [data-step='5']) .nextup-duration-pill {
   display: none;
 }
+
+/* The name of the failed row shortens at the last step, so that its buttons stay in view. */
+.control-bar[data-step='5'] .take-failure { flex-shrink: 1; min-width: 0; }
+.control-bar[data-step='5'] .take-failure .btn { flex-shrink: 0; }
+.control-bar[data-step='5'] .take-failure-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* After the end, with STOP and PLAY both there, the name needs the room of NEXT UP. */
+.control-bar[data-step='5']:has(.btn-stop + .btn-play):has(.take-failure) .ctrl-nextup-dock { display: none; }
 
 /* Step 5: one popover instead of three controls -- and the brand and help
    buttons go with them, because More already holds About and Quick guide. The

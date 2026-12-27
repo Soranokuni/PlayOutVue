@@ -396,6 +396,10 @@ pub(super) fn without_plain_doctype(bytes: &[u8]) -> Cow<'_, [u8]> {
     if doctype.contains(&b'[') || doctype.windows(6).any(|w| w == b"ENTITY") {
         return bytes.into();
     }
+    // With the end of its line, when it has a line of its own: the file is then the one that never had it.
+    let next = &rest(end)[..rest(end).iter().take_while(|b| b.is_ascii_whitespace()).count()];
+    let is_alone = at == 0 || &bytes[..at] == BOM || bytes[at - 1] == b'\n';
+    let end = end + if is_alone { next.iter().position(|b| *b == b'\n').map_or(0, |i| i + 1) } else { 0 };
     [&bytes[..at], &bytes[end..]].concat().into()
 }
 

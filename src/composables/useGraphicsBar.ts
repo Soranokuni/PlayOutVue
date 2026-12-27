@@ -13,7 +13,7 @@ import { graphicLayerOf, isSamePlace, type AirGraphic } from '../lib/graphicsAir
 import { rawErrorText } from '../lib/describeError';
 import { t } from '../i18n';
 import { attachGraphicsBar, detachGraphicsBar } from './graphicsBarControl';
-import { lowerFromAir, sayAboutGraphic, takeToAir } from './graphicsAirActions';
+import { lowerFromAir, sayAboutGraphic, takeToAir, waitingCame } from './graphicsAirActions';
 
 /** How long an armed graphic waits for the second press. */
 export const ARM_MS = 6000;
@@ -150,6 +150,7 @@ export function useGraphicsBar(onFavorite: () => void) {
 
   let hasHeard = false;
   const hearAir = (list: AirGraphic[]) => {
+    waitingCame(list);
     const next = armed.value;
     const on = (from: AirGraphic[]) => next && inPlaceOf(next, from).map((up) => `${up.id} ${up.version}`).sort().join();
     // The place of the armed one changed under the operator's hand: what the card said is not true any more.

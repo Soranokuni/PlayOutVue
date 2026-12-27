@@ -418,6 +418,7 @@ pub async fn set_app_profile<R: Runtime>(
         .await
         .map_err(|e| format!("settings save task failed: {}", e))??;
     crate::studio_server::stop_if_turned_off(&app).await;
+    crate::mcp::follow_settings(&app).await;
     Ok(saved)
 }
 

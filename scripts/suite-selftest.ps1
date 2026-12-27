@@ -47,6 +47,20 @@ try {
     Test-That 'no key or token in the copy' ($all -notmatch 'OLD-tok|sk-OLD|OLD-server')
     Test-That 'no video in the copy' (-not (Get-ChildItem -LiteralPath $copy -Recurse -Filter '*.mp4'))
 
+    # As the installer of the transcoder leaves its folder, for whoever runs this.
+    $me = '*' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    [void](& icacls.exe "$root\tc" /deny "${me}:(OI)(CI)(RX)")
+    $said = ''; $restoreSaid = ''; $isSeen = $true
+    $noFolder = $common.Clone(); $noFolder.Remove('TranscoderData')
+    try {
+        $isSeen = [IO.File]::Exists("$root\tc\media_assets.db")
+        try { & "$PSScriptRoot\suite-backup.ps1" -Destination "$root\copies-closed" @common 6>$null 3>$null } catch { $said = "$_" }
+        try { & "$PSScriptRoot\suite-restore.ps1" -Backup $copy @noFolder 6>$null 3>$null } catch { $restoreSaid = "$_" }
+    } finally { [void](& icacls.exe "$root\tc" /remove:d $me) }
+    Test-That 'a closed transcoder folder: its files do not seem to be there' (-not $isSeen)
+    Test-That 'a closed transcoder folder: the backup says why, and leaves no copy' ($said -like '*config.toml*administrator*' -and -not (Test-Path -LiteralPath "$root\copies-closed"))
+    Test-That 'a closed transcoder folder: the restore says why, also when it looks for the folder itself' ($restoreSaid -like '*config.toml*administrator*' -and -not (Get-ChildItem -LiteralPath $root -Recurse -Filter '*.before-restore-*'))
+
     # Later: a newer version changed everything, and the keys were replaced.
     Write-Storage (New-Settings 'light' 'NEW-token$1' 'sk-NEW') '{"playlists":[]}'
     Write-Utf8 "$root\roaming\runtime_config.json" ((Read-Utf8 "$root\roaming\runtime_config.json").Replace('OLD-tok\"en', 'NEW-token$1').Replace('sk-OLD', 'sk-NEW'))

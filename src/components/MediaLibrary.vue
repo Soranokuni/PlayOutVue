@@ -10,6 +10,7 @@ import { useMediaDefaultsStore, type LibraryIndicator } from '../stores/mediaDef
 import { useIngestorStatusStore } from '../stores/ingestorStatus';
 import { useMediaLibraryStore, type LibraryAsset, type TreeNode } from '../stores/mediaLibrary';
 import { draggingItem } from '../composables/useDragState';
+import { useOpenDialog } from '../composables/useOperatorShortcuts';
 import { beginLibraryDrag, didCompletePointerDrag } from '../composables/useDragSession';
 import { activeScope, activeLibraryContext } from '../composables/useOperatorShortcuts';
 import {
@@ -84,6 +85,7 @@ const purgeAlertModal = ref<{
     targetPathOrUuid: '',
     displayName: ''
 });
+useOpenDialog(() => purgeAlertModal.value.show, () => { purgeAlertModal.value.show = false; });
 
 interface DiagnosticEntry {
     timestampMs: number;

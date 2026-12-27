@@ -43,6 +43,7 @@ import {
     type GraphicsTemplates,
     type OnairAction,
     type PageDraw,
+    underLiveRule,
 } from '../lib/graphicsLayers';
 import { registerAssetReleaseHandler } from '../lib/assetRelease';
 import { initEndGuard, registerPlayStart, activeGuard, stopEndGuard } from '../lib/endGuard';
@@ -54,6 +55,8 @@ import { classifyPlayoutFailure, shouldFlagItemFailure } from '../lib/playoutFai
 import { PlaybackCoordinator, type PlaybackIntent } from '../lib/playbackCoordinator';
 import { onCasparProcessStateChange, type CasparProcessStatus } from './casparProcess';
 import { planEngineRecovery, type EngineLossSnapshot } from '../lib/engineRecovery';
+import { createLiveLayer, JUST_PLAYED_MS } from '../lib/liveLayer';
+import { createLiveSound } from '../lib/liveSound';
 import {
     planRelaunchRecovery,
     rebaseOnEngineReplay,
@@ -206,7 +209,6 @@ function forgetPage(page: GraphicsPage) {
     page.loaded = false;
     page.cleared += 1;
 }
-export const isLiveActive = ref(false);
 export const currentCasparTime = ref('00:00:00:00');
 export const currentCasparMs = ref(0);
 export const currentCasparDurationMs = ref(0);
@@ -743,6 +745,8 @@ const LATE_CUT_REPORT_MS = 2_000;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectAttempt = 0;
 let reconnectRequested = false;
+/** Engines that Aether ended. A STOP that hung with one of them sends nothing to the next one. */
+let enginesEnded = 0;
 let reconnectInFlight: Promise<void> | null = null;
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -798,6 +802,8 @@ const FORK_RELEASED_ASSET_HOLD_MS = 60_000;
 
 interface ForkClipRecord extends ForkClip {
     rowId: string;
+    /** As it was then: the row can be deleted while its clip plays on. */
+    item?: PlayoutItem;
     tag: string;
     fingerprint: string;
     /** `forkStyleKey()` of its graphics. A take is drawn with the design of that moment. */
@@ -810,6 +816,8 @@ interface ForkClipRecord extends ForkClip {
     addsLogo?: boolean;
     /** They take our logo page off layer 30: one page draws everything again. */
     clearsLogo?: boolean;
+    /** A take that takes the live source off. */
+    clearsLive?: number | false;
 }
 
 /** Every clip PlayOut tagged on layer 10 (takes and queued rows), by tag. */
@@ -820,6 +828,8 @@ const forkClips = new Map<string, ForkClipRecord>();
  * engine makes from the old queue during the take cannot claim the channel.
  */
 let forkWaitingTags: string[] = [];
+/** The queue of an Aether before this one, when a take came before the adoption. */
+let forkOldTags: string[] = [];
 /** The logical foreground: the take just PLAYed, or the item last reported on air. */
 let forkForegroundTag: string | null = null;
 /** When the item on air reaches its end, by our clock. 0: not known. */
@@ -831,10 +841,127 @@ let forkOnAirEndsAt = 0;
 const FORK_DESIGN_GUARD_MS = 3_000;
 /** A take whose `onair` has not arrived yet. */
 let forkPendingTakeTag: string | null = null;
+/** The last one that the engine was told to play, until its first frame, also when a newer take is being prepared. */
+let forkStartingTag: string | null = null;
 let forkTakeCounter = 0;
-/** A live row is on layer 20; the next take clears it on its first frame. */
-let forkLiveOnAir = false;
+/**
+ * When the engine had its `PLAY`. The engine runs on this PC and stamps its reports with the same
+ * clock: another row from before that is a cut of the old queue.
+ */
+let forkTakeTakenAt = 0;
+/** Longer than such a report is on its way. If the clock was set meanwhile, it counts no more. */
+const OLD_REPORT_MS = 5_000;
+let isOldReportPossible = false;
+const SOUND_OF_CLIP = `MIXER ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.video} VOLUME`;
+/** Longer than a page needs for its next picture. */
+const PAGE_DRAWS_MS = 100;
+/** One page draws the logo too: its layer has to stay, and the page hides the rest itself. Until it is known, it may do so for an Aether before this one. */
+let isHiddenByPage = true;
+/**
+ * The badge and the warning of the clip under the Live button. The rows that cut in under it go on
+ * drawing theirs, unseen, so that the right ones are there on the way back.
+ */
+function badgeUnderLive(isSeen: boolean): string[] {
+    const layer = `${PROGRAM_CHANNEL}-${badgePage.layer}`;
+    const byPage = `CG ${layer} INVOKE 1 "${underLiveRule(isSeen)}"`;
+    if (isSeen) return [`MIXER ${layer} OPACITY 1`, ...(isHiddenByPage && badgePage.loaded ? [byPage] : [])];
+    isHiddenByPage = graphicsMode === 'combined';
+    if (!isHiddenByPage) return [`MIXER ${layer} OPACITY 0`];
+    return badgePage.loaded ? [byPage] : [];
+}
+const clipBackLines = () => [...(isForkMode() ? [`${SOUND_OF_CLIP} 1`] : []), ...badgeUnderLive(true)];
+const asAction = (cmd: string): OnairAction => ({ kind: 'command', cmd });
+/** What was last asked for the show tag, and whether the page of the logo took it. */
+let tagWanted: { isSeen: boolean; source: string | null; isDone: boolean } = { isSeen: true, source: null, isDone: true };
+/**
+ * The show tag goes and comes back with the badge. With a page of its own the logo stays on air, so
+ * the page hides the tag itself. No law asks for the tag: nothing waits for this, and nothing fails with it.
+ */
+function tagUnderLive(isSeen: boolean, source: string | null = null): void {
+    tagWanted = { isSeen, source, isDone: false };
+    void sendTag();
+}
+/** Its answer says nothing about the connection: that belongs to the handshake, which finds the page again. */
+async function sendTag(): Promise<void> {
+    const order = tagWanted;
+    const { isSeen, source } = order;
+    const rule = `CG ${PROGRAM_CHANNEL}-${logoPage.layer} INVOKE 1 "${underLiveRule(isSeen)}"`;
+    order.isDone = false;
+    for (let tries = 0; tries < 10 && order === tagWanted && !order.isDone && logoPage.loaded;) {
+        if (isCasparConnected.value) {
+            tries += 1;
+            try {
+                await (source ? attachForkOnair(source, [asAction(rule)], CASPAR_LAYERS.live) : sendRawCommandCore(rule));
+                order.isDone = true;
+                return;
+            } catch { /* Asked again. */ }
+        }
+        await wait(1000);
+    }
+}
+/** A page that was just loaded shows the tag. */
+function logoPageIsNew(): void {
+    logoPage.loaded = true;
+    if (!tagWanted.isSeen) void sendTag();
+}
+/** All of them at once: a source that is asked for next holds the engine while it opens. */
+async function sendAll(commands: string[]): Promise<void> {
+    await Promise.all(commands.map((command) => sendRawCommand(command).catch(async (error) => {
+        // A page that is not there hides nothing.
+        if (!command.startsWith('CG ') || await probeLayerOccupancy(badgePage.layer) !== 'empty') throw error;
+    })));
+}
+const liveSound = createLiveSound({
+    isAble: () => isForkMode(),
+    isConnected: () => isCasparConnected.value,
+    cover(tag, by) {
+        // The show tag last: the engine answers one line at a time, and the badge does not wait for it.
+        return attachForkOnair(tag, [`${SOUND_OF_CLIP} 0`, ...(by === 'button' ? badgeUnderLive(false) : [])].map(asAction), CASPAR_LAYERS.live)
+            .finally(() => { if (by === 'button') tagUnderLive(false, tag); });
+    },
+    hideBadge() {
+        return sendAll(badgeUnderLive(false)).finally(() => tagUnderLive(false));
+    },
+    async showBadge() {
+        // Without the tag: an engine that is slow to answer would hold the way back.
+        await sendAll(badgeUnderLive(true));
+        // The page draws it a little later, not on the frame of the command.
+        return isHiddenByPage ? PAGE_DRAWS_MS : 0;
+    },
+    async isGone(isStill) {
+        // What we clear ourselves, and what comes after it, sees to its own rating.
+        const gone = liveLayer.source.value;
+        if (!gone || isTakeOnItsWay() || (gone.by === 'row' && gone.item?.id !== lastAppliedComplianceItem?.id)) return;
+        await (await ratingUnderLive())(() => isStill() && liveLayer.last() === gone && !isTakeOnItsWay());
+    },
+    restore() {
+        const isBack = sendAll(clipBackLines());
+        tagUnderLive(true);
+        return isBack;
+    },
+    onLayer: () => probeLayerOccupancy(CASPAR_LAYERS.live),
+});
+const liveLayer = createLiveLayer<PlayoutItem>(
+    (command) => sendRawCommand(command), `CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}`, () => isCasparConnected.value, liveSound,
+);
+/** The source of the Live button is up. */
+export const isLiveActive = liveLayer.isButtonOn;
+/** The live row on its way has no graphics yet, or those of the fallback were drawn after them. */
+let isLiveRatingLost = false;
+/** No row went on air since STOP or the end of the rundown: a take that fails leaves it so. */
+let isOffAir = true;
+/**
+ * The last clip of ours that went on air, and its end. It may still play where nothing else tells:
+ * under a live row, or after its row was deleted.
+ */
+let lastClip: { tag: string; ended?: EngineEvent } | null = null;
+/** With this `playToken` a take failed over a clip that has nothing behind it: its end moves the rundown on. */
+let waitsForEnd: number | null = null;
+/** The `playToken` under which Aether, with nothing on air, looks for the next row that plays. */
+let searchToken: number | null = null;
 let forkLiveTimer: ReturnType<typeof setTimeout> | null = null;
+/** The live row that comes back from the Live button started then. */
+let returningLiveSince: number | null = null;
 let forkRowRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let forkRowRetries = 0;
 let forkSyncRunning = false;
@@ -843,6 +970,7 @@ let forkSyncDirty = false;
 let forkSyncIdle: Promise<void> = Promise.resolve();
 const forkReleasedAssets = new Map<string, number>();
 let engineEventUnlisten: (() => void) | null = null;
+let liveLeftUnlisten: (() => void) | null = null;
 let engineInstanceUnlisten: (() => void) | null = null;
 
 const advisorySvgCache = createAdvisorySvgCache(
@@ -936,11 +1064,13 @@ function fenceForkNaturalCuts() {
 function resetForkState() {
     forkClips.clear();
     forkWaitingTags = [];
+    forkOldTags = [];
     forkForegroundTag = null;
+    lastClip = null;
     forkOnAirEndsAt = 0;
     forkPendingTakeTag = null;
+    forkStartingTag = null;
     forkTakeInWork = null;
-    forkLiveOnAir = false;
     forkRowRetries = 0;
     clearForkTimers();
 }
@@ -1029,10 +1159,10 @@ async function forkComplianceActions(item: PlayoutItem, tag: string) {
     return { actions, record: { mode, addsTemplate, addsLogo, clearsLogo, ...style } };
 }
 
-async function attachForkOnair(tag: string, actions: OnairAction[]) {
+async function attachForkOnair(tag: string, actions: OnairAction[], layer: number = CASPAR_LAYERS.video) {
     const replies = await invoke<ForkReply[]>('caspar_fork_onair', {
         channel: PROGRAM_CHANNEL,
-        layer: CASPAR_LAYERS.video,
+        layer,
         tag,
         actions,
     });
@@ -1057,12 +1187,15 @@ async function forkTake(
     const clip = await prepareForkClip(hydratePlayoutItem(item), 'take', resumeSeekMs);
     // Before the queue is touched. When the row needs it again, it does not wait a second time.
     await artworkForRow(getSettingsSnapshot());
+    await letStopClearFirst();
     if (isStale()) return null;
-    forkTakeCounter += 1;
-    const tag = takeTag(item.id, forkForegroundTag, forkTakeCounter);
-    const extra: OnairAction[] = forkLiveOnAir
-        ? [{ kind: 'command', cmd: `CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}` }]
-        : [];
+    // A tag that the engine has or had: its `onair` would pass for the one of this take.
+    const isKnown = (used: string) => used === forkForegroundTag || forkClips.has(used) || forkOldTags.includes(used);
+    let tag: string;
+    do {
+        forkTakeCounter += 1;
+        tag = takeTag(item.id, isKnown(item.id) ? item.id : forkForegroundTag, forkTakeCounter);
+    } while (isKnown(tag));
     await settleGraphicsMode();
     if (isStale()) return null;
 
@@ -1077,23 +1210,46 @@ async function forkTake(
         after: null,
         expect: null,
     });
+    if (isStale()) return null;
     const loaded = await dispatchForkItem('loadbg', PROGRAM_CHANNEL, CASPAR_LAYERS.video, clip, tag);
     if (loaded.code >= 400) {
         throw new Error(`LOADBG of ${describeForkItem(item)} refused: ${loaded.body}`);
     }
     if (isStale()) return null;
+    // No live row can come from here on: it is older than this take, or this take is over.
+    const live = liveLayer.last();
+    const clearsLive = !!live && !(hold.isAutomatic && live.by === 'button') && hold.order === liveOrders && liveLayer.nextTurn();
+    const extra: OnairAction[] = clearsLive
+        ? [{ kind: 'command', cmd: `CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}` }]
+        : [];
+    // On the same frame. Also when nothing is up any more, and the sound is not back yet.
+    if (liveSound.isOff() && (clearsLive || (!liveLayer.last() && hold.order === liveOrders))) extra.push(...clipBackLines().map(asAction));
     const graphics = await forkComplianceActions(item, tag);
     await attachForkOnair(tag, [...extra, ...graphics.actions]);
     // A newer take clears this background before it loads its own.
     if (isStale()) return null;
 
-    const record: ForkClipRecord = { ...clip, rowId: item.id, tag, fingerprint: forkFingerprint(item), ...graphics.record };
+    const record: ForkClipRecord = { ...clip, rowId: item.id, item, tag, fingerprint: forkFingerprint(item), clearsLive, ...graphics.record };
     forkClips.set(tag, record);
-    forkPendingTakeTag = tag;
-    await sendRawCommand(`PLAY ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.video}`);
+    forkPendingTakeTag = forkStartingTag = tag;
+    forkTakeTakenAt = Infinity;
+    isOldReportPossible = true;
+    setTimeout(() => { if (forkPendingTakeTag === tag) isOldReportPossible = false; }, OLD_REPORT_MS);
+    // Its report can be lost.
+    if (clearsLive) setTimeout(() => { if (forkPendingTakeTag === tag) void isLiveUp(); }, LIVE_WAITS_FOR_TAKE_MS);
+    // At once: another take of the same row needs another tag.
+    const before = forkForegroundTag;
     forkForegroundTag = tag;
-    forkLiveOnAir = false;
-    return record;
+    try {
+        await sendRawCommand(`PLAY ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.video}`);
+    } catch (error) {
+        if (forkForegroundTag === tag) forkForegroundTag = before;
+        throw error;
+    } finally {
+        if (forkPendingTakeTag === tag) forkTakeTakenAt = Date.now();
+    }
+    // A take or a live row that came meanwhile has the channel.
+    return isStale() ? null : record;
 }
 
 const describeForkItem = (item: PlayoutItem) => item.filename || item.id;
@@ -1101,8 +1257,24 @@ const describeForkItem = (item: PlayoutItem) => item.filename || item.id;
 /** The newest take on its way to `PLAY`, by its `playToken`. Until then the queue is its own: a
  *  sync that took one of the row on air for the clip before it would put its own rows in the place
  *  of the take. One whose file hangs lets the queue go after a while, until it talks to the engine. */
-interface TakeHold { token: number; isOver: boolean; timer?: ReturnType<typeof setTimeout> }
+interface TakeHold {
+    token: number;
+    isOver: boolean;
+    timer?: ReturnType<typeof setTimeout>;
+    /** It waits for the engine to be connected. */
+    isConnecting?: boolean;
+    /** The row on air ended meanwhile. It counts only if the take does not get there. */
+    ended?: EngineEvent;
+    hasFailed?: boolean;
+    endsRundown?: boolean;
+    /** It came by itself. The source of the Live button stays up over it. */
+    isAutomatic?: boolean;
+    /** `liveOrders` as it began. The source of a Live button that was pressed later stays. */
+    order: number;
+}
 let forkTakeInWork: TakeHold | null = null;
+/** From the click to `PLAY`: the channel belongs to the operator's take, and nothing else moves on. */
+const isTakeOnItsWay = () => forkTakeInWork?.token === playToken;
 /** Longer than a take waits for its artwork. */
 const TAKE_HOLDS_QUEUE_MS = 3_000;
 let isSyncHeldBack = false;
@@ -1123,10 +1295,143 @@ function holdQueue(hold: TakeHold, limitMs: number | null) {
     hold.timer = setTimeout(() => {
         hold.isOver = true;
         runHeldSync();
+        if (hold.ended && hold.token === playToken) giveUpRetake(hold.ended);
     }, limitMs);
 }
-async function whileTaking<T>(token: number, take: (hold: TakeHold) => Promise<T>): Promise<T> {
-    const mine: TakeHold = forkTakeInWork = { token, isOver: false };
+/** The row on air was taken again, its file does not come, and it has ended: the rundown goes on. */
+function giveUpRetake(ended: EngineEvent) {
+    if (tagBase(ended.tag) !== currentKey) return;
+    playToken += 1;
+    void followEngine(ended);
+}
+const RATING_IS_DRAWN_MS = 400;
+/**
+ * A live row draws its rating, also when a take over it or the Live button takes its place on the
+ * screen. For when it is off, and the clip under it is seen: finds that clip, and answers how to draw its own.
+ */
+async function ratingUnderLive(): Promise<(isWanted: () => boolean) => Promise<void>> {
+    const drawn = lastAppliedComplianceItem;
+    if (!isForkMode() || drawn?.type !== 'live') return async () => {};
+    const info = await invoke<ForkQueueInfo | null>('caspar_fork_probe', { channel: PROGRAM_CHANNEL, layer: CASPAR_LAYERS.video }).catch(() => null);
+    const tag = info?.foreground?.tag;
+    const rowId = tag && !isFallbackTag(tag) ? tagBase(tag) : null;
+    const item = rowId
+        ? findLiveItemById(rowId) ?? queuedItems.find((it) => queueKey(it) === rowId) ?? forkClips.get(tag!)?.item
+        : info ? idleStationIdItem() : undefined;
+    return async (isWanted) => {
+        if (!item || lastAppliedComplianceItem !== drawn || !isWanted()) return;
+        // The logo may come from a slow share.
+        await Promise.race([drawGraphics(item), wait(RATING_IS_DRAWN_MS)]);
+    };
+}
+/**
+ * A take failed over a live row, and the Live button took that row off: the clip under it is on air
+ * again, and the rundown goes on from there. Not if it has ended, or its row is not there any more.
+ */
+async function goOnFromClipUnderLive(isWanted: () => boolean): Promise<void> {
+    if (!isForkMode() || (forkForegroundTag && tagBase(forkForegroundTag) === currentKey)) return;
+    const token = playToken;
+    const info = await invoke<ForkQueueInfo | null>('caspar_fork_probe', { channel: PROGRAM_CHANNEL, layer: CASPAR_LAYERS.video }).catch(() => null);
+    const tag = info?.foreground?.tag;
+    if (!tag || token !== playToken || !isWanted() || liveLayer.last() || lastClip?.tag !== tag || lastClip.ended) return;
+    if (tagBase(tag) === currentKey || !queueContainsKey(queuedItems, tagBase(tag))) return;
+    await adoptForkOnAir();
+    // It ended meanwhile, with nothing behind it.
+    if (lastClip?.ended && lastClip.tag === tag && token === playToken && isWanted()) await goOnAfter(lastClip.ended);
+}
+/** Asks the engine, unless it is known that nothing is there. */
+async function isLiveUp(): Promise<boolean> {
+    if (!liveLayer.last()) return false;
+    for (;;) {
+        const turn = liveLayer.nextTurn();
+        if (await probeLayerOccupancy(CASPAR_LAYERS.live) !== 'empty') return true;
+        if (!liveLayer.isJustPlayed()) {
+            liveLayer.isSeenEmpty(turn);
+            return false;
+        }
+        await wait(JUST_PLAYED_MS);
+    }
+}
+/** Under the Live button the rundown waits: `followEngine` goes on with the way back. */
+let waitsForWayBack: { token: number; before: string | null; ended?: EngineEvent } | null = null;
+/** The Live button with this number in `liveOrders` has no source yet. */
+let liveOnItsWay = 0;
+/**
+ * A take did not get there. The engine still plays the row before it, or went on by itself:
+ * follow it, and queue behind it again. If that row ended with nothing behind it, or a live source
+ * was taken off with nothing under it, take the next.
+ * `before` is the row it goes on after. '' : back from the Live button, and that row is not known.
+ */
+async function followEngine(ended?: EngineEvent, before = forkForegroundTag): Promise<void> {
+    if (!isForkMode() || !isCasparConnected.value) return;
+    const token = playToken;
+    const live = liveLayer.last();
+    // The live row before it is still up: the clip under it has nothing to say.
+    if (await isLiveUp() && live?.by === 'row') {
+        // A take that did not get so far may have drawn its rating.
+        if (token === playToken && live.item) await casparPlayoutService.applyComplianceForItem?.(live.item);
+        return;
+    }
+    if (token !== playToken) return;
+    const isFollowed = await adoptForkOnAir().catch((error) => {
+        console.warn('[CasparCG] The row on air was not picked up again', error);
+        return false;
+    });
+    if (token !== playToken) return;
+    const isUnderLive = () => {
+        if (!liveLayer.last() && liveOnItsWay !== liveOrders) return false;
+        // A second take that failed over the fallback: still the row before the first one.
+        if (!ended && isFallbackTag(before) && waitsForWayBack) waitsForWayBack.token = token;
+        else waitsForWayBack = { token, before, ended };
+        return true;
+    };
+    if (isFollowed) {
+        // It ended with nothing behind it, and its last frame stays up. On the way back it may be from before other live rows.
+        if (!lastClip?.ended || lastClip.tag !== forkForegroundTag || before === '') return;
+        ended = lastClip.ended;
+        if (!isUnderLive()) await goOnAfter(ended);
+        return;
+    }
+    if (isFallbackTag(forkForegroundTag)) drawFallbackGraphics();
+    if (isOffAir || isUnderLive()) return;
+    // Only the engine knows that: a clip that is not in the rundown any more plays on, and an answer can be lost.
+    if (!isFallbackTag(forkForegroundTag)) {
+        waitsForEnd = token;
+        if (await probeLayerOccupancy(CASPAR_LAYERS.video) !== 'empty') {
+            if (!await isLastClipOver()) return;
+            ended ??= lastClip?.ended;
+        }
+    }
+    if (token !== playToken || isUnderLive()) return;
+    // The row before it is gone, and the report of its end is still on its way.
+    if (before && !isFallbackTag(before)) ended ??= { seq: 0, kind: 'ended', tag: before, frame: 0, timeMs: 0, reason: 'ended' };
+    if (ended) {
+        await goOnAfter(ended);
+    } else if (!isFallbackTag(forkForegroundTag)) {
+        searchToken = token;
+        await advanceNext(false);
+    }
+}
+/** Without a fallback the last frame of a clip that ended stays up. */
+async function isLastClipOver(): Promise<boolean> {
+    if (!lastClip?.ended) return false;
+    const info = await invoke<ForkQueueInfo | null>('caspar_fork_probe', { channel: PROGRAM_CHANNEL, layer: CASPAR_LAYERS.video }).catch(() => null);
+    return !!info?.foreground && info.foreground.tag === lastClip?.tag && !!lastClip.ended;
+}
+/** The next row after a clip that ended. If its row was deleted meanwhile: after the one that failed. */
+async function goOnAfter({ tag }: EngineEvent): Promise<void> {
+    const token = playToken;
+    // A refill in flight may still queue the next row, as in `onForkEnded`.
+    await forkSyncIdle;
+    if (token !== playToken || forkWaitingTags.length > 0) return;
+    if (queueContainsKey(queuedItems, tagBase(tag))) claimCurrentKey(tagBase(tag));
+    await advanceNext(true, currentKey);
+}
+/** A take that is part of a longer one (`play`) shares its hold. */
+async function whileTaking<T>(token: number, take: (hold: TakeHold) => Promise<T>, order = liveOrders): Promise<T> {
+    if (forkTakeInWork?.token === token) return take(forkTakeInWork);
+    const mine: TakeHold = forkTakeInWork = { token, order, isOver: false };
+    holdQueue(mine, TAKE_HOLDS_QUEUE_MS);
     try {
         return await take(mine);
     } finally {
@@ -1134,8 +1439,61 @@ async function whileTaking<T>(token: number, take: (hold: TakeHold) => Promise<T
         if (forkTakeInWork === mine) {
             forkTakeInWork = null;
             runHeldSync();
+            if (mine.endsRundown && token === playToken) await endRundown();
+            else if (mine.hasFailed && token === playToken) await followEngine(mine.ended);
         }
     }
+}
+
+/** Longer than a clip needs for its first frame. */
+const LIVE_WAITS_FOR_TAKE_MS = 1_000;
+/**
+ * Before a live source goes up on layer 20. A clip that was taken a moment ago clears that layer
+ * and draws its graphics on its first frame: that has to be behind us. The rows that wait behind
+ * the clip must not cut in under the live source either, with their ratings.
+ */
+async function clearTheWayForLive(isStale: () => boolean): Promise<void> {
+    fenceForkNaturalCuts();
+    await invoke<ForkReply>('caspar_fork_queue_clear', {
+        channel: PROGRAM_CHANNEL,
+        layer: CASPAR_LAYERS.video,
+        after: null,
+        expect: null,
+    }).catch((error) => console.warn('[CasparCG] QUEUE CLEAR before a live row failed', error));
+    await untilTakeIsOnAir(isStale);
+    if (isStale()) return;
+    // What the engine still tells about it belongs to a row that is over.
+    forkPendingTakeTag = null;
+}
+/**
+ * The live source is up, and a clip that was taken before it still waited for its first frame. If
+ * it comes now, it takes the source off: it goes, and nobody sees it. If it came meanwhile, or the
+ * engine went on without it, its rating may be drawn over the one of the live row.
+ */
+async function dropTakeUnderLive(token: number): Promise<void> {
+    isLiveRatingLost = true;
+    if (!forkStartingTag || !await isTakeStarting() || token !== playToken) return;
+    forkStartingTag = null;
+    await sendRawCommand(`CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.video}`);
+}
+async function untilTakeIsOnAir(isStale: () => boolean, isOneComing = () => false): Promise<void> {
+    const until = Date.now() + LIVE_WAITS_FOR_TAKE_MS;
+    for (let turn = 0; (forkStartingTag || isOneComing()) && !isStale() && Date.now() < until; turn += 1) {
+        if (forkStartingTag && turn % 5 === 0) await Promise.race([isTakeStarting(), wait(until - Date.now())]);
+        else await wait(10);
+    }
+}
+/**
+ * Asks the engine about the take in `forkStartingTag`, and forgets it if it is not on its way any
+ * more: its report can be lost, and one that never shows a frame gets none (`PLAYOUT-FORK.md` §3.5).
+ */
+async function isTakeStarting(): Promise<boolean> {
+    const tag = forkStartingTag;
+    const info = await invoke<ForkQueueInfo | null>('caspar_fork_probe', { channel: PROGRAM_CHANNEL, layer: CASPAR_LAYERS.video }).catch(() => null);
+    if (!info || !tag) return false;
+    const isStarting = info.foreground?.tag === tag ? info.foreground.starting : info.waiting.some((item) => item.tag === tag);
+    if (!isStarting && forkStartingTag === tag) forkStartingTag = null;
+    return isStarting;
 }
 
 /** forkTake with dispatchPlayWithRetry's policy for transient failures. */
@@ -1149,6 +1507,8 @@ async function forkTakeWithRetry(item: PlayoutItem, resumeSeekMs: number, isStal
             if (isHardDispatchError(error) || attempt === DISPATCH_RETRY_ATTEMPTS || isStale()) throw error;
             console.warn(`[CasparCG] fork take attempt ${attempt}/${DISPATCH_RETRY_ATTEMPTS} failed, retrying:`, error);
             await new Promise((resolve) => setTimeout(resolve, DISPATCH_RETRY_DELAY_MS));
+            // A newer take has its own rows waiting by now: `forkTake` would forget them.
+            if (isStale()) return null;
         }
     }
     throw lastError;
@@ -1275,7 +1635,7 @@ async function runForkSync(): Promise<void> {
                 if (reply.code !== 409) flagForkRowError(row, `QUEUE of ${describeForkItem(row)} refused: ${reply.body}`);
                 return reply.code;
             }
-            const record: ForkClipRecord = { ...clip, rowId: row.id, tag, fingerprint: desired[index]!.fingerprint, style, addsTemplate: false };
+            const record: ForkClipRecord = { ...clip, rowId: row.id, item: row, tag, fingerprint: desired[index]!.fingerprint, style, addsTemplate: false };
             forkClips.set(tag, record);
             forkWaitingTags = [...forkWaitingTags, tag];
             const graphics = await forkComplianceActions(row, tag);
@@ -1329,10 +1689,21 @@ function forkFault(message: string, level: 'warn' | 'error' = 'warn') {
     recordFrontendFault('caspar-playout', message);
 }
 
+/** The engine reports in order, so this can only be true until the take is on air. Its own tag is new. */
+function isFromBeforeTake({ tag, timeMs }: EngineEvent): boolean {
+    if (!forkPendingTakeTag || tag === forkPendingTakeTag || !isOldReportPossible) return false;
+    return timeMs > 0 && timeMs < forkTakeTakenAt;
+}
+
 function handleEngineEvent(event: EngineEvent) {
     if (!isForkMode() || !event) return;
     switch (event.kind) {
         case 'onair':
+            if (event.tag === forkStartingTag) forkStartingTag = null;
+            if (isFromBeforeTake(event)) {
+                console.info(`[CasparCG] onair ${event.tag} ignored: from before the take of ${forkPendingTakeTag}.`);
+                break;
+            }
             onForkOnAir(event);
             break;
         case 'ended':
@@ -1356,8 +1727,11 @@ function handleEngineEvent(event: EngineEvent) {
  * the rundown's last row was on air, this is the end of the rundown (F1).
  */
 function onForkFallbackOnAir(event: EngineEvent) {
+    // Under a live source nobody sees it. The graphics are those of the live row.
+    if (isOnAirLiveSource() && liveLayer.source.value) return;
     const wasOnFallback = isFallbackTag(forkForegroundTag);
-    const endedRow = !wasOnFallback && !forkPendingTakeTag && isCasparPlaying.value ? currentKey : null;
+    // With a take on its way, the current row is the one that comes, not the one that ended.
+    const endedRow = !wasOnFallback && !forkPendingTakeTag && !isTakeOnItsWay() && isCasparPlaying.value ? currentKey : null;
     forkForegroundTag = event.tag;
     forkWaitingTags = [];
     const previous = fallbackHealth.onAir;
@@ -1385,15 +1759,42 @@ function onForkFallbackOnAir(event: EngineEvent) {
         forkFault(`${what} on air (${event.reason}): no queued item was ready.`, 'error');
     }
     // A take on its way brings its own graphics on its first frame.
-    if (!forkPendingTakeTag) {
-        casparPlayoutService.applyComplianceForItem?.(idleStationIdItem())?.catch?.((error: any) => {
-            console.warn('[CasparCG] Clearing the graphics for the fallback failed', error);
-        });
-    }
+    if (!forkPendingTakeTag) drawFallbackGraphics();
     // F1: the last row is off air; finish the rundown without clearing layer 10.
     if (endedRow && endedRow === lastRow) {
         advanceNext(true, endedRow).catch((error) => console.error('[CasparCG] end of rundown on the fallback failed', error));
     }
+}
+
+function drawFallbackGraphics() {
+    // A live row over it has its own badge. A source whose row is not known, such as the one of the button, has none.
+    const live = liveLayer.last();
+    const row = live?.by === 'row' && live.item ? findLiveItemById(live.item.id) ?? live.item : undefined;
+    if (!row) isLiveRatingLost = true;
+    casparPlayoutService.applyComplianceForItem?.(row ?? idleStationIdItem())?.catch?.((error: any) => {
+        console.warn('[CasparCG] Drawing the graphics for the fallback failed', error);
+    });
+}
+
+function fallbackIsOver() {
+    fallbackHealth.onAir = null;
+    resolveFrontendFaults('caspar-playout', (m) => / on air \(.+\): no queued item was ready\.$/.test(m));
+}
+
+/** The fallback, if that is what the engine shows. Its report can still be on its way. */
+async function fallbackOnAir(): Promise<EngineEvent | null> {
+    const info = await invoke<ForkQueueInfo | null>('caspar_fork_probe', { channel: PROGRAM_CHANNEL, layer: CASPAR_LAYERS.video }).catch(() => null);
+    const tag = info?.foreground?.tag;
+    if (!info || !tag || !isFallbackTag(tag)) return null;
+    return { seq: 0, kind: 'onair', tag, frame: 0, timeMs: 0, reason: 'ended', file: info.fallback.current ?? undefined };
+}
+
+/** The source of a live row was refused, and its rating is drawn: the fallback, if that is what is seen, has none. */
+async function showFallbackInsteadOfLive(token: number): Promise<void> {
+    const event = await fallbackOnAir();
+    if (token !== playToken || !event) return;
+    if (isFallbackTag(forkForegroundTag)) drawFallbackGraphics();
+    else onForkFallbackOnAir(event);
 }
 
 /**
@@ -1434,8 +1835,13 @@ function onForkOnAir(event: EngineEvent) {
 
     const rowId = tagBase(tag);
     let natural = false;
+    searchToken = null;
     if (tag === forkPendingTakeTag) {
         forkPendingTakeTag = null;
+        lastClip = { tag };
+        const { clearsLive } = forkClips.get(tag) ?? {};
+        // Late, or its frame came after a newer source and took that off.
+        if (clearsLive && !liveLayer.isCleared(clearsLive)) void isLiveUp();
         // A newer take or a stop superseded this one.
         if (currentKey !== rowId) return;
     } else {
@@ -1445,12 +1851,14 @@ function onForkOnAir(event: EngineEvent) {
             return;
         }
         forkWaitingTags = forkWaitingTags.slice(at + 1);
+        lastClip = { tag };
         natural = true;
     }
     forkForegroundTag = tag;
+    isOffAir = false;
+    waitsForWayBack = null;
     // A row of ours is on air: the fillers / slate are over.
-    fallbackHealth.onAir = null;
-    resolveFrontendFaults('caspar-playout', (m) => / on air \(.+\): no queued item was ready\.$/.test(m));
+    fallbackIsOver();
     fallbackHealth.rundownFinished = false;
 
     if (natural) {
@@ -1468,7 +1876,7 @@ function onForkOnAir(event: EngineEvent) {
     if (item) lastAppliedComplianceItem = item;
     graphicsWanted = true;
     if (record?.addsTemplate) badgePage.loaded = true;
-    if (record?.addsLogo) logoPage.loaded = true;
+    if (record?.addsLogo) logoPageIsNew();
     if (record?.clearsLogo) forgetPage(logoPage);
 
     isCasparPlaying.value = true;
@@ -1508,12 +1916,28 @@ function onForkOnAir(event: EngineEvent) {
  */
 function onForkEnded(event: EngineEvent) {
     const tag = event.tag;
-    if (!tag) return;
+    // Between two fillers no row ends.
+    if (!tag || isFallbackTag(tag)) return;
     const rowId = tagBase(tag);
+    if (tag === lastClip?.tag) {
+        lastClip.ended = event;
+        if (waitsForEnd === playToken && !isTakeOnItsWay()) {
+            if (liveLayer.last() || liveOnItsWay === liveOrders) waitsForWayBack = { token: playToken, before: tag, ended: event };
+            // The engine may have gone on by itself, with a row that waited there. Without its answer: nothing.
+            else followEngine(event).catch((error) => console.error('[CasparCG] advance after a clip that is not in the rundown failed', error));
+            return;
+        }
+    }
     // The fallback can reach air first, also while a refill is in flight.
     const overNow = () => tag === forkForegroundTag
         || (isFallbackTag(forkForegroundTag) && !forkPendingTakeTag && rowId === currentKey);
-    if (!overNow()) return;
+    // The take of the same row is not on air yet, so this is the end of the one before it.
+    if (!overNow() || tag === forkPendingTakeTag) return;
+    if (isTakeOnItsWay()) {
+        forkTakeInWork!.ended = event;
+        if (forkTakeInWork!.isOver) giveUpRetake(event);
+        return;
+    }
     const token = playToken;
     // A refill in flight may still queue the next row; the engine then plays
     // it at once (an AUTO item on an ended layer) and reports it on air.
@@ -1556,7 +1980,68 @@ async function forgetMissingPages(reason: string): Promise<void> {
     }));
 }
 
-/** F1: does a natural end of the rundown leave the engine's fallback on air? */
+/**
+ * `rowId` is on air. If it is not in the queue, as after a PLAY of another playlist that failed,
+ * its own playlist is the one on air. False when no playlist has it.
+ */
+function queueRowsAround(rowId: string): boolean {
+    if (queueContainsKey(queuedItems, rowId)) return true;
+    const store = useRundownStore();
+    const playlistId = pickRecoveryPlaylistId(store, relaunchCandidate?.onAir.playlistId, [rowId], '');
+    if (!playlistId) return false;
+    const queue = store.getPlayableItems(playlistId).map((i: any) => ({ ...i })) as PlayoutItem[];
+    if (!queueContainsKey(queue, rowId)) return false;
+    if (store.onAirPlaylistId !== playlistId) store.setPlaylistOnAir(playlistId, -1);
+    queuedItems = queue;
+    return true;
+}
+
+/** Nothing follows the live row that is up: it stays the row on air. */
+async function keepLiveRow(item: PlayoutItem): Promise<void> {
+    const key = queueKey(item);
+    queueRowsAround(key);
+    claimCurrentKey(key);
+    isOffAir = false;
+    isCasparPlaying.value = true;
+    useRundownStore().setOnAirPlayingItemById(key);
+    onAdvanceCallback?.(key);
+    pushCheckpoint('');
+    await casparPlayoutService.applyComplianceForItem?.(findLiveItemById(key) ?? item);
+}
+
+/**
+ * The rundown does not end while something of ours is on air. Every end of it that is not a STOP of
+ * the operator comes here: the last row ended, failed or was deleted. The engine already shows its
+ * fallback or its fillers, and they stay. Without one: `stop`.
+ */
+async function endRundown(): Promise<void> {
+    const token = playToken;
+    let isFallbackLeft = shouldFinishOnFallback();
+    if (isFallbackLeft) {
+        // A take of a row that cannot play: asked again when that take is out of the way.
+        if (isTakeOnItsWay()) {
+            forkTakeInWork!.endsRundown = true;
+            return;
+        }
+        // It does not end while something of ours is on air: a live row, or a clip, whose own end comes here again.
+        const isLive = await isLiveUp();
+        if (token !== playToken) return;
+        const live = isLive ? liveLayer.last() : null;
+        if (live?.by === 'row' && live.item) return keepLiveRow(live.item);
+        if (!isFallbackTag(forkForegroundTag) && await adoptForkOnAir() && !lastClip?.ended) return;
+        // After a clip the fallback is there, or needs a moment to open. If none played since the last STOP, it does not come by itself.
+        if (!isLive && !lastClip && !fallbackHealth.rundownFinished) isFallbackLeft = await probeLayerOccupancy(CASPAR_LAYERS.video) !== 'empty';
+        if (token !== playToken) return;
+    }
+    if (isFallbackLeft) {
+        // The report of the fallback may not draw them: it came before, or a badge was drawn after it.
+        drawFallbackGraphics();
+        await finishRundownOnFallback();
+    } else await casparPlayoutService.stop();
+    onAdvanceCallback?.(null);
+}
+
+/** F1: does the end of the rundown leave the engine's fallback on air? */
 function shouldFinishOnFallback(): boolean {
     const settings = getSettingsSnapshot() as any;
     return isForkMode()
@@ -1578,7 +2063,6 @@ async function finishRundownOnFallback(): Promise<void> {
     activeGuard.clear();
     playbackCoordinator.stop('rundown finished on the fallback');
     isCasparPlaying.value = false;
-    isLiveActive.value = false;
     currentCasparDurationMs.value = 0;
     claimCurrentKey(null);
     updateDisplayedTime(0);
@@ -1590,6 +2074,7 @@ async function finishRundownOnFallback(): Promise<void> {
     resumeEvalTimer = null;
     const fallbackTag = isFallbackTag(forkForegroundTag) ? forkForegroundTag : null;
     resetForkState();
+    isOffAir = true;
     // The fillers keep rotating: their next events belong to the same run.
     forkForegroundTag = fallbackTag;
     fallbackHealth.rundownFinished = true;
@@ -1717,7 +2202,10 @@ async function detectEngineMode(): Promise<void> {
             scope: 'caspar-playout',
             message: `Engine mode: ${mode === 'fork' ? 'PlayOut fork (tagged queue, engine events)' : 'stock CasparCG'}`
         }).catch(() => {});
+        const taking = forkTakeInWork;
         resetForkState();
+        // It waits for this handshake.
+        forkTakeInWork = taking;
     }
     engineMode.value = mode;
     if (mode === 'fork') await configureForkFallback();
@@ -1731,6 +2219,7 @@ export const __forkTestHooks = {
         forkReleasedAssets.clear();
     },
     handleEngineEvent,
+    liveLeft: liveSound.left,
     runForkSync,
     adoptForkOnAir: () => adoptForkOnAir(),
     syncIdle: () => forkSyncIdle,
@@ -1973,6 +2462,8 @@ function scheduleOutageProbe(reason: string) {
 /// Freeze playout at the moment the engine was lost. Idempotent per outage.
 function enterEngineOutage(reason: string) {
     if (engineLoss || !isCasparPlaying.value || !currentKey) return;
+    // Nothing to bring back: the take goes out as soon as the connection stands.
+    if (isTakeOnItsWay() && forkTakeInWork!.isConnecting) return;
     const key = currentKey;
     const liveItem = findLiveItemById(key);
     const positionMs = Math.max(0, Math.round(currentCasparMs.value));
@@ -1997,7 +2488,7 @@ function enterEngineOutage(reason: string) {
     if (resumeEvalTimer) clearTimeout(resumeEvalTimer);
     resumeEvalTimer = null;
     isCasparPlaying.value = false;
-    isLiveActive.value = false;
+    liveLayer.releaseButton();
     invoke('caspar_set_playback_paused', { paused: true }).catch(() => {});
 
     // Stop the wall-clock progress (it would keep "playing" a clip no one
@@ -2106,6 +2597,10 @@ const disposeFeedbackListener = async () => {
     if (prematureTransitionUnlisten) {
         try { prematureTransitionUnlisten(); } catch { /* ignore */ }
         prematureTransitionUnlisten = null;
+    }
+    if (liveLeftUnlisten) {
+        try { liveLeftUnlisten(); } catch { /* ignore */ }
+        liveLeftUnlisten = null;
     }
     if (engineEventUnlisten) {
         try { engineEventUnlisten(); } catch { /* ignore */ }
@@ -2704,6 +3199,10 @@ const ensureFeedbackListener = async () => {
             });
         }
 
+        if (!liveLeftUnlisten) {
+            liveLeftUnlisten = await listen<string>('caspar://live-left', (event) => liveSound.left(event.payload));
+        }
+
         if (!engineInstanceUnlisten) {
             engineInstanceUnlisten = await listen<{ instance: number | null; reason: string }>('caspar://engine-instance', (event) => {
                 onEngineInstanceChanged(event.payload?.reason || 'new instance');
@@ -2801,6 +3300,7 @@ const channelTicksPerSecond = () => (getSettingsSnapshot().playoutProfile === 'P
  */
 async function adoptForkOnAir(): Promise<boolean> {
     let info: ForkQueueInfo | null = null;
+    const askedAt = playToken;
     try {
         info = await invoke<ForkQueueInfo | null>('caspar_fork_probe', {
             channel: PROGRAM_CHANNEL,
@@ -2812,6 +3312,17 @@ async function adoptForkOnAir(): Promise<boolean> {
     }
     const foreground = info?.foreground;
     const tag = foreground?.tag || '';
+    // An engine that restarted meanwhile also changes the token, and still has to be recovered.
+    const isOvertaken = () => {
+        if (!isTakeOnItsWay() && !stopsUnderWay.size && (askedAt === playToken || engineLoss)) return false;
+        // The operator took a row or pressed STOP meanwhile. A take needs the names that are in use.
+        if (!forkPendingTakeTag) {
+            forkForegroundTag ??= tag || null;
+            forkOldTags = (info?.waiting ?? []).map((item) => item.tag);
+        }
+        return true;
+    };
+    if (isOvertaken()) return true;
     if (foreground && isFallbackTag(tag)) {
         // AE-4: the engine is on its fallback / fillers (it kept them up while
         // PlayOut was away). Not a foreign clip: the relaunch plan offers
@@ -2829,14 +3340,7 @@ async function adoptForkOnAir(): Promise<boolean> {
 
     const rowId = tagBase(tag);
     const store = useRundownStore();
-    if (!queueContainsKey(queuedItems, rowId)) {
-        const playlistId = pickRecoveryPlaylistId(store, relaunchCandidate?.onAir.playlistId, [rowId], '');
-        if (!playlistId) return false;
-        const queue = store.getPlayableItems(playlistId).map((i: any) => ({ ...i })) as PlayoutItem[];
-        if (!queueContainsKey(queue, rowId)) return false;
-        if (store.onAirPlaylistId !== playlistId) store.onAirPlaylistId = playlistId;
-        queuedItems = queue;
-    }
+    if (!queueRowsAround(rowId)) return false;
     const index = queuedItems.findIndex((it) => queueKey(it) === rowId);
     const item = findLiveItemById(rowId) ?? queuedItems[index]!;
     const hydrated = hydratePlayoutItem(item);
@@ -2850,16 +3354,20 @@ async function adoptForkOnAir(): Promise<boolean> {
         : Math.max(0, (hydrated.trim_out_ms || 0) - trimInMs);
     console.info(`[CasparCG] Fork engine has row ${rowId} on air (tag ${tag}) at ${(positionMs / 1000).toFixed(1)} s; adopting it.`);
 
+    let path = '';
+    try {
+        path = (await prepareCasparMediaPath(hydrated.path)).replace(/\\/g, '/').replace(/"/g, '');
+    } catch { /* the clock works without it */ }
+    if (isOvertaken()) return true;
     claimCurrentKey(rowId);
+    if (lastClip?.tag !== tag) lastClip = { tag };
     // The waiting items carry tags this session did not queue: the refill
     // below replaces them (EXPECT keeps that safe against a cut).
     fenceForkNaturalCuts();
     forkForegroundTag = tag;
     forkPendingTakeTag = null;
-    let path = '';
-    try {
-        path = (await prepareCasparMediaPath(hydrated.path)).replace(/\\/g, '/').replace(/"/g, '');
-    } catch { /* the clock works without it */ }
+    isOffAir = false;
+    waitsForWayBack = null;
     forkClips.set(tag, {
         path,
         seek: null,
@@ -2867,6 +3375,7 @@ async function adoptForkOnAir(): Promise<boolean> {
         durationMs,
         trimInMs,
         rowId,
+        item,
         tag,
         fingerprint: forkFingerprint(item),
         addsTemplate: false,
@@ -2941,13 +3450,17 @@ async function adoptForkOnAir(): Promise<boolean> {
 function onEngineInstanceChanged(reason: string) {
     if (!isForkMode()) return;
     engineRestartSuspected = true;
+    liveLayer.isCleared(liveLayer.nextTurn());
+    const taking = forkTakeInWork;
     resetForkState();
+    if (taking?.isConnecting) forkTakeInWork = taking;
     if (!isCasparPlaying.value || !currentKey) {
         if (reconnectInFlight || !isCasparConnected.value) return;
         // Its layers are empty, also those of an idle channel.
         forgetPage(badgePage);
         forgetPage(logoPage);
         if (graphicsWanted) void drawGraphics(idleStationIdItem());
+        void restoreCrawl(true);
         return;
     }
     enterEngineOutage(`CasparCG restarted (${reason})`);
@@ -2955,6 +3468,7 @@ function onEngineInstanceChanged(reason: string) {
     // Its layers are empty: the resumed row loads its pages, on its first frame.
     forgetPage(badgePage);
     forgetPage(logoPage);
+    void restoreCrawl(true);
     const loss = engineLoss;
     engineLoss = null;
     if (loss) void runEngineRecovery(loss);
@@ -3186,7 +3700,9 @@ async function probeLayer(layer: number): Promise<{ occupancy: LayerOccupancy; i
         // An AMCP application error (404: no such layer) means nothing is
         // there; a transport error means we do not know.
         const message = String((error as any)?.message || error || '');
-        return { occupancy: /code 4\d\d/i.test(message) ? 'empty' : 'unknown', info: '' };
+        // On the live layer only a sure answer counts: a source that is still opening is there.
+        const isEmpty = layer === CASPAR_LAYERS.live ? /code 404/i : /code 4\d\d/i;
+        return { occupancy: isEmpty.test(message) ? 'empty' : 'unknown', info: '' };
     }
 }
 /// Once more when the answer was cut off: taking it for "nothing there" would put a second logo on air.
@@ -3221,6 +3737,7 @@ const isGraphicsMissing = () => graphicsWanted && !arePagesLoaded();
 /// when it does not (first run, after a deploy, or when the update found nothing).
 async function drawPage(draw: PageDraw, isWanted: () => boolean): Promise<void> {
     const page = pageOf(draw);
+    const engine = enginesEnded;
     if (page.loaded) {
         try {
             await invoke('caspar_cg_update', { channel: PROGRAM_CHANNEL, layer: draw.layer, data: draw.data });
@@ -3228,6 +3745,7 @@ async function drawPage(draw: PageDraw, isWanted: () => boolean): Promise<void> 
         } catch (e) {
             console.warn(`[CasparCG] Failed to update CG on layer ${draw.layer}, attempting re-add:`, e);
             page.loaded = false;
+            if (engine !== enginesEnded) return;
         }
     }
 
@@ -3242,7 +3760,9 @@ async function drawPage(draw: PageDraw, isWanted: () => boolean): Promise<void> 
         play: true,
         data: draw.data
     }).then(() => {
-        if (page.cleared === cleared) page.loaded = true;
+        if (page.cleared !== cleared) return;
+        if (page === logoPage) logoPageIsNew();
+        else page.loaded = true;
     }).catch((e: any) => {
         console.warn(`[CasparCG] Failed to add CG on layer ${draw.layer}`, e);
     });
@@ -3405,7 +3925,7 @@ function convertToSplit(): void {
         try {
             await invoke('caspar_cg_add', { channel: PROGRAM_CHANNEL, layer: logo!.layer, template: logo!.template, play: true, data: logo!.data });
             // Two pages draw it now: a row that comes up meanwhile clears layer 30.
-            logoPage.loaded = true;
+            logoPageIsNew();
             for (let waited = 0; waited < CONVERSION_OVERLAP_MS && !isStale(); waited += 50) await wait(50);
         } catch (error) {
             console.warn('[CasparCG] The page of the logo could not be loaded', error);
@@ -3441,6 +3961,64 @@ async function clearBadge(): Promise<void> {
     }
 }
 
+/** The two `CLEAR` of a STOP. They go out once, whoever asks first. */
+interface StopClears { sent: Promise<void> | null; send: () => Promise<void>; isOver: Promise<void> }
+const stopsUnderWay = new Set<StopClears>();
+/** Longer than a STOP waits for the logo, which is the only file that it waits for. */
+const TAKE_WAITS_FOR_STOP_MS = 1_000;
+
+function expectStopClears(): StopClears {
+    let end = () => {};
+    const mine: StopClears = {
+        sent: null,
+        isOver: new Promise((resolve) => { end = resolve; }),
+        send: () => mine.sent ??= clearVideoAndLive().finally(() => {
+            stopsUnderWay.delete(mine);
+            end();
+        }),
+    };
+    stopsUnderWay.add(mine);
+    return mine;
+}
+
+/** Both at once: with one after the other, a take that no longer waits could come between them. */
+async function clearVideoAndLive(): Promise<void> {
+    if (!isCasparConnected.value) return;
+    const commands = [CASPAR_LAYERS.video, CASPAR_LAYERS.live].map((layer) => `CLEAR ${PROGRAM_CHANNEL}-${layer}`);
+    const turn = liveLayer.nextTurn();
+    const replies = await Promise.allSettled(commands.map(sendRawCommandCore));
+    if (replies[1]!.status === 'fulfilled') liveLayer.isCleared(turn);
+    // Only what failed counts: the second can go through on a new connection, and the
+    // reconnect that the first one asks for has to run all the same.
+    await Promise.all(replies.map((reply, at) => reply.status === 'rejected'
+        ? followReply(commands[at]!, Promise.reject(reply.reason))
+        : null));
+}
+
+/**
+ * Before a take loads anything: the `CLEAR` of a STOP that came before it would take
+ * the new clip off again. A STOP that is held up does not hold the take for long:
+ * the take sends them itself then.
+ */
+async function letStopClearFirst(): Promise<void> {
+    if (!stopsUnderWay.size) return;
+    const stops = [...stopsUnderWay];
+    const waitForAll = async () => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+            Promise.all(stops.map((stop) => stop.isOver)),
+            new Promise<void>((resolve) => { timer = setTimeout(resolve, TAKE_WAITS_FOR_STOP_MS); }),
+        ]);
+        clearTimeout(timer);
+    };
+    await waitForAll();
+    const unsent = stops.filter((stop) => stopsUnderWay.has(stop) && !stop.sent);
+    if (!unsent.length) return;
+    // The STOP reports what fails.
+    for (const stop of unsent) stop.send().catch(() => {});
+    await waitForAll();
+}
+
 /// A template of the station's own is cleared at STOP, as ever: what it would do is not known.
 const staysLogoAtStop = () => getSettingsSnapshot().cg?.stationIdEnabled !== false
     && (graphicsMode === 'split' || usesOwnTemplate());
@@ -3452,6 +4030,7 @@ const staysLogoAtStop = () => getSettingsSnapshot().cg?.stationIdEnabled !== fal
 async function takeBadgeOff(): Promise<void> {
     graphicsOrders += 1;
     lastAppliedComplianceItem = null;
+    const engine = enginesEnded;
     const staysLogo = staysLogoAtStop();
     if (graphicsMode === 'split' || !badgePage.loaded || !staysLogo) {
         forgetPage(badgePage);
@@ -3463,6 +4042,7 @@ async function takeBadgeOff(): Promise<void> {
     // this is the first to need the logo. Then it is as long as a disk that answers takes.
     let svgs = advisorySvgCache.now(settings);
     if (svgs.keepLogo && !svgs.customLogoSvg) ({ svgs } = await advisorySvgCache.getSoon(settings));
+    if (engine !== enginesEnded) return;
     if (svgs.keepLogo && !svgs.customLogoSvg && graphicsMode === 'combined' && badgePage.loaded) {
         // An older page would draw its own logo instead. One with the badge on it goes.
         forgetPage(badgePage);
@@ -3507,7 +4087,10 @@ async function finishStopGraphics(): Promise<void> {
 /// Nothing is on air but, perhaps, the engine's own fallback. Asks the engine: after
 /// a relaunch Aether does not know yet. No answer counts as "a row is on air".
 async function isEngineIdle(): Promise<boolean> {
-    if (await probeLayerOccupancy(CASPAR_LAYERS.live) !== 'empty') return false;
+    const live = await probeLayerOccupancy(CASPAR_LAYERS.live);
+    // An Aether that opens again does not know of it, and the next take has to clear it.
+    if (live === 'present') liveLayer.source.value ??= { by: 'row' };
+    if (live !== 'empty') return false;
     if (isForkMode()) {
         const info = await invoke<ForkQueueInfo | null>('caspar_fork_probe', { channel: PROGRAM_CHANNEL, layer: CASPAR_LAYERS.video }).catch(() => null);
         if (info) return !info.foreground || isFallbackTag(info.foreground.tag);
@@ -3536,6 +4119,8 @@ async function reconcileGraphicsLayers(freshEngine: boolean): Promise<{ isBadgeU
     logoPage.loaded = found.logoLoaded;
     hadLogoPage = false;
     setGraphicsMode(found.mode, 'its page runs in the engine');
+    // It was not known until now, or the order was lost with the connection.
+    if (logoPage.loaded && !(tagWanted.isSeen && tagWanted.isDone)) void sendTag();
     if (badge.occupancy === 'present' || found.logoLoaded) graphicsWanted = true;
     const isIdle = await isEngineIdle();
     // Both pages run, and the one on 32 may be of 3.x: it draws the logo whatever it is
@@ -3555,24 +4140,33 @@ async function reconcileGraphicsLayers(freshEngine: boolean): Promise<{ isBadgeU
         }
     }
 
-    const settings = getSettingsSnapshot();
-    if (settings.cgCrawlActive) {
-        const crawl = await probeLayerOccupancy(CASPAR_LAYERS.crawl);
-        if (crawl === 'empty' || (freshEngine && crawl !== 'present')) {
-            console.info('[CasparCG] Restoring the crawl on layer', CASPAR_LAYERS.crawl);
-            crawlTold = crawlPayload(settings);
-            await invoke('caspar_cg_add', {
-                channel: PROGRAM_CHANNEL,
-                layer: CASPAR_LAYERS.crawl,
-                template: settings.cgCrawlTemplate || 'playout/crawl',
-                play: true,
-                data: crawlTold
-            }).catch((error: unknown) => console.warn('[CasparCG] Failed to restore the crawl', error));
-        }
-        // It was on air before this Aether opened, with the settings as they were saved.
-        crawlTold ??= crawlPayload(settings);
-    }
+    await restoreCrawl(freshEngine);
     return { isBadgeUnknown: badge.occupancy === 'unknown' && !isIdle };
+}
+
+/**
+ * The crawl does not belong to a row: no `ONAIR` line and no graphics page brings it back. After a
+ * connect, and after the engine restarted under a connected session.
+ */
+async function restoreCrawl(isFreshEngine: boolean): Promise<void> {
+    if (!getSettingsSnapshot().cgCrawlActive) return;
+    const crawl = await probeLayerOccupancy(CASPAR_LAYERS.crawl);
+    const settings = getSettingsSnapshot();
+    // Switched off while the engine answered.
+    if (!settings.cgCrawlActive) return;
+    if (crawl === 'empty' || (isFreshEngine && crawl !== 'present')) {
+        console.info('[CasparCG] Restoring the crawl on layer', CASPAR_LAYERS.crawl);
+        crawlTold = crawlPayload(settings);
+        await invoke('caspar_cg_add', {
+            channel: PROGRAM_CHANNEL,
+            layer: CASPAR_LAYERS.crawl,
+            template: settings.cgCrawlTemplate || 'playout/crawl',
+            play: true,
+            data: crawlTold
+        }).catch((error: unknown) => console.warn('[CasparCG] Failed to restore the crawl', error));
+    }
+    // It was on air before this Aether opened, with the settings as they were saved.
+    crawlTold ??= crawlPayload(settings);
 }
 
 /// The graphics of the bar (36 to 38) belong to Rust (`graphics/air.rs`), which puts back what a new
@@ -3712,6 +4306,8 @@ const performHandshake = async () => {
     engineRestartSuspected = false;
     engineExitObserved = false;
     const { isBadgeUnknown } = await reconcileGraphicsLayers(freshEngine);
+    // What is off is of an Aether before this one, or its way back was lost with the connection.
+    liveSound.look();
     reconcileBarGraphics();
     await synchronizeOnAirState();
     // What is on air was not one of our rows. A badge that may be there with it, and
@@ -3835,8 +4431,13 @@ function scheduleReconnect() {
 }
 
 async function sendRawCommand(cmd: string): Promise<string> {
+    return followReply(cmd, sendRawCommandCore(cmd));
+}
+
+/** What the answer to a command says about the connection. */
+async function followReply(cmd: string, reply: Promise<string>): Promise<string> {
     try {
-        const response = await sendRawCommandCore(cmd);
+        const response = await reply;
         if (!isCasparConnected.value) {
             isCasparConnected.value = true;
             reconnectAttempt = 0;
@@ -3993,10 +4594,11 @@ function preloadNextItemAfterVerifiedStart(index: number, token: number) {
 /// Play a single queued item by its array index. Registers it with the Rust
 /// state machine (uuid + duration) so Rust owns the advance. No JS advance timer
 /// is set — advance fires from `caspar://advance` (OSC EOF or watchdog deadline).
-async function playItemAt(index: number, token: number, isManual: boolean = false) {
+async function playItemAt(index: number, token: number, isManual: boolean = false, isAsked = isManual) {
     try {
         const snapshotItem = queuedItems[index];
         if (!snapshotItem || token !== playToken) return;
+        const order = liveOrders;
 
         // Prefer the LIVE store item: the snapshot may carry zeroed trims
         // (Bug A). Falls back to the snapshot when the store no longer has it.
@@ -4006,6 +4608,8 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
         // failed dispatch below can never leak it into the next item.
         const resumeSeekMs = pendingResumeSeekMs;
         pendingResumeSeekMs = 0;
+        const returningSince = returningLiveSince;
+        returningLiveSince = null;
 
         // Skip items with error status immediately. Skip by index: re-running
         // advanceNext() from the unchanged currentKey picked this same row
@@ -4014,13 +4618,9 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
         if (item.ingestorStatus === 'error') {
             console.warn(`[CasparCG] Skipping item ${item.filename} because it is flagged with error status.`);
             if (index + 1 < queuedItems.length) {
-                await playItemAt(index + 1, token, isManual);
-            } else if (shouldFinishOnFallback()) {
-                await finishRundownOnFallback();
-                onAdvanceCallback?.(null);
+                await playItemAt(index + 1, token, isManual, isAsked);
             } else {
-                await casparPlayoutService.stop();
-                onAdvanceCallback?.(null);
+                await endRundown();
             }
             return;
         }
@@ -4042,7 +4642,16 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
 
         onAdvanceCallback?.(key);
         const forkVideo = isForkMode() && item.type !== 'live';
-        if (!forkVideo && !await applyComplianceForPlayback(item, token)) return;
+        if (!forkVideo) {
+            await letStopClearFirst();
+            if (token !== playToken) return;
+            if (isForkMode()) await clearTheWayForLive(() => token !== playToken);
+            if (token !== playToken) return;
+            // After a clip that has ended, the fallback is seen until the source opens: the rating comes with it.
+            isLiveRatingLost = !isManual && isForkMode() && await fallbackOnAir() !== null;
+            if (token !== playToken) return;
+            if (!await applyComplianceForPlayback(isLiveRatingLost ? idleStationIdItem() : item, token)) return;
+        }
 
         // Synchronously persist playback state immediately at dispatch start
         savePlaybackState(key, Date.now() - resumeSeekMs, durationMs, {
@@ -4063,13 +4672,34 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
                 throw new Error('No CasparCG live source configured. Set a Live Input Source in Settings.');
             }
             activeGuard.clear();
-            playStartTime.value = Date.now();
-            await sendRawCommand(`CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}`);
-            await sendRawCommand(liveCommand);
+            playStartTime.value = returningSince ?? Date.now();
+            await liveLayer.clear();
             if (token !== playToken) return;
+            const isTakeWaiting = forkStartingTag !== null;
+            try {
+                await liveLayer.play(liveCommand, { by: 'row', item });
+            } catch (error) {
+                if (isForkMode() && isCasparConnected.value) await showFallbackInsteadOfLive(token);
+                throw error;
+            }
+            if (token !== playToken) return;
+            isOffAir = false;
+            waitsForWayBack = null;
+            searchToken = null;
+            if (isForkMode()) {
+                fallbackIsOver();
+                try {
+                    if (isTakeWaiting) await dropTakeUnderLive(token);
+                    if (isLiveRatingLost) await applyComplianceForPlayback(item, token);
+                } catch (error) {
+                    // The source is up: the row is on air, and its time runs.
+                    forkFault(`The rating of the live row ${describeForkItem(item)} could not be drawn: ${String((error as any)?.message || error)}`, 'error');
+                }
+                if (token !== playToken) return;
+            }
             isCasparPlaying.value = true;
             consecutiveSkips = 0;
-            updateDisplayedTime(0);
+            updateDisplayedTime(returningSince === null ? 0 : Date.now() - returningSince);
             currentCasparDurationMs.value = durationMs;
 
             store.startPlaybackProgressTimer(item.id, durationMs, playStartTime.value);
@@ -4092,13 +4722,12 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
                 // on its own first frame (ONAIR CLEAR 1-20).
                 fenceForkNaturalCuts();
                 forkForegroundTag = null;
-                forkLiveOnAir = true;
                 if (durationMs > 0) {
                     forkLiveTimer = setTimeout(() => {
                         forkLiveTimer = null;
                         if (token !== playToken || currentKey !== key) return;
                         advanceNext(true, key).catch((error) => console.error('[CasparCG] live row advance failed', error));
-                    }, durationMs);
+                    }, returningSince === null ? durationMs : Math.max(0, returningSince + durationMs - Date.now()));
                 }
                 return;
             }
@@ -4107,10 +4736,8 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
             return;
         }
 
-        if (isLiveActive.value) {
-            await sendRawCommand(`CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}`);
-            isLiveActive.value = false;
-        }
+        // Our engine takes it off on the first frame of the clip.
+        if (liveLayer.last() && !isForkMode()) await liveLayer.clear();
 
         const nextItem = queuedItems[index + 1];
         let nextPath: string | null = null;
@@ -4148,7 +4775,10 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
             // The clock, the progress bar and the checkpoint start on the
             // take's `onair` event; the queue behind it fills at once
             // (`EXPECT` counts a starting take as the foreground).
-            const record = await whileTaking(token, (hold) => forkTakeWithRetry(item, resumeSeekMs, () => token !== playToken, hold));
+            const record = await whileTaking(token, (hold) => {
+                hold.isAutomatic = !isAsked;
+                return forkTakeWithRetry(item, resumeSeekMs, () => token !== playToken, hold);
+            }, order);
             if (!record || token !== playToken) return;
             isCasparPlaying.value = true;
             consecutiveSkips = 0;
@@ -4260,6 +4890,7 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
 
         if (isManual && item) {
             manualTakeFailure.value = { itemId: item.id, filename: item.filename, message: failure.message };
+            if (forkTakeInWork?.token === token) forkTakeInWork.hasFailed = true;
             return;
         }
 
@@ -4296,7 +4927,10 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
         // readable and gives a transient fault (a share reconnecting, a
         // sidecar still being written) time to clear.
         setTimeout(() => {
-            advanceNext(false).catch(err => {
+            // The operator may have taken something in that second, or before it.
+            if (token !== playToken) return;
+            // After Skip or the way back it is still what the operator asked for.
+            advanceNext(false, null, isAsked).catch(err => {
                 console.error('[CasparCG] auto skip failed', err);
             });
         }, INTER_SKIP_DELAY_MS);
@@ -4306,7 +4940,7 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
 /// Advance to the next queued item by re-resolving the current key's position in
 /// the (possibly reordered) queue. Identity-based, so edits mid-playback cannot
 /// advance the wrong item (plan §2.2 / §A fix).
-async function advanceToNext(token: number, natural: boolean) {
+async function advanceToNext(token: number, natural: boolean, isAsked: boolean) {
     if (token !== playToken) return;
     if (advanceInFlight) return;
     advanceInFlight = true;
@@ -4326,43 +4960,33 @@ async function advanceToNext(token: number, natural: boolean) {
         // transition (plan §1.4 — manual takes must never be clobbered by an
         // in-flight natural advance).
         const transitionToken = playToken;
+        if (searchToken === token) searchToken = transitionToken;
 
         if (currentKey == null) {
-            await casparPlayoutService.stop();
-            onAdvanceCallback?.(null);
+            await endRundown();
             return;
         }
 
         const currentIndex = queuedItems.findIndex((it) => queueKey(it) === currentKey);
         if (currentIndex === -1) {
             // The current item is no longer in the queue snapshot (queue was
-            // rebuilt or cleared mid-playback). Stop instead of wrapping
+            // rebuilt or cleared mid-playback). End instead of wrapping
             // around to queuedItems[0] — the old behavior preloaded and then
             // played the WRONG first row when the queue context changed.
-            await casparPlayoutService.stop();
-            onAdvanceCallback?.(null);
+            await endRundown();
             return;
         }
         const nextIndex = currentIndex + 1;
 
         if (nextIndex >= queuedItems.length) {
-            // F1: in fork mode the engine already shows its fallback / fillers;
-            // a natural end of the rundown leaves them on air. Stop stays an
-            // explicit CLEAR.
-            if (natural && shouldFinishOnFallback()) {
-                await finishRundownOnFallback();
-            } else {
-                await casparPlayoutService.stop();
-            }
-            onAdvanceCallback?.(null);
+            await endRundown();
             return;
         }
 
         const currentItem = queuedItems[currentIndex];
         const nextItem = queuedItems[nextIndex];
         if (!nextItem) {
-            await casparPlayoutService.stop();
-            onAdvanceCallback?.(null);
+            await endRundown();
             return;
         }
 
@@ -4538,14 +5162,15 @@ async function advanceToNext(token: number, natural: boolean) {
                 }, 100);
             }
         } else {
-            await playItemAt(nextIndex, playToken);
+            await playItemAt(nextIndex, playToken, false, isAsked);
         }
     } finally {
         advanceInFlight = false;
     }
 }
 
-export async function advanceNext(natural = false, sourceUuid?: string | null) {
+/** `isAsked`: the operator wants it now, as with Skip. */
+export async function advanceNext(natural = false, sourceUuid?: string | null, isAsked = false) {
     // Nothing advances while the engine is lost: an end-guard or watchdog
     // advance would PLAY into a dead server and skip through the rundown.
     if (engineLoss) return;
@@ -4578,7 +5203,7 @@ export async function advanceNext(natural = false, sourceUuid?: string | null) {
     }
 
     const token = playToken;
-    await advanceToNext(token, natural);
+    await advanceToNext(token, natural, isAsked);
 }
 
 export type QualifiedAdvanceEvent = {
@@ -4632,10 +5257,10 @@ export async function playItemWithIntent(
             }
         }
 
-        if (isLiveActive.value) {
-            await sendRawCommand(`CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}`);
+        const isForkClip = isForkMode() && item.type !== 'live';
+        if (liveLayer.last() && !isForkClip) {
+            await liveLayer.clear();
             if (requestToken !== playToken) return false;
-            isLiveActive.value = false;
         }
 
         const hydrated = hydratePlayoutItem(item);
@@ -4643,7 +5268,7 @@ export async function playItemWithIntent(
         currentCasparDurationMs.value = 0;
         store.stopPlaybackProgressTimer();
 
-        if (isForkMode() && item.type !== 'live') {
+        if (isForkClip) {
             assertPlaybackIntent(intent);
             const isStale = () => requestToken !== playToken
                 || intent.playGeneration !== playbackCoordinator.playGeneration
@@ -4682,6 +5307,7 @@ export async function playItemWithIntent(
             }
         }
 
+        await letStopClearFirst();
         assertPlaybackIntent(intent);
         if (requestToken !== playToken) return false;
 
@@ -4760,7 +5386,59 @@ export async function playItemWithIntent(
             scope: 'caspar-playout',
             message: `Playout intent ${intent.takeId} ${failure.kind} failure for ${item.filename}: ${failure.message}`
         }).catch(() => {});
+        if (forkTakeInWork?.token === requestToken) forkTakeInWork.hasFailed = true;
         return false;
+    }
+}
+
+/** A STOP while Aether connects: what plays in the engine has to go too. */
+async function untilConnectionIsMade(): Promise<void> {
+    if (!reconnectInFlight) return;
+    let isOver = false;
+    reconnectInFlight.catch(() => {}).finally(() => { isOver = true; });
+    const until = Date.now() + TAKE_WAITS_FOR_HANDSHAKE_MS;
+    while (!isCasparConnected.value && !isOver && Date.now() < until) await wait(20);
+}
+
+/** The source of the Live button took the place of a live row, and nothing of the rundown plays under it. */
+async function bringLiveRowBack(): Promise<boolean> {
+    if (!isForkMode() || !isOnAirLiveSource()) return false;
+    returningLiveSince = playStartTime.value;
+    const token = ++playToken;
+    // If it cannot play, the row after it takes the source off: Return is an order.
+    await whileTaking(token, () => playItemAt(queuedItems.findIndex((it) => queueKey(it) === currentKey), token, false, true));
+    return true;
+}
+
+/** Orders of the operator that decide what is on layer 20. The last one counts. */
+let liveOrders = 0;
+
+/** Longer than a handshake that finds an engine in order. */
+const TAKE_WAITS_FOR_HANDSHAKE_MS = 2_000;
+/**
+ * A take waits for a connection that is being made, to its end: the handshake asks what is on
+ * air and draws graphics, and would do so over the take. One that hangs on something does not
+ * hold a take that can go out.
+ */
+async function connectForTake(hold: TakeHold): Promise<void> {
+    if (isCasparConnected.value && (!reconnectInFlight || engineMode.value === 'stock')) return;
+    hold.isConnecting = true;
+    try {
+        const isUp = isCasparConnected.value;
+        const connecting = casparPlayoutService.connect!();
+        if (!isUp) await connecting;
+        else await Promise.race([connecting.catch(() => {}), wait(TAKE_WAITS_FOR_HANDSHAKE_MS)]);
+    } catch (error) {
+        hold.isConnecting = false;
+        // The engine is away for longer. The row of the take goes out, from its start, when it is back.
+        if (hold.token === playToken) {
+            updateDisplayedTime(0);
+            currentCasparDurationMs.value = 0;
+            enterEngineOutage('no connection for the take');
+        }
+        throw error;
+    } finally {
+        hold.isConnecting = false;
     }
 }
 
@@ -4780,12 +5458,19 @@ export const casparPlayoutService: PlayoutService = {
         await runReconnectAttempt(true);
     },
 
+    engineEnds() {
+        enginesEnded += 1;
+        isCasparConnected.value = false;
+    },
+
     async disconnect() {
         reconnectRequested = false;
         clearReconnectTimer();
         stopHeartbeat();
         reconnectAttempt = 0;
         await this.stop({ lowerGraphics: true });
+        // It can take long if the engine hangs. A connection that was asked for meanwhile stays.
+        if (reconnectRequested) return;
         isCasparConnected.value = false;
         await disposeFeedbackListener();
     },
@@ -4795,7 +5480,8 @@ export const casparPlayoutService: PlayoutService = {
         // the top so an in-flight take()/advance cannot clobber this play
         // request, and open the advance dedup window for a fresh run
         // (plan §1.4).
-        playToken += 1;
+        const token = ++playToken;
+        liveOrders += 1;
         invalidatePreloads();
         activeGuard.clear();
         lastAdvanceUuid = null;
@@ -4819,23 +5505,27 @@ export const casparPlayoutService: PlayoutService = {
         claimCurrentKey(startIndex >= 0 && startIndex < items.length
             ? queueKey(items[startIndex]!)
             : null);
+        // Its Skip and Retry are about the take before this one.
+        manualTakeFailure.value = null;
         fenceForkNaturalCuts();
 
-        await ensureFeedbackListener();
-        if (!isCasparConnected.value) {
-            await this.connect();
-        }
+        await whileTaking(token, async (hold) => {
+            await ensureFeedbackListener();
+            await connectForTake(hold);
+            // A newer take or a STOP while it connected.
+            if (token !== playToken) return;
 
-        queuedItems = items.map((i: any) => ({ ...i }));
-        playStartTime.value = Date.now();
-        playStartIndex.value = startIndex;
+            queuedItems = items.map((i: any) => ({ ...i }));
+            playStartTime.value = Date.now();
+            playStartIndex.value = startIndex;
 
-        if (startIndex < 0 || startIndex >= queuedItems.length) {
-            await this.stop();
-            return;
-        }
+            if (startIndex < 0 || startIndex >= queuedItems.length) {
+                await this.stop();
+                return;
+            }
 
-        await playItemAt(startIndex, playToken, true);
+            await playItemAt(startIndex, token, true);
+        });
     },
 
     async pause() {
@@ -4863,13 +5553,19 @@ export const casparPlayoutService: PlayoutService = {
 
     async stop({ lowerGraphics = false } = {}) {
         const token = ++playToken;
+        liveOrders += 1;
+        const clears = expectStopClears();
+        const stopped = lastClip;
+        const engine = enginesEnded;
+        isOffAir = true;
         fenceForkNaturalCuts();
         forkPendingTakeTag = null;
+        forkStartingTag = null;
         invalidatePreloads();
         activeGuard.clear();
         playbackCoordinator.stop('operator stop');
         isCasparPlaying.value = false;
-        isLiveActive.value = false;
+        liveLayer.releaseButton();
         currentCasparDurationMs.value = 0;
         claimCurrentKey(null);
         updateDisplayedTime(0);
@@ -4880,25 +5576,30 @@ export const casparPlayoutService: PlayoutService = {
         cancelEngineRecovery();
         if (resumeEvalTimer) clearTimeout(resumeEvalTimer);
         resumeEvalTimer = null;
-        if (isCasparConnected.value) {
-            // The queue first: a row that the engine cuts to meanwhile brings its own graphics.
-            if (isForkMode()) {
-                await invoke('caspar_fork_queue_clear', {
-                    channel: PROGRAM_CHANNEL,
-                    layer: CASPAR_LAYERS.video,
-                    after: null,
-                    expect: null,
-                }).catch((error) => console.warn('[CasparCG] QUEUE CLEAR on stop failed', error));
-            }
-            await takeBadgeOff();
-        }
-        if (lowerGraphics) lowerBarGraphics();
-        await this.clearOverlays?.();
         try {
+            if (!isCasparConnected.value) await untilConnectionIsMade();
             if (isCasparConnected.value) {
-                await sendRawCommand(`CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.video}`);
-                await sendRawCommand(`CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}`);
+                // The queue first: a row that the engine cuts to meanwhile brings its own graphics.
+                if (isForkMode()) {
+                    await invoke('caspar_fork_queue_clear', {
+                        channel: PROGRAM_CHANNEL,
+                        layer: CASPAR_LAYERS.video,
+                        after: null,
+                        expect: null,
+                    }).catch((error) => console.warn('[CasparCG] QUEUE CLEAR on stop failed', error));
+                }
+                if (engine === enginesEnded) await takeBadgeOff();
             }
+            if (lowerGraphics) lowerBarGraphics();
+            await this.clearOverlays?.();
+        } catch (error) {
+            // The video goes off all the same.
+            await clears.send().catch(() => {});
+            throw error;
+        }
+        try {
+            await clears.send();
+            if (lastClip === stopped) lastClip = null;
             // A take that started meanwhile owns everything below, the graphics too.
             if (token !== playToken) return;
             resetForkState();
@@ -5025,16 +5726,17 @@ export const casparPlayoutService: PlayoutService = {
         fenceForkNaturalCuts();
         manualTakeFailure.value = null;
         playToken += 1;
+        liveOrders += 1;
         const takeToken = playToken;
         invalidatePreloads();
         activeGuard.clear();
 
-        if (!isCasparConnected.value) {
-            await this.connect();
-        }
-        if (takeToken !== playToken) return;
+        await whileTaking(takeToken, async (hold) => {
+            await connectForTake(hold);
+            if (takeToken !== playToken) return;
 
-        await playItemWithIntent(item as any, takeResult.intent, takeToken);
+            await playItemWithIntent(item as any, takeResult.intent, takeToken);
+        });
     },
 
     async clear() {
@@ -5049,18 +5751,50 @@ export const casparPlayoutService: PlayoutService = {
         if (!liveCommand) {
             throw new Error('No CasparCG live source configured. Set a DeckLink Input Device or Live Route in Settings.');
         }
-        await sendRawCommand(`CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}`);
-        await sendRawCommand(liveCommand);
-        isLiveActive.value = true;
+        const order = liveOnItsWay = ++liveOrders;
+        // That search would take the source off again. A clip that it found already stays, under the source.
+        if (searchToken === playToken && !forkPendingTakeTag) playToken += 1;
+        // A clip on its way may clear layer 20 on its first frame.
+        if (isForkMode()) await untilTakeIsOnAir(() => order !== liveOrders, isTakeOnItsWay);
+        try {
+            await letStopClearFirst();
+            if (order !== liveOrders) return;
+            const drawRating = await ratingUnderLive();
+            if (order !== liveOrders) return;
+            await liveLayer.clear();
+            // A take, a STOP or the way back came after it.
+            if (order !== liveOrders) return;
+            // Until the source opens, and if it never does.
+            await drawRating(() => order === liveOrders);
+            if (order !== liveOrders) return;
+            await liveLayer.play(liveCommand, { by: 'button' });
+        } catch (error) {
+            if (liveOnItsWay === order) liveOnItsWay = 0;
+            // Refused, and the row that it took off can come back.
+            if (order === liveOrders && isCasparConnected.value && !liveLayer.last() && !await bringLiveRowBack()
+                && isOffAir && fallbackHealth.rundownFinished) drawFallbackGraphics();
+            throw error;
+        }
+        if (order !== liveOrders) return;
+        liveOnItsWay = 0;
         isCasparPlaying.value = true;
         updateDisplayedTime(0);
     },
 
     async returnFromLive() {
-        if (isCasparConnected.value) {
-            await sendRawCommand(`CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}`);
+        const order = ++liveOrders;
+        const before = liveLayer.lastAsked();
+        if (!isCasparConnected.value) liveLayer.releaseButton();
+        else if (!isLiveActive.value || !await bringLiveRowBack()) {
+            await (await ratingUnderLive())(() => order === liveOrders);
+            // Also when a take came meanwhile and failed: only a newer source stays.
+            await liveLayer.clear(before);
+            // A take over it failed, and nothing of the rundown was left under it.
+            if (order === liveOrders && waitsForWayBack?.token === playToken) await followEngine(waitsForWayBack.ended, waitsForWayBack.before ?? (lastClip?.ended && !queueContainsKey(queuedItems, tagBase(lastClip.tag)) ? lastClip.tag : ''));
+            // The rundown ended under the button: nothing else takes the badge of its last row off.
+            else if (order === liveOrders && isOffAir && fallbackHealth.rundownFinished) drawFallbackGraphics();
+            else await goOnFromClipUnderLive(() => order === liveOrders);
         }
-        isLiveActive.value = false;
     },
 
     async refreshQueue(items) {

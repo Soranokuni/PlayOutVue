@@ -131,6 +131,36 @@ describe('casparProcess service', () => {
     expect(isStopping.value).toBe(false);
   });
 
+  it('is stopping from the start, also while the window still disconnects', async () => {
+    let done!: () => void;
+    const stop = stopCasparServer(false, { disconnect: () => new Promise<void>((r) => { done = r; }) });
+    expect(isStopping.value).toBe(true);
+    expect(invoke).not.toHaveBeenCalledWith('caspar_process_stop', expect.anything());
+    done();
+    await stop;
+    expect(invoke).toHaveBeenCalledWith('caspar_process_stop', { force: false });
+    expect(isStopping.value).toBe(false);
+  });
+
+  it('stops an engine that hangs, although the window cannot disconnect', async () => {
+    vi.useFakeTimers();
+    try {
+      // Before the process ends: what then fails must not be followed by a next command.
+      const engineEnds = vi.fn(() => expect(invoke).not.toHaveBeenCalledWith('caspar_process_stop', expect.anything()));
+      const stop = stopCasparServer(false, { disconnect: () => new Promise(() => {}), engineEnds });
+      await vi.advanceTimersByTimeAsync(2_900);
+      expect(engineEnds).not.toHaveBeenCalled();
+      expect(invoke).not.toHaveBeenCalledWith('caspar_process_stop', expect.anything());
+      await vi.advanceTimersByTimeAsync(200);
+      await stop;
+      expect(engineEnds).toHaveBeenCalledOnce();
+      expect(invoke).toHaveBeenCalledWith('caspar_process_stop', { force: false });
+      expect(isStopping.value).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('restartCasparServer invokes caspar_process_restart and refreshes status', async () => {
     (invoke as any).mockResolvedValue(undefined);
     await restartCasparServer();

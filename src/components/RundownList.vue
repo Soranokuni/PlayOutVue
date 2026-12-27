@@ -5,7 +5,9 @@ import { ask } from '@tauri-apps/plugin-dialog';
 import { useRundownStore, type ComplianceRating, type RundownItem, type RundownPlaylist, type InsertionTarget } from '../stores/rundown';
 import { draggingItem } from '../composables/useDragState';
 import { registerRundownDropSurface, beginRundownDrag, indicatorGeometry, activeDragSession, refreshGeometrySnapshot, type DropSurface, type DragSession } from '../composables/useDragSession';
-import { currentPlayoutMs, currentTotalPlayoutMs, getActivePlayoutService, isPlayoutPlaying, registerPlayoutAdvanceListener } from '../services/playout';
+import { isPrimaryInstance } from '../services/casparProcess';
+import { playRow, stopFromScreen } from '../services/playRow';
+import { currentPlayoutMs, currentTotalPlayoutMs, getActivePlayoutService, isOnAirWithoutRow, isPlayoutPlaying, registerPlayoutAdvanceListener } from '../services/playout';
 import LiveEntryDialog from './LiveEntryDialog.vue';
 import PlaylistControls from './PlaylistControls.vue';
 import PlaylistTotals from './PlaylistTotals.vue';
@@ -404,24 +406,7 @@ registerPlayoutAdvanceListener((uuid) => {
 });
 
 const runPlaylistFrom = async (index: number) => {
-  if (store.isRundownLocked) return;
-  const payload = store.buildPlaybackPayload(index);
-  if (!payload) return;
-
-  const service = getActivePlayoutService();
-  try {
-    if (isPlayoutPlaying.value && store.onAirPlaylistId && store.onAirPlaylistId !== payload.playlistId) {
-      await service.stop();
-      store.clearOnAirState();
-    }
-
-    store.setPlaylistOnAir(payload.playlistId, payload.startVisibleIndex);
-    store.selectedItemId = store.activeItems[payload.startVisibleIndex]?.id || null;
-    await service.play(payload.items as any, payload.startIndex);
-  } catch (error) {
-    store.clearOnAirState();
-    console.error('[Playback] Failed to start playlist', error);
-  }
+  if (!store.isRundownLocked) await playRow(index);
 };
 
 const structuralFingerprint = computed(() =>
@@ -498,11 +483,6 @@ watch(
     }, 500);
   }
 );
-
-const stopPlayback = async () => {
-  await getActivePlayoutService().stop({ lowerGraphics: true });
-  store.clearOnAirState();
-};
 
 const onContextMenu = (event: MouseEvent, index: number, item: RundownItem) => {
   store.selectedItemId = item.id;
@@ -1465,13 +1445,14 @@ onUnmounted(() => {
           Live block
         </BaseButton>
         <BaseButton
-          v-if="isPlayoutPlaying"
+          v-if="isPlayoutPlaying || isOnAirWithoutRow"
           class="btn-stop rw-header-stop-btn"
           variant="ghost"
           size="sm"
           icon="stop"
           title="Stop"
-          @click="stopPlayback"
+          :disabled="!isPrimaryInstance"
+          @click="stopFromScreen"
         >
           Stop
         </BaseButton>
