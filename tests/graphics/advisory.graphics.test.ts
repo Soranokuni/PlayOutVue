@@ -382,6 +382,52 @@ describe('timing and content, without the reference', () => {
       expect(one.some((m, i) => m.icon.join() !== alone[i]!.icon.join())).toBe(true)
     })
 
+    it.each([
+      ['violence', { violence: '' }],
+      ['violence', { violence: '   ' }],
+      ['violence sex drugs language', EMPTY],
+      ['violence sex language', { sex: '' }],
+      ['violence sex language', {}],
+    ] as [string, Words][])('on air with the page of the Studio, the same: %s, %o', async (descriptors, texts) => {
+      const page = stage.pages[3]
+      const r = row('16', descriptors, { tp: true, tag: 'movie' })
+      const drawn = async (url: string) => {
+        await page.run((x: any) => load('candidate', x).then(() => null), [`/candidate/${url}?onair=1`])
+        await page.run((p: any) => (update('candidate', [p]), null), livePayload(r, words(texts)))
+        return page.run((at: number[]) => at.map((t) => (seek('candidate', t), lines('candidate'))), MOMENTS)
+      }
+      const want = await drawn('advisory.html')
+      expect(want.flat().some((line: string) => line.startsWith('path '))).toBe(true)
+      expect(await drawn('advisory_studio.html')).toEqual(want)
+    })
+
+    it('in the Studio, a caption that is emptied leaves the icon, and comes back when it is written', async () => {
+      const page = stage.pages[3]
+      // Not a layer whose time the test moves: the Studio has a clock of its own.
+      await page.run(() => new Promise((resolve) => {
+        const studio = Object.assign(document.createElement('iframe'), { id: 'studio', src: '/candidate/advisory_studio.html?studio=1' })
+        studio.onload = () => resolve(null)
+        document.body.append(studio)
+      }))
+      const write = (text: string) =>
+        page.run((value: string) => {
+          const doc = document.querySelector<HTMLIFrameElement>('#studio')!.contentDocument!
+          for (const field of doc.querySelectorAll<HTMLInputElement>('[id^="txt-warn-"]:not(#txt-warn-lead)')) {
+            field.value = value
+            field.dispatchEvent(new Event('input', { bubbles: true }))
+          }
+          return [...doc.querySelectorAll<HTMLElement>('[id^="slot-warning"]')].map((slot) => ({
+            icon: !!slot.querySelector('.warning-icon-wrapper svg'),
+            text: getComputedStyle(slot.querySelector('.warning-text-group')!).display !== 'none' && slot.querySelector<HTMLElement>('.warning-text-group')!.innerText.includes(value.trim() || '\0'),
+          }))
+        }, text)
+      expect(await write('ΛΕΖΑΝΤΑ')).toEqual([{ icon: true, text: true }])
+      expect(await write('')).toEqual([{ icon: true, text: false }])
+      expect(await write('  ')).toEqual([{ icon: true, text: false }])
+      expect(await write('ΛΕΖΑΝΤΑ')).toEqual([{ icon: true, text: true }])
+      await page.run(() => (document.querySelector('#studio')!.remove(), null))
+    })
+
     it('a preset that never had captions keeps those of the page', async () => {
       const { descriptorTexts, ...old } = styling
       expect(descriptorTexts).toBeTruthy()
