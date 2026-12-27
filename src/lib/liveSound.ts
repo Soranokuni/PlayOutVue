@@ -3,49 +3,68 @@ const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, 
 const AGAIN_MS = 250;
 /** Its report can be lost: how often it is asked whether the source is still there. */
 const LOOK_MS = 2_000;
+/** Another engine than ours sends no report. */
+const LOOK_WITHOUT_REPORT_MS = 500;
+/** That engine does not say either when the source has its first frame. */
+const FIRST_FRAME_MS = 1_000;
+/** The way back does not wait longer than this for the badge. */
+const REVEAL_MS = 400;
 
 /**
- * The sound of the clip under a live source. It goes with the first frame of the source, which only
- * the engine knows, and is back as soon as nothing is on the live layer. The volume belongs to the
- * layer of the clip: whatever plays there next has it too. So it is asked for until the engine says yes.
+ * What the clip under a live source does not show: its sound, and under the source of the button its
+ * badge and warning too. They go with the first frame of the source, which only our engine knows, and
+ * are back as soon as nothing is on the live layer. Both belong to a layer, not to the clip: whatever
+ * plays there next has them too. So they are asked for until the engine says yes.
  */
 export function createLiveSound(engine: {
-    /** Only our engine can tie the sound to the first frame. */
+    /** Only our engine can tie them to the first frame. */
     isAble: () => boolean;
     isConnected: () => boolean;
     /** With the first frame of the source with this tag. An engine that does not have it any more does nothing. */
-    mute: (tag: string) => Promise<unknown>;
+    cover: (tag: string, by: 'button' | 'row') => Promise<unknown>;
+    /** The badge alone, and now. */
+    hideBadge: () => Promise<unknown>;
+    /** Answers how long after it the badge is seen, in milliseconds. */
+    showBadge: () => Promise<number>;
     restore: () => Promise<unknown>;
     isLayerEmpty: () => Promise<boolean>;
 }) {
     const started = Date.now().toString(36);
     let sources = 0, turn = 0;
-    /** It is off, or may go off with a first frame that is still to come. */
+    /** The sound or the badge is off, or may go off with a first frame that is still to come. */
     let isOff = false;
+    let isBadgeOff = false;
     /** The engine took a source, and no sure end of that is known. */
     let isUp = false;
     /** It was asked for again, and the engine has not said yes. */
     let isOwed = false;
-    /** The source that is up, and whether the engine has its line about the sound. */
-    let tag: string | null = null, isTold = false;
+    /** The source that is up, and whether the engine knows what goes with its first frame. */
+    let tag: string | null = null, by: 'button' | 'row' | null = null, since = 0, isTold = false;
     /** The last one that was asked for. */
     let asked: string | null = null;
     let last: Promise<unknown> = Promise.resolve();
     /** One after the other, and not at all if something newer came meanwhile. */
-    const inOrder = (mine: number, send: () => Promise<unknown>) => {
+    const inOrder = <T>(mine: number, send: () => Promise<T>) => {
         const done = last.then(() => mine === turn ? send() : null);
         last = done.catch(() => {});
         return done;
     };
     const restore = async (mine: number) => {
         isOwed = true;
-        while (mine === turn) {
+        await pay(mine);
+    };
+    /** Until it is said yes to, once, however many wait for it. */
+    const pay = async (mine: number) => {
+        while (mine === turn && isOwed) {
             try {
-                if (engine.isConnected()) return await inOrder(mine, () => engine.restore().then(() => { isOwed = false; }));
+                if (engine.isConnected()) await inOrder(mine, async () => {
+                    if (isOwed) await engine.restore();
+                    isOwed = false;
+                });
             } catch (error) {
-                console.warn('[CasparCG] The sound under the live source is not back yet', error);
+                console.warn('[CasparCG] The clip under the live source does not have its sound and badge back yet', error);
             }
-            await wait(AGAIN_MS);
+            if (isOwed) await wait(AGAIN_MS);
         }
     };
     /** A sure end of the source. */
@@ -54,27 +73,38 @@ export function createLiveSound(engine: {
         isUp = false;
         if (!isOff) return;
         await restore(mine);
-        if (mine === turn) isOff = false;
+        if (mine === turn) isOff = isBadgeOff = false;
     };
-    const mute = async (mine: number, source: string) => {
+    const cover = async (mine: number) => {
+        const [source, who] = [tag, by!];
         isTold = true;
-        await inOrder(mine, () => engine.mute(source)).catch((error) => {
+        if (who === 'button') isBadgeOff = true;
+        await inOrder(mine, () => source ? engine.cover(source, who) : engine.hideBadge()).catch((error) => {
             // The next look asks again.
             if (tag === source) isTold = false;
-            console.warn('[CasparCG] The clip under the live source keeps its sound', error);
+            console.warn('[CasparCG] The clip under the live source keeps its sound or badge', error);
         });
     };
+    /** A row has a badge of its own, and the way back of the button before it was refused. */
+    const showBadgeOfRow = async (mine: number) => {
+        while (isBadgeOff && mine === turn) {
+            await inOrder(mine, engine.showBadge).then(() => { if (mine === turn) isBadgeOff = false; }, () => wait(AGAIN_MS));
+        }
+    };
+    /** Without a line for the first frame the badge goes by the clock. */
+    const isDue = () => !!tag || (by === 'button' && Date.now() - since >= FIRST_FRAME_MS);
     const watch = async (mine: number, isFirstAtOnce: boolean) => {
         let isBack = false;
         for (let at = 0; mine === turn; at += 1) {
-            if (at || !isFirstAtOnce) await wait(LOOK_MS);
+            if (at || !isFirstAtOnce) await wait(engine.isAble() ? LOOK_MS : LOOK_WITHOUT_REPORT_MS);
             if (mine !== turn) return;
             if (!engine.isConnected()) continue;
             const isEmpty = await engine.isLayerEmpty();
             if (mine !== turn) return;
             if (!isEmpty) {
                 isBack = false;
-                if (tag && !isTold && !isOwed) void mute(mine, tag);
+                if (isOwed) void pay(mine);
+                else if (!isTold && isDue()) void cover(mine);
             } else if (!isUp) return void back();
             else if (!isBack) {
                 // The answer can be wrong, and the first frame still to come: a sure end sends it again.
@@ -85,7 +115,7 @@ export function createLiveSound(engine: {
     };
     /** Not known whether a source is up: asks, and goes on asking. */
     const look = () => {
-        isOff = true;
+        isOff = isBadgeOff = true;
         void watch(++turn, true);
     };
     return {
@@ -93,15 +123,27 @@ export function createLiveSound(engine: {
         /** The tag of a source that is asked for now. */
         next: () => engine.isAble() ? asked = `live:${started}-${++sources}` : null,
         /** The engine took the source, or may have. Until its first frame the clip is seen and heard. */
-        follow(source: string) {
-            [asked, tag, isTold] = [source, source, false];
+        follow(source: string | null, who: 'button' | 'row') {
+            [asked, tag, by, since, isTold] = [source, source, who, Date.now(), false];
+            // Another engine leaves the sound, and a row has its own badge.
+            if (!source && who === 'row' && !isBadgeOff) return void (turn += 1);
             isOff = isUp = true;
             const mine = ++turn;
-            void (isOwed ? restore(mine) : Promise.resolve()).then(() => mine === turn ? mute(mine, source) : null);
+            void pay(mine).then(() => source && mine === turn ? cover(mine) : null);
+            if (who === 'row') void showBadgeOfRow(mine);
             void watch(mine, false);
         },
+        /** The source goes off with the next command. The badge is there before the picture under it. */
+        async reveal() {
+            const mine = ++turn;
+            // If it stays after all, the next look hides the badge again.
+            isTold = false;
+            void watch(mine, false);
+            const isSeen = inOrder(mine, engine.showBadge).then((late) => late ? wait(late) : null, () => {});
+            await Promise.race([isSeen, wait(REVEAL_MS)]);
+        },
         /** The engine did not take the source: the one before it can still be up. */
-        refused(source: string) {
+        refused(source: string | null) {
             if (asked === source) asked = tag;
             look();
         },

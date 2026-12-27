@@ -9,7 +9,9 @@ describe('the sound under a live source', () => {
     const make = () => createLiveSound({
         isAble: () => isAble,
         isConnected: () => isConnected,
-        mute: (tag) => say(`off with ${tag.split('-')[1]}`)(),
+        cover: (tag) => say(`off with ${tag.split('-')[1]}`)(),
+        hideBadge: say('badge off'),
+        showBadge: async () => { await say('badge on')(); return 0; },
         restore: say('on'),
         isLayerEmpty: async () => isEmpty,
     });
@@ -35,7 +37,7 @@ describe('the sound under a live source', () => {
         const sound = make();
         let answer = () => {};
         answers = [() => new Promise<void>((done) => { answer = done; })];
-        sound.follow(sound.next()!);
+        sound.follow(sound.next()!, 'row');
         await pass(1);
         sound.back();
         await pass(500);
@@ -47,16 +49,16 @@ describe('the sound under a live source', () => {
     });
     it('what a newer source overtook is not sent any more', async () => {
         const sound = make();
-        sound.follow(sound.next()!);
+        sound.follow(sound.next()!, 'row');
         sound.back();
-        sound.follow(sound.next()!);
+        sound.follow(sound.next()!, 'row');
         await pass(10);
         expect(sent.at(-1)).toBe('off with 2');
         expect(sound.isOff()).toBe(true);
     });
     it('refused, and without a connection, it goes on trying', async () => {
         const sound = make();
-        sound.follow(sound.next()!);
+        sound.follow(sound.next()!, 'row');
         await pass(1);
         answers = [no, no, no];
         sound.back();
@@ -73,10 +75,10 @@ describe('the sound under a live source', () => {
     it('a source from before says nothing about this one', async () => {
         const sound = make();
         const first = sound.next()!;
-        sound.follow(first);
+        sound.follow(first, 'row');
         await pass(1);
         const second = sound.next()!;
-        sound.follow(second);
+        sound.follow(second, 'row');
         await pass(1);
         sound.left(first);
         await pass(1000);
@@ -90,7 +92,7 @@ describe('the sound under a live source', () => {
             sent = [];
             const sound = make();
             const tag = sound.next()!;
-            sound.follow(tag);
+            sound.follow(tag, 'row');
             await pass(1500);
             isEmpty = true;
             await pass(1000);
@@ -110,7 +112,7 @@ describe('the sound under a live source', () => {
     it('somebody else found nothing there before the first frame: a sure end still brings it back', async () => {
         const sound = make();
         const tag = sound.next()!;
-        sound.follow(tag);
+        sound.follow(tag, 'row');
         await pass(1);
         sound.seenEmpty();
         await pass(1);
@@ -129,19 +131,32 @@ describe('the sound under a live source', () => {
     });
     it('a new source before the way back got its yes: the sound is there until its first frame', async () => {
         const sound = make();
-        sound.follow(sound.next()!);
+        sound.follow(sound.next()!, 'row');
         await pass(1);
         answers = [no];
         sound.back();
         await pass(1);
         expect(sent).toEqual(['off with 1', 'on']);
-        sound.follow(sound.next()!);
+        sound.follow(sound.next()!, 'row');
         await pass(1);
         expect(sent).toEqual(['off with 1', 'on', 'on', 'off with 2']);
     });
+    it('a way back that a new connection cut short is still sent before the next source goes on without its line', async () => {
+        const sound = make();
+        sound.follow(sound.next()!, 'row');
+        await pass(1);
+        answers = [no, no];
+        sound.back();
+        await pass(1);
+        sound.follow(sound.next()!, 'row');
+        await pass(1);
+        sound.look();
+        await pass(5000);
+        expect(sent).toEqual(['off with 1', 'on', 'on', 'on', 'off with 2']);
+    });
     it('gone, and the look that finds it says so once', async () => {
         const sound = make();
-        sound.follow(sound.next()!);
+        sound.follow(sound.next()!, 'row');
         isEmpty = true;
         await pass(9000);
         expect(sent).toEqual(['off with 1', 'on']);
@@ -149,7 +164,7 @@ describe('the sound under a live source', () => {
     it('a refused source: the end of the one that is still up is heard at once', async () => {
         const sound = make();
         const first = sound.next()!;
-        sound.follow(first);
+        sound.follow(first, 'row');
         await pass(1);
         sound.refused(sound.next()!);
         await pass(300);
@@ -161,7 +176,7 @@ describe('the sound under a live source', () => {
     it('a line about the sound that is refused is sent again while the source is up', async () => {
         const sound = make();
         answers = [no];
-        sound.follow(sound.next()!);
+        sound.follow(sound.next()!, 'row');
         await pass(1900);
         expect(sent).toEqual(['off with 1']);
         await pass(5000);

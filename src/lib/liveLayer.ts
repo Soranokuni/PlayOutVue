@@ -9,7 +9,7 @@ export const JUST_PLAYED_MS = 100;
  * What is on the live layer. Each change has the number of its turn at the engine. Its answer says
  * what is there from then on, whoever asked, unless a later turn was answered before it.
  */
-export function createLiveLayer<Row>(send: (command: string) => Promise<unknown>, clearCommand: string, isConnected: () => boolean, sound?: Pick<LiveSound, 'next' | 'follow' | 'refused' | 'back' | 'seenEmpty'>) {
+export function createLiveLayer<Row>(send: (command: string) => Promise<unknown>, clearCommand: string, isConnected: () => boolean, sound?: Pick<LiveSound, 'isOff' | 'next' | 'follow' | 'reveal' | 'refused' | 'back' | 'seenEmpty'>) {
     /** By the last answer: it is up, or may be. */
     const source = shallowRef<LiveSource<Row> | null>(null);
     /** Asked for, not answered yet: what was there before is still seen. */
@@ -40,24 +40,25 @@ export function createLiveLayer<Row>(send: (command: string) => Promise<unknown>
         /** The answer to a question. */
         isSeenEmpty: (turn: number) => settle(turn, null, false),
         async clear() {
+            if (sound?.isOff()) await sound.reveal();
             const turn = ++turns;
             await send(clearCommand);
             settle(turn, null);
         },
         async play(command: string, asked: LiveSource<Row>) {
             const turn = lastPlay = ++turns;
-            const tag = sound?.next();
+            const tag = sound?.next() ?? null;
             const next = opening.value = shallowReactive(asked);
             try {
                 await send(tag ? `${command} TAG ${tag}` : command);
                 playedAt = Date.now();
-                if (settle(turn, next) && tag) sound?.follow(tag);
+                if (settle(turn, next)) sound?.follow(tag, asked.by);
             } catch (error) {
                 // Refused: what was there stays. Without an answer it may be up.
                 if (!isConnected()) settle(turn, next);
                 // An answer that came broken says nothing either.
                 const isRefused = isConnected() && /code [45]\d\d/i.test(String((error as any)?.message ?? error));
-                if (tag) isRefused ? sound?.refused(tag) : sound?.follow(tag);
+                isRefused ? sound?.refused(tag) : sound?.follow(tag, asked.by);
                 throw error;
             } finally {
                 if (opening.value === next) opening.value = null;

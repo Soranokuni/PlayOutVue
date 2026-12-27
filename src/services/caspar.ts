@@ -850,11 +850,45 @@ let forkTakeTakenAt = 0;
 const OLD_REPORT_MS = 5_000;
 let isOldReportPossible = false;
 const SOUND_OF_CLIP = `MIXER ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.video} VOLUME`;
+/** Longer than a page needs for its next picture. */
+const PAGE_DRAWS_MS = 100;
+/** One page draws the logo too: its layer has to stay, and the page hides the rest itself. Until it is known, it may do so for an Aether before this one. */
+let isHiddenByPage = true;
+/** Any page has these two parts, also one of 3.x or from the Studio. The rule outlives each update. */
+const hidingRule = (isSeen: boolean) => `(function(d){var s=d.getElementById('under-live')||d.head.appendChild(d.createElement('style'));s.id='under-live';s.textContent='${isSeen ? '' : '#advisory-stage{opacity:0!important}'}'})(document)`;
+/**
+ * The badge and the warning of the clip under the Live button. The rows that cut in under it go on
+ * drawing theirs, unseen, so that the right ones are there on the way back.
+ */
+function badgeUnderLive(isSeen: boolean): string[] {
+    const layer = `${PROGRAM_CHANNEL}-${badgePage.layer}`;
+    const byPage = `CG ${layer} INVOKE 1 "${hidingRule(isSeen)}"`;
+    if (isSeen) return [`MIXER ${layer} OPACITY 1`, ...(isHiddenByPage && badgePage.loaded ? [byPage] : [])];
+    isHiddenByPage = graphicsMode === 'combined';
+    if (!isHiddenByPage) return [`MIXER ${layer} OPACITY 0`];
+    return badgePage.loaded ? [byPage] : [];
+}
+const clipBackLines = () => [...(isForkMode() ? [`${SOUND_OF_CLIP} 1`] : []), ...badgeUnderLive(true)];
+const asAction = (cmd: string): OnairAction => ({ kind: 'command', cmd });
+async function sendAll(commands: string[]): Promise<void> {
+    for (const command of commands) {
+        await sendRawCommand(command).catch(async (error) => {
+            // A page that is not there hides nothing.
+            if (!command.startsWith('CG ') || await probeLayerOccupancy(badgePage.layer) !== 'empty') throw error;
+        });
+    }
+}
 const liveSound = createLiveSound({
     isAble: () => isForkMode(),
     isConnected: () => isCasparConnected.value,
-    mute: (tag) => attachForkOnair(tag, [{ kind: 'command', cmd: `${SOUND_OF_CLIP} 0` }], CASPAR_LAYERS.live),
-    restore: () => sendRawCommand(`${SOUND_OF_CLIP} 1`),
+    cover: (tag, by) => attachForkOnair(tag, [`${SOUND_OF_CLIP} 0`, ...(by === 'button' ? badgeUnderLive(false) : [])].map(asAction), CASPAR_LAYERS.live),
+    hideBadge: () => sendAll(badgeUnderLive(false)),
+    async showBadge() {
+        await sendAll(badgeUnderLive(true));
+        // The page draws it a little later, not on the frame of the command.
+        return isHiddenByPage ? PAGE_DRAWS_MS : 0;
+    },
+    restore: () => sendAll(clipBackLines()),
     isLayerEmpty: async () => await probeLayerOccupancy(CASPAR_LAYERS.live) === 'empty',
 });
 const liveLayer = createLiveLayer<PlayoutItem>(
@@ -1139,7 +1173,7 @@ async function forkTake(
         ? [{ kind: 'command', cmd: `CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}` }]
         : [];
     // On the same frame. Also when nothing is up any more, and the sound is not back yet.
-    if (liveSound.isOff() && (clearsLive || (!liveLayer.last() && hold.order === liveOrders))) extra.push({ kind: 'command', cmd: `${SOUND_OF_CLIP} 1` });
+    if (liveSound.isOff() && (clearsLive || (!liveLayer.last() && hold.order === liveOrders))) extra.push(...clipBackLines().map(asAction));
     const graphics = await forkComplianceActions(item, tag);
     await attachForkOnair(tag, [...extra, ...graphics.actions]);
     // A newer take clears this background before it loads its own.
@@ -4162,8 +4196,6 @@ const performHandshake = async () => {
     await sendRawCommandCore('INFO');
     await detectEngineMode();
     isCasparConnected.value = true;
-    // Of an Aether before this one, or lost with the connection.
-    if (isForkMode()) liveSound.look();
     reconnectAttempt = 0;
     clearReconnectTimer();
     startHeartbeat();
@@ -4184,6 +4216,8 @@ const performHandshake = async () => {
     engineRestartSuspected = false;
     engineExitObserved = false;
     const { isBadgeUnknown } = await reconcileGraphicsLayers(freshEngine);
+    // What is off is of an Aether before this one, or its way back was lost with the connection.
+    liveSound.look();
     reconcileBarGraphics();
     await synchronizeOnAirState();
     // What is on air was not one of our rows. A badge that may be there with it, and
