@@ -1,7 +1,7 @@
 //! The pictures, names and colours here are made up.
 
 use super::assets::{sha256, Asset};
-use super::bank::{Bank, BankError, MetaPatch, SCHEMA_VERSION};
+use super::bank::{Bank, BankError, MetaPatch, BUSY_TIMEOUT, SCHEMA_VERSION};
 use super::brand::{in_time, read_kit, write_kit, Brand, BrandImported, FONT_FAMILIES, MAX_LOGOS};
 use super::tests::{copy_database, hold, title, Home};
 use super::upload::{import_base64, Refusal};
@@ -645,6 +645,23 @@ fn an_older_bank_is_upgraded_with_all_it_has() {
     }
 }
 
+/// Asks again as Aether does with the next use. A slow disk can hold the others longer than an
+/// opening waits, but nobody may be refused before that.
+fn in_the_end<T>(ask: impl Fn() -> std::result::Result<T, Refusal>) -> T {
+    let start = Instant::now();
+    loop {
+        let from = Instant::now();
+        match ask() {
+            Ok(answer) => return answer,
+            Err(refusal) => assert!(
+                refusal.detail.ends_with("database is locked") && from.elapsed() >= BUSY_TIMEOUT.mul_f32(0.9) && start.elapsed() < BUSY_TIMEOUT * 20,
+                "{refusal:?} after {:?}",
+                from.elapsed()
+            ),
+        }
+    }
+}
+
 #[test]
 fn several_upgrades_at_once_are_one() {
     for round in 0..20 {
@@ -657,8 +674,8 @@ fn several_upgrades_at_once_are_one() {
                 scope.spawn(|| {
                     let bank = home.bank();
                     start.wait();
-                    assert_eq!(bank.brand().map(|brand| brand.version), Ok(0), "round {round}");
-                    assert_eq!(bank.get(&id, None).unwrap().data["text"], "one");
+                    assert_eq!(in_the_end(|| bank.brand()).version, 0, "round {round}");
+                    assert_eq!(in_the_end(|| Ok(bank.get(&id, None)?)).data["text"], "one");
                 });
             }
         });
