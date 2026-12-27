@@ -36,6 +36,21 @@ describe('the live layer', () => {
         expect(layer.last()?.by).toBe('button');
     });
 
+    it('only a refusal gives the clip its sound back: an answer that came broken says nothing', async () => {
+        const told: string[] = [];
+        const sound = { next: () => 'x', follow: () => told.push('up'), refused: () => told.push('refused'), back: () => told.push('off'), seenEmpty: () => told.push('seen empty') };
+        const answers = ['Error (code 404)', "The answer of CasparCG to 'PLAY 1-20' has no status code", ''];
+        const it = createLiveLayer<string>(async () => { const text = answers.shift(); if (text) throw new Error(text); }, 'CLEAR', () => true, sound);
+        await it.play('PLAY', { by: 'button' }).catch(() => {});
+        await it.play('PLAY', { by: 'button' }).catch(() => {});
+        await it.play('PLAY', { by: 'button' });
+        expect(told).toEqual(['refused', 'up', 'up']);
+        expect(it.isJustPlayed()).toBe(true);
+        it.isSeenEmpty(it.nextTurn());
+        it.isCleared(it.nextTurn());
+        expect(told.slice(3)).toEqual(['seen empty', 'off']);
+    });
+
     it('no answer: it may be up', async () => {
         void play('row', 'M');
         isConnected = false;

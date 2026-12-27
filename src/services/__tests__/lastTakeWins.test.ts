@@ -54,6 +54,10 @@ const onlyClip = (id: string) => ({ clip: id, live: '', queue: BEHIND[id], badge
 const onlyLive = (id: string) => ({ live: `DECKLINK ${id}`, queue: '', badge: ROWS().find((item) => item.id === id).complianceRating, row: id });
 const right = (id: string) => (id === id.toUpperCase() ? onlyLive(id) : onlyClip(id));
 
+/** The clip under a live source is not heard, and anything else is, but for the way of a command. */
+const SILENCE_MS = 60;
+const heard = () => ({ volume: engine.live ? 0 : 1, silence: Math.min(engine.longestSilence, SILENCE_MS) });
+
 /** The real clock of the row on air. */
 let hasClock = false;
 
@@ -65,6 +69,7 @@ async function open() {
     if (!hasClock) vi.spyOn(store, 'startPlaybackProgressTimer').mockImplementation(() => {});
     store.playlists[0]!.items = ROWS();
     engine.tell = (report) => aether.__forkTestHooks.handleEngineEvent(report);
+    engine.tellLeft = (tag) => aether.__forkTestHooks.liveLeft(tag);
 }
 /** The source of the Live button. */
 async function studio() {
@@ -1668,6 +1673,222 @@ describe('a report of the engine from before the take', () => {
     }
 });
 
+describe('the sound of the clip under a live source', () => {
+    const cut = () => { aether.casparPlayoutService.cutToLive!().catch(() => {}); };
+    const back = () => { aether.casparPlayoutService.returnFromLive!().catch(() => {}); };
+    const isRight = () => expect({ volume: engine.volume, silence: engine.longestSilence }, engine.log.join(', ')).toEqual(heard());
+    beforeEach(async () => { await onAir('a'); await studio(); });
+
+    it('goes with the first frame of the source, not with the button', async () => {
+        engine.liveStartMs = 700;
+        cut();
+        await pass(600);
+        expect([engine.live, engine.volume]).toEqual(['STUDIO', 1]);
+        await pass(300);
+        expect(engine.volume).toBe(0);
+        back();
+        await pass(100);
+        expect([engine.live, engine.volume]).toEqual(['', 1]);
+        isRight();
+    });
+    it('a source that never shows a frame leaves it on', async () => {
+        engine.liveStartMs = 1e9;
+        cut();
+        await pass(5000);
+        expect(engine.volume).toBe(1);
+    });
+    it.each([0, 5, 12, 20, 40, 90])('Live again %i ms after Return, and Return', async (gap) => {
+        cut();
+        await pass(1000);
+        back();
+        await pass(gap);
+        cut();
+        await pass(1500);
+        expect(engine.live).toBe('STUDIO');
+        isRight();
+        back();
+        await pass(1000);
+        expect(engine.live).toBe('');
+        isRight();
+    });
+    it.each([['L', 'd'], ['L', 'STOP'], ['L', 'M'], ['L', 'N']])('%s, then %s', async (first, second) => {
+        engine.refusedLive = 'DECKLINK N';
+        engine.hasFallback = true;
+        take(first);
+        await pass(2000);
+        expect(engine.volume).toBe(0);
+        press(second);
+        await pass(4000);
+        isRight();
+        take('f');
+        await pass(2000);
+        expect([engine.onAir, engine.volume]).toEqual(['f', 1]);
+        isRight();
+    });
+    it('the source goes away by itself: it is back at once', async () => {
+        cut();
+        await pass(1000);
+        engine.dropLive();
+        await pass(120);
+        expect(engine.volume).toBe(1);
+    });
+    it('the source goes away and nobody says so: it is back after a look', async () => {
+        engine.tellLeft = () => {};
+        cut();
+        await pass(1000);
+        engine.dropLive();
+        await pass(2500);
+        expect(engine.volume).toBe(1);
+    });
+    it('the report about a source from before does not bring it back over a new one', async () => {
+        const told: string[] = [];
+        engine.tellLeft = (tag) => { told.push(tag); };
+        cut();
+        await pass(1000);
+        back();
+        await pass(100);
+        cut();
+        await pass(1000);
+        expect(told).toHaveLength(1);
+        aether.__forkTestHooks.liveLeft(told[0]!);
+        await pass(1000);
+        expect(engine.volume).toBe(0);
+    });
+    it('refused many times: it is asked for until the engine says yes, and a take brings it too', async () => {
+        let isRefused = true;
+        engine.refusesSound = () => isRefused;
+        cut();
+        await pass(1000);
+        back();
+        await pass(3000);
+        expect(engine.volume).toBe(0);
+        take('f');
+        await pass(1000);
+        expect([engine.onAir, engine.volume]).toEqual(['f', 1]);
+        engine.volume = 0;
+        isRefused = false;
+        await pass(1000);
+        expect(engine.volume).toBe(1);
+    });
+    it('the connection is lost under the source, and that is gone meanwhile', async () => {
+        cut();
+        await pass(1000);
+        engine.isDown = true;
+        aether.isCasparConnected.value = false;
+        engine.live = '';
+        (engine as any).source = null;
+        await pass(3000);
+        engine.isDown = false;
+        void aether.casparPlayoutService.connect();
+        await pass(4000);
+        expect(engine.volume).toBe(1);
+    });
+    it('an Aether that opens again over a source does not know it, and brings the sound back after it', async () => {
+        take('L');
+        await pass(2000);
+        aether.isCasparConnected.value = false;
+        await connected();
+        expect([engine.live, engine.volume]).toEqual(['DECKLINK L', 0]);
+        take('f');
+        await pass(2000);
+        expect([engine.live, engine.volume]).toEqual(['', 1]);
+    });
+    it('the row after a live row comes by itself under the Live button: that stays, and the clip is not heard', async () => {
+        await edit((rows) => rows.map((item) => (item.id === 'L' ? { ...item, plannedDuration: 5 } : item)));
+        take('L');
+        await pass(1000);
+        cut();
+        await pass(6000);
+        expect(now()).toMatchObject({ clip: 'd', live: 'STUDIO', row: 'd', queue: 'e' });
+        expect([aether.isLiveActive.value, engine.volume]).toEqual([true, 0]);
+        back();
+        await pass(500);
+        expect(now()).toMatchObject(onlyClip('d'));
+        expect(aether.isLiveActive.value).toBe(false);
+        isRight();
+    });
+    it.each([0, 200].flatMap((slow) => [-500, -300, -200, -100, -60, -40, -20, -5, 0, 5, 20, 40, 60, 100, 200, 400].map((when) => [slow, when] as const)))('a refused source of the button (%i ms), %i ms from the end of the live row: that goes, and the clip after it is seen', async (slow, when) => {
+        await edit((rows) => rows.map((item) => (item.id === 'L' ? { ...item, plannedDuration: 5 } : item)));
+        [engine.refusedLive, engine.liveMs, engine.startMs] = ['STUDIO', slow, 120];
+        take('L');
+        const end = await new Promise<number>((done) => { const from = Date.now(); void pass(1).then(() => done(from + 5000)); });
+        await pass(Math.max(0, end + when - Date.now()));
+        cut();
+        await pass(9000);
+        expect(now(), engine.log.join(', ')).toMatchObject(onlyClip('d'));
+        expect(aether.isLiveActive.value).toBe(false);
+        isRight();
+    });
+    it.each([0, 100, 400].flatMap((slow) => [20, 60, 100, 200, 300, 400].map((when) => [slow, when] as const)))('the button (opens in %i ms) %i ms after a take over a live row: the clip is heard after it', async (slow, when) => {
+        await studio();
+        take('L');
+        await pass(1000);
+        [engine.liveMs, engine.startMs, engine.liveStartMs] = [slow, 200, 600];
+        take('f');
+        await pass(when);
+        cut();
+        await pass(6000);
+        expect([engine.live, aether.isLiveActive.value, engine.volume], engine.log.join(', ')).toEqual(['STUDIO', true, 0]);
+        engine.dropLive();
+        await pass(500);
+        expect([engine.live, engine.volume]).toEqual(['', 1]);
+        isRight();
+    });
+    it('a wrong answer about the live layer that is no 404 does not count', async () => {
+        const invoke = engine.invoke;
+        take('L');
+        await pass(1000);
+        engine.invoke = async (cmd: string, args: any = {}) => {
+            if (String(args.cmd).startsWith('INFO 1-20')) throw new Error('Error (code 403)');
+            return invoke(cmd, args);
+        };
+        await pass(5000);
+        expect([engine.live, engine.volume]).toEqual(['DECKLINK L', 0]);
+    });
+    it('the row after a live row takes off the source of that row', async () => {
+        await edit((rows) => rows.map((item) => (item.id === 'L' ? { ...item, plannedDuration: 5 } : item)));
+        take('L');
+        await pass(7000);
+        expect(now()).toMatchObject(onlyClip('d'));
+        isRight();
+    });
+    it('Skip of a take that failed is an order: it takes the source of the button off', async () => {
+        engine.missingRow = 'a';
+        cut();
+        await pass(1000);
+        take('a');
+        await pass(4000);
+        expect(engine.live).toBe('STUDIO');
+        const { skipFailedTake } = await import('../playRow');
+        void skipFailedTake();
+        await pass(3000);
+        expect([engine.onAir, engine.live]).toEqual(['b', '']);
+        isRight();
+    });
+    it('Skip, and the next row cannot play either: the one after it still takes the source of the button off', async () => {
+        engine.missingRow = 'a';
+        cut();
+        await pass(1000);
+        take('a');
+        await pass(4000);
+        engine.missingRow = 'b';
+        const { skipFailedTake } = await import('../playRow');
+        void skipFailedTake();
+        await pass(6000);
+        expect([engine.onAir, engine.live]).toEqual(['c', '']);
+        isRight();
+    });
+    it('without a live source nothing about sound is sent with a take', async () => {
+        const { invoke } = await import('@tauri-apps/api/core');
+        vi.mocked(invoke).mockClear();
+        take('f');
+        await pass(2000);
+        press('STOP');
+        await pass(2000);
+        expect(JSON.stringify(vi.mocked(invoke).mock.calls)).not.toContain('VOLUME');
+    });
+});
+
 /** `TAKES=1500 npx vitest run lastTakeWins` for the long run. */
 const RUNS = Number(process.env.TAKES ?? 60);
 const pick = <T,>(random: () => number, from: readonly T[]) => from[Math.floor(random() * from.length)]!;
@@ -1705,8 +1926,8 @@ describe('at random', () => {
                 await pass(random() < 0.3 ? 0 : random() * 250);
             }
             await pass(6000);
-            const want = right(keys.at(-1)!);
-            const is = now() as Record<string, unknown>;
+            const want = { ...right(keys.at(-1)!), ...heard() };
+            const is = { ...now(), volume: engine.volume, silence: engine.longestSilence } as Record<string, unknown>;
             const bad = Object.entries(want).filter(([name, value]) => is[name] !== value).map(([name, value]) => `${name} ${is[name]} not ${value}`);
             if (bad.length) wrong.push(`#${seed} ${keys.join(' ')}: ${bad.join('; ')} | ${engine.log.join(', ')}`);
             // Nothing of this run may reach the next one.
@@ -1729,7 +1950,8 @@ describe('at random', () => {
             take('a');
             await pass(2000);
             engine.random = random;
-            Object.assign(engine, { missingRow: 'd', refusedLive: 'DECKLINK N', startMs: 40 + random() * 400, liveMs: random() < 0.5 ? 0 : random() * 400 });
+            const isSoundRefused = random() < 0.3;
+            Object.assign(engine, { missingRow: 'd', refusedLive: 'DECKLINK N', startMs: 40 + random() * 400, liveMs: random() < 0.5 ? 0 : random() * 400, refusesSound: () => isSoundRefused && random() < 0.5 });
             const keys = Array.from({ length: 2 + Math.floor(random() * 4) }, () => pick(random, FAULTY));
             for (const key of keys) {
                 if (key === 'LIVE') aether.casparPlayoutService.cutToLive!().catch(() => {});
@@ -1748,6 +1970,8 @@ describe('at random', () => {
                 seen && keys.at(-1) === 'STOP' && `${seen} after STOP`,
                 rating && is.badge !== rating && `rating ${is.badge} on ${seen}`,
                 !is.live && rating && is.queue !== BEHIND[seen] && `queue ${is.queue} behind ${seen}`,
+                engine.volume !== heard().volume && `volume ${engine.volume} on ${seen}`,
+                !isSoundRefused && engine.longestSilence > SILENCE_MS && `silent for ${engine.longestSilence} ms`,
                 (is.live === 'STUDIO') !== aether.isLiveActive.value && `button ${aether.isLiveActive.value} on ${seen}`,
             ];
             // Whatever happened, the next good take is up alone.
@@ -1755,6 +1979,7 @@ describe('at random', () => {
             await pass(3000);
             bad.push(...Object.entries(right('f')).filter(([name, value]) => (now() as any)[name] !== value).map(([name]) => `then f: ${name} ${(now() as any)[name]}`));
             if (aether.isLiveActive.value) bad.push('then f: button');
+            if (!engine.volume) bad.push('then f: silent');
             bad.splice(0, bad.length, ...bad.filter(Boolean));
             if (bad.length) wrong.push(`#${seed} ${keys.join(' ')}: ${bad.join('; ')} | ${engine.log.join(', ')}`);
             aether.isCasparConnected.value = false;
@@ -1819,6 +2044,53 @@ describe('at random', () => {
             vi.clearAllTimers();
         }
         if (process.env.TAKES) process.stdout.write(`\n${wrong.length} ending wrong of ${RUNS / 3}\n${wrong.slice(0, 60).join('\n')}\n`);
+        expect(wrong.slice(0, 5)).toEqual([]);
+    }, 300_000);
+    // Live rows that end by themselves, while the button is used and its source is often refused.
+    for (const part of [0, 1, 2]) it(`${RUNS / 3} runs with live rows that end, part ${part + 1}`, async () => {
+        const wrong: string[] = [];
+        for (let seed = part; seed < RUNS; seed += 3) {
+            const random = seeded(seed * 4001 + 7);
+            engine = new ForkEngine();
+            const seconds = 1 + Math.floor(random() * 5);
+            edited = null;
+            engine.hasFallback = random() < 0.5;
+            await connected();
+            await studio();
+            take('a');
+            await pass(1000);
+            await edit((rows) => rows.map((item) => ('LM'.includes(item.id) ? { ...item, plannedDuration: seconds } : item)));
+            await pass(200);
+            engine.random = random;
+            Object.assign(engine, { startMs: 40 + random() * 300, liveMs: random() * 300, liveStartMs: 40 + random() * 600 });
+            take('L');
+            await pass(seconds * 1000 * (0.7 + random() * 0.5));
+            const keys = Array.from({ length: 1 + Math.floor(random() * 4) }, () => pick(random, ['LIVE', 'LIVE', 'LIVE', 'BACK', 'L', 'b'] as const));
+            for (const key of keys) {
+                engine.refusedLive = random() < 0.6 ? 'STUDIO' : '';
+                if (key === 'LIVE') aether.casparPlayoutService.cutToLive!().catch(() => {});
+                else if (key === 'BACK') { if (aether.isLiveActive.value) aether.casparPlayoutService.returnFromLive!().catch(() => {}); }
+                else press(key);
+                await pass(random() < 0.6 ? random() * 300 : random() * 3000);
+            }
+            await pass(20_000);
+            const is = now();
+            const seen = is.live.replace('DECKLINK ', '') || is.clip;
+            const rating = ROWS().find((item) => item.id === seen)?.complianceRating;
+            const bad = [
+                !seen && 'black',
+                // Its time is long over.
+                is.live.startsWith('DECKLINK') && `${is.live} over ${is.clip}`,
+                rating && is.badge !== rating && `rating ${is.badge} on ${seen}`,
+                engine.volume !== heard().volume && `volume ${engine.volume} on ${seen}`,
+                engine.longestSilence > SILENCE_MS && `silent for ${engine.longestSilence} ms`,
+                (is.live === 'STUDIO') !== aether.isLiveActive.value && `button ${aether.isLiveActive.value} on ${seen}`,
+            ].filter(Boolean);
+            if (bad.length) wrong.push(`#${seed} ${seconds.toFixed(1)} s ${keys.join(' ')}: ${bad.join('; ')} | ${engine.log.join(', ')}`);
+            aether.isCasparConnected.value = false;
+            vi.clearAllTimers();
+        }
+        if (process.env.TAKES) process.stdout.write(`\n${wrong.length} live rows wrong of ${RUNS / 3}\n${wrong.slice(0, 6).join('\n')}\n`);
         expect(wrong.slice(0, 5)).toEqual([]);
     }, 300_000);
     // The row on air is deleted or moved, and the engine sometimes does not say what plays.

@@ -81,7 +81,7 @@ export async function retryFailedTake(): Promise<void> {
 export async function skipFailedTake(): Promise<void> {
     const row = failedRowOfAnotherPlaylist();
     manualTakeFailure.value = null;
-    if (!row) return advanceNext(false);
+    if (!row) return advanceNext(false, null, true);
     const next = row.playlist.items.findIndex((item, index) => index > row.index && item.type !== 'gap' && item.ingestorStatus !== 'error');
     // Nothing follows it: what is on air goes on.
     if (next !== -1) await playRow(next, row.playlist.id);
