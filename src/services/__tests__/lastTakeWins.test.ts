@@ -2172,6 +2172,35 @@ describe('a live row has its rating from the first frame of its source', () => {
                     expect([seen(), badge()]).toEqual(['L', '']);
                 });
             });
+            /** What the page of the badge is told while `act` runs: a draw of the same row starts the texts of a page for everything again. */
+            const told = async (act: () => Promise<unknown>) => {
+                const all: string[] = [], command = engine.command.bind(engine);
+                engine.command = ((cmd: string, args: any) => {
+                    const lines = [...(args.actions ?? []), ...(cmd.startsWith('caspar_cg_') ? [{ ...args, kind: cmd }] : [])];
+                    for (const line of lines) if (line.layer === 32 && line.data && !line.data.logo_only) all.push(`${line.kind} ${line.data.rating}`);
+                    return command(cmd, args);
+                }) as typeof engine.command;
+                try { await act(); } finally { delete (engine as any).command; }
+                return all;
+            };
+            it.each([40, 200, 1000, 3000])('the source opens after %i ms: with one page the badge is sent once', async (opens) => {
+                await slow(0);
+                engine.liveStartMs = opens;
+                const all = await told(async () => { take('L'); await pass(8000); });
+                expect([seen(), badge()]).toEqual(['L', '18']);
+                expect(all.length, all.join(', ')).toBe(pages === 'one page' ? 1 : 2);
+            });
+            it('one that was cleared is not sent again with the first frame', async () => {
+                await slow(0);
+                engine.liveStartMs = 3000;
+                take('L');
+                await pass(1000);
+                clear();
+                await pass(1000);
+                const all = await told(() => pass(6000));
+                expect([seen(), badge()]).toEqual(['L', '']);
+                if (pages === 'one page') expect(all).toEqual([]);
+            });
             // The row is on the screen, and the engine does not have its source yet.
             it.each([100, 150, 200, 300].flatMap((ms) => ['12', ''].map((want) => [want || 'none', ms, want] as const)))('the operator asks for %s, %i ms after the row is on the screen', async (_, ms, want) => {
                 await slow(0);
