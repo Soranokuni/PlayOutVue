@@ -161,7 +161,7 @@ const readVersions = async () => {
 const refused = (why: unknown) => {
   const { text, detail } = refusalText(why);
   // Nobody would see the note, and the logos would seem to have come in.
-  if (isGone) showToast(`Brand Kit: ${text}`, 'error', detail);
+  if (isGone) showToast(`Brand Kit: ${text}`, 'error', { hint: detail });
   else note.value = { isProblem: true, text, detail, lines: [] };
 };
 const say = (text: string, lines: string[] = []) => (note.value = { isProblem: false, text, detail: '', lines });

@@ -270,7 +270,7 @@ describe('the Brand Kit', () => {
     const why = { code: 'image_broken', detail: 'sample-1.svg' };
     answer.reject(why);
     await flushPromises();
-    expect(toasts.value.map(({ message, tone, detail }) => ({ message, tone, detail }))).toEqual([{ message: `Brand Kit: ${refusalText(why).text}`, tone: 'error', detail: 'sample-1.svg' }]);
+    expect(toasts.value.map(({ message, tone, detail, hint }) => ({ message, tone, detail, hint }))).toEqual([{ message: `Brand Kit: ${refusalText(why).text}`, tone: 'error', detail: undefined, hint: 'sample-1.svg' }]);
   });
 
   it.each(['brand_get', 'brand_set', 'bank_asset_data'])('closed while %s runs, it is silent, but for a save that is refused', async (command) => {
