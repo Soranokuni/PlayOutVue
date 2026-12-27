@@ -23,6 +23,7 @@ import type { GraphicVersion, ImportedAsset } from '../../services/graphicsBank'
 import { useSettingsStore } from '../../stores/settings';
 import { moveFocus } from '../../lib/moveFocus';
 import { refusalText } from '../../lib/refusalText';
+import { showToast } from '../../lib/toasts';
 import { vTooltip } from '../../lib/tooltip';
 import { t, tn } from '../../i18n';
 import AppIcon from '../ui/AppIcon.vue';
@@ -157,7 +158,12 @@ const readVersions = async () => {
   if (hadFocus && isFocusLost()) focus();
 };
 
-const refused = (why: unknown) => (note.value = { isProblem: true, ...refusalText(why), lines: [] });
+const refused = (why: unknown) => {
+  const { text, detail } = refusalText(why);
+  // Nobody would see the note, and the logos would seem to have come in.
+  if (isGone) showToast(`Brand Kit: ${text}`, 'error', detail);
+  else note.value = { isProblem: true, text, detail, lines: [] };
+};
 const say = (text: string, lines: string[] = []) => (note.value = { isProblem: false, text, detail: '', lines });
 
 const load = async () => {
@@ -187,7 +193,7 @@ const run = async (what: Action, button: HTMLElement | null, work: () => Promise
   try {
     await work();
   } catch (why) {
-    if (!isGone) refused(why);
+    refused(why);
   } finally {
     busy.value = '';
     await nextTick();
@@ -611,5 +617,7 @@ onBeforeUnmount(() => {
 .bk-versions {
   overflow-y: auto;
   max-height: 200px;
+  /* Room for the focus ring of its buttons, which it would cut. */
+  padding: var(--space-1);
 }
 </style>

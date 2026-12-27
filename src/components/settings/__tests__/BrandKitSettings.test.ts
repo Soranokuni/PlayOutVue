@@ -261,7 +261,19 @@ describe('the Brand Kit', () => {
     expect(second.names()).toEqual(['Δείγμα 3']);
   });
 
-  it.each(['brand_get', 'brand_set', 'bank_asset_data'])('closed while %s runs, it is silent whatever the answer', async (command) => {
+  it('closed during an import that is refused, the operator still learns that the logos did not come in', async () => {
+    const answer = later<unknown>();
+    answers.brand_import = answer.promise;
+    const { screen, click } = await show();
+    await click('[data-testid="brand-import"]');
+    screen.unmount();
+    const why = { code: 'image_broken', detail: 'sample-1.svg' };
+    answer.reject(why);
+    await flushPromises();
+    expect(toasts.value.map(({ message, tone, detail }) => ({ message, tone, detail }))).toEqual([{ message: `Brand Kit: ${refusalText(why).text}`, tone: 'error', detail: 'sample-1.svg' }]);
+  });
+
+  it.each(['brand_get', 'brand_set', 'bank_asset_data'])('closed while %s runs, it is silent, but for a save that is refused', async (command) => {
     const problems = [vi.spyOn(console, 'error'), vi.spyOn(console, 'warn')];
     for (const fails of [false, true]) {
       const answer = later<unknown>();
@@ -278,7 +290,7 @@ describe('the Brand Kit', () => {
       if (fails) answer.reject({ code: 'bank_unavailable', detail: 'x' });
       else answer.resolve(command === 'bank_asset_data' ? { mime: 'image/png', base64: '' } : kit(2, [logo(1)]));
       await flushPromises();
-      expect([vi.mocked(invoke).mock.calls.length, document.querySelectorAll('img').length, toasts.value]).toEqual([seen, images, []]);
+      expect([vi.mocked(invoke).mock.calls.length, document.querySelectorAll('img').length, toasts.value.length]).toEqual([seen, images, fails && command === 'brand_set' ? 1 : 0]);
       answers[command] = before;
     }
     problems.forEach((problem) => expect(problem).not.toHaveBeenCalled());
