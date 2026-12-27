@@ -33,6 +33,8 @@ export class ForkEngine {
     losesLiveBadge = () => false;
     /** What should go with the first frame of a live source gets no answer, and does not run. */
     refusesLiveLines: (lines: any[]) => boolean = () => false;
+    /** No page on layer 32 any more. The engine says yes to a line that updates it all the same, and nothing is drawn. */
+    hasLostPage = false;
     /** How long its yes to the badge takes to come back. */
     badgeAnswerMs = 0;
     /** How long the question about what plays waits for its answer. */
@@ -131,7 +133,7 @@ export class ForkEngine {
 
     /** Everything it had is gone. */
     crash() {
-        Object.assign(this, { isDown: true, foreground: null, waiting: [], picture: '', live: '', page: '', opacity: 1, hidesItself: false, hasLogoPage: false, hidesTag: false, volume: 1, source: null });
+        Object.assign(this, { isDown: true, foreground: null, waiting: [], picture: '', live: '', page: '', hasLostPage: true, opacity: 1, hidesItself: false, hasLogoPage: false, hidesTag: false, volume: 1, source: null });
     }
 
     private clip(tag: string, auto = false): Clip {
@@ -149,7 +151,8 @@ export class ForkEngine {
     private runLine(line: any, isLive = false) {
         if (line.kind === 'command') this.sound(line.cmd) || this.clear(Number(/^CLEAR 1-(\d+)$/.exec(line.cmd)![1]));
         else if (line.layer === 30) this.hasLogoPage = true;
-        else if (line.layer === 32 && !(isLive && this.losesLiveBadge())) this.page = line.data.rating;
+        else if (line.layer === 32 && line.kind === 'cgAdd' && !(isLive && this.losesLiveBadge())) [this.page, this.hasLostPage] = [line.data.rating, false];
+        else if (line.layer === 32 && !this.hasLostPage && !(isLive && this.losesLiveBadge())) this.page = line.data.rating;
     }
 
     private sound(cmd: string) {
@@ -198,7 +201,7 @@ export class ForkEngine {
     private clear(layer: number) {
         this.log.push(`(clear ${layer})`);
         if (layer === 20) this.dropLive();
-        if (layer === 32) [this.page, this.hidesItself] = ['', false];
+        if (layer === 32) [this.page, this.hidesItself, this.hasLostPage] = ['', false, true];
         if (layer === 30) this.hasLogoPage = this.hidesTag = false;
         if (layer !== 10) return;
         this.awaited = null;
@@ -314,6 +317,8 @@ export class ForkEngine {
                     this.losesLogoPage = false;
                     throw new Error('Error (code 404)');
                 }
+                if (args.layer === 32 && cmd === 'caspar_cg_add') this.hasLostPage = false;
+                if (args.layer === 32 && this.hasLostPage) throw new Error('Error (code 404)');
                 if (args.layer === 32 && !args.data.logo_only) this.page = args.data.rating;
                 if (args.layer === 30) this.hasLogoPage = true;
                 return null;
@@ -325,7 +330,7 @@ export class ForkEngine {
                         ? '201 INFO OK\r\n<foreground><producer>html</producer><path>file://playout/logo.html</path></foreground>\r\n'
                         : '201 INFO OK\r\n<foreground><producer>empty</producer></foreground>\r\n';
                     const live = Date.now() < this.liveBefore.until ? this.liveBefore.live : this.live;
-                    const producer = layer === '20' && !live || layer === '10' && !this.foreground ? 'empty' : 'ffmpeg';
+                    const producer = layer === '20' && !live || layer === '10' && !this.foreground || layer === '32' && this.hasLostPage ? 'empty' : 'ffmpeg';
                     return `201 INFO OK\r\n<channel><stage><layer><layer_${layer}><foreground><producer>${producer}</producer></foreground></layer_${layer}></layer></stage></channel>\r\n`;
                 }
                 if (text.startsWith('INFO')) return '201 INFO OK';

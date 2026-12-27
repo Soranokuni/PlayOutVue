@@ -140,6 +140,8 @@ export function createLiveSound(engine: {
         isBadgeOff: () => isBadgeOff,
         /** Of the source that is up, or opens. */
         tag: () => tag,
+        /** Of the source of a row whose first frame nobody has seen yet: what is drawn for the row goes with it. */
+        opening: () => by === 'row' && !isSeen ? tag : null,
         /** The tag of a source that is asked for now. */
         next: () => engine.isAble() ? asked = `live:${started}-${++sources}` : null,
         /** The engine took the source, or may have. Until its first frame the clip is seen and heard. */

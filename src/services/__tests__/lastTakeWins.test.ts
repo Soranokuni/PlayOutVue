@@ -2051,6 +2051,95 @@ describe('a live row has its rating from the first frame of its source', () => {
             engine.startMs = 80;
         }
     });
+    describe.each(['a page for each', 'one page'])('%s', (pages) => {
+        beforeEach(async () => {
+            if (pages === 'one page') return;
+            // After a STOP the logo has a page of its own.
+            press('STOP');
+            await pass(3000);
+            take('a');
+            await pass(2000);
+        });
+        // The row of the panel is not the one that was taken, and the rundown may not have it yet.
+        const correct = () => aether.casparPlayoutService.applyComplianceForItem!({ ...ROWS().find(({ id }) => id === 'L')!, complianceRating: '12' });
+        it.each([[40, 0], [40, 30], [40, 500], [40, 1000], [40, 1800], [40, 2500], [1000, 0], [1000, 500], [1000, 980], [1000, 1500], [3000, 2500]])('opens after %i ms, and its rating is corrected after %i ms: the new one stays', async (ms, at) => {
+            engine.liveStartMs = ms;
+            take('L');
+            await pass(200 + at);
+            const isOpen = engine.liveSeen === 'L';
+            void correct();
+            for (let time = 0; time < 12_000; time += 20) {
+                if (engine.liveSeen === 'L' && time > (isOpen ? 100 : ms - at)) expect(badge(), `${time} ms after it`).toBe('12');
+                if (engine.liveSeen !== 'L') expect(badge(), `${time} ms after it, over the clip`).toBe('16');
+                await pass(20);
+            }
+            expect([seen(), badge()]).toEqual(['L', '12']);
+        });
+        it.each([[40, 1000], [40, 1800], [1000, 300]])('opens after %i ms, and its rating is cleared after %i ms: it stays off', async (ms, at) => {
+            engine.liveStartMs = ms;
+            take('L');
+            await pass(at);
+            void aether.casparPlayoutService.clearCompliance!();
+            await pass(12_000);
+            expect([seen(), badge()]).toEqual(['L', '']);
+        });
+        it.each([0, 4, 8, 12, 16, 20, 24, 28, 40, 60])('the clip under it ends %i ms before its first frame, and another take is slow to come', async (gap) => {
+            for (const at of [40, 60, 80, 120]) {
+                take('a');
+                await pass(3000);
+                engine.hasFallback = true;
+                engine.liveStartMs = engine.endsAt - Date.now() + gap;
+                take('L');
+                await pass(engine.endsAt - Date.now() + at);
+                engine.startMs = 7000;
+                take('f');
+                await pass(200);
+                for (let time = 0; time < 5000; time += 50) {
+                    expect([seen(), badge()], `the take after ${at} ms, ${time} ms after it: ${engine.log.join(', ')}`).toEqual(['L', '18']);
+                    await pass(50);
+                }
+                await pass(5000);
+                engine.startMs = 80;
+            }
+        });
+        it.each([40, 1000])('its page is gone, and the source opens after %i ms', async (ms) => {
+            engine.liveStartMs = ms;
+            [engine.hasLostPage, engine.page] = [true, ''];
+            take('L');
+            await pass(ms + 300);
+            expect([seen(), badge()]).toEqual(['L', '18']);
+        });
+    });
+    it('no page is loaded yet: it is, with the rating, before the source is asked for', async () => {
+        press('STOP');
+        await pass(3000);
+        engine.crash();
+        aether.isCasparConnected.value = false;
+        await pass(500);
+        engine.isDown = false;
+        void aether.casparPlayoutService.connect();
+        await pass(200);
+        void aether.casparPlayoutService.clearBranding!();
+        await pass(200);
+        engine.hasLostPage = true;
+        aether.__forkTestHooks.engineInstanceChanged('test');
+        take('L');
+        await until(() => engine.live === 'DECKLINK L');
+        expect(badge()).toBe('18');
+        await pass(3000);
+        expect([seen(), badge()]).toEqual(['L', '18']);
+    });
+    it('the source has gone when the line comes: the clip keeps its own', async () => {
+        engine.liveStartMs = 1000;
+        engine.refusesLiveLines = () => {
+            engine.refusesLiveLines = () => false;
+            engine.dropLive();
+            return false;
+        };
+        take('L');
+        await isRight(5000);
+        expect([seen(), badge()]).toEqual(['a', '16']);
+    });
     it('the line comes when the source has its picture already', async () => {
         engine.liveStartMs = 0;
         take('L');
