@@ -2190,6 +2190,44 @@ describe('a live row has its rating from the first frame of its source', () => {
                 expect([seen(), badge()]).toEqual(['L', '18']);
                 expect(all.length, all.join(', ')).toBe(pages === 'one page' ? 1 : 2);
             });
+            // The clear is remembered as the badge of the row, also when its page went with it.
+            describe('cleared while the source opens', () => {
+                const cleared = async (opens: number) => {
+                    await slow(0);
+                    engine.liveStartMs = opens;
+                    take('a');
+                    await pass(2500);
+                    take('L');
+                    await pass(1000);
+                    clear();
+                };
+                it.each([deploy, reload].flatMap((again) => [100, 700, 1500, 1750].map((ms) => [again === deploy ? 'Deploy templates' : 'the page loaded again', ms, again] as const)))('%s %i ms later: not seen for a moment either', async (_, ms, again) => {
+                    await cleared(3000);
+                    await pass(ms);
+                    again();
+                    await until(() => seen() === 'L');
+                    for (let time = 0; time < 4000; time += 20) {
+                        expect([seen(), badge()], `${time} ms after the first frame`).toEqual(['L', '']);
+                        await pass(20);
+                    }
+                });
+                it('its source goes: the clip under it has its own again', async () => {
+                    await cleared(500);
+                    await until(() => seen() === 'L');
+                    await pass(300);
+                    engine.dropLive();
+                    await pass(6000);
+                    expect([seen(), badge()]).toEqual(['a', '16']);
+                });
+                it('then the Live button: the clip between has its own', async () => {
+                    await cleared(1e6);
+                    await pass(700);
+                    engine.liveStartMs = 3000;
+                    void aether.casparPlayoutService.cutToLive!();
+                    await pass(2000);
+                    expect([seen(), badge()]).toEqual(['a', '16']);
+                });
+            });
             it('one that was cleared is not sent again with the first frame', async () => {
                 await slow(0);
                 engine.liveStartMs = 3000;
