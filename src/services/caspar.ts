@@ -6063,6 +6063,10 @@ export const casparPlayoutService: PlayoutService = {
             // What waits for the first frame of a live row would bring it back.
             const tag = liveSound.opening();
             if (tag && ask && liveRowAsk === ask && item.id === liveLayer.last()?.item?.id && lastAppliedComplianceItem === empty) await drawLiveRow(empty, tag);
+        } else if (ask && liveRowAsk === ask && !lastAppliedComplianceItem) {
+            // Its page is gone. One that is loaded before the source opens is empty too.
+            lastAppliedComplianceItem = empty;
+            ask.isDrawn = true;
         }
         pushCheckpoint('');
     },
