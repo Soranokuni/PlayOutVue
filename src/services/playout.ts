@@ -47,7 +47,8 @@ export interface PlayoutService {
     startDeckLink?(outputName: string): Promise<void>;
     stopDeckLink?(outputName: string): Promise<void>;
     seekMedia?(inputName: string, timeCursor: number): Promise<void>;
-    applyComplianceForItem?(item: PlayoutItem): Promise<void>;
+    /** `row`: the tag of the row on air, when this only repeats what it shows. Its texts go on then. */
+    applyComplianceForItem?(item: PlayoutItem, row?: string): Promise<void>;
     clearCompliance?(): Promise<void>;
     reloadComplianceTemplate?(): Promise<void>;
     /// Clear the on-demand crawl layer (plan §3.2).

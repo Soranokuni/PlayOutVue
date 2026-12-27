@@ -29,6 +29,10 @@ export class ForkEngine {
     private silentSince = 0;
     /** `MIXER 1-10 VOLUME 1` gets no answer, or is refused. */
     refusesSound = () => false;
+    /** The badge that goes with the first frame of a live source is not drawn, though the engine said yes. */
+    losesLiveBadge = () => false;
+    /** What should go with the first frame of a live source gets no answer, and does not run. */
+    refusesLiveLines: (lines: any[]) => boolean = () => false;
     /** How long its yes to the badge takes to come back. */
     badgeAnswerMs = 0;
     /** How long the question about what plays waits for its answer. */
@@ -40,6 +44,8 @@ export class ForkEngine {
     liveStartMs = 40;
     /** Aether is told what leaves layer 20. */
     tellLeft: (tag: string) => void = () => {};
+    /** The source on layer 20 that is seen: it has had its first frame. */
+    get liveSeen() { return this.source?.shown ? this.live.replace('DECKLINK ', '') : ''; }
     /** The rating that the page on layer 32 has. */
     page = '';
     /** Of layer 32, whatever its page draws. */
@@ -140,10 +146,10 @@ export class ForkEngine {
         setTimeout(() => this.tell(report), at - Date.now());
     }
 
-    private runLine(line: any) {
+    private runLine(line: any, isLive = false) {
         if (line.kind === 'command') this.sound(line.cmd) || this.clear(Number(/^CLEAR 1-(\d+)$/.exec(line.cmd)![1]));
         else if (line.layer === 30) this.hasLogoPage = true;
-        else if (line.layer === 32) this.page = line.data.rating;
+        else if (line.layer === 32 && !(isLive && this.losesLiveBadge())) this.page = line.data.rating;
     }
 
     private sound(cmd: string) {
@@ -185,7 +191,7 @@ export class ForkEngine {
         setTimeout(() => {
             if (this.source !== mine) return;
             mine.shown = true;
-            mine.lines.forEach((line) => this.runLine(line));
+            mine.lines.forEach((line) => this.runLine(line, true));
         }, this.liveStartMs);
     }
 
@@ -267,6 +273,7 @@ export class ForkEngine {
                 return { mode: 'fork', info: null, restarted: false, replayed: [], replayLost: false };
             case 'caspar_fork_probe':
                 if (this.losesInfo()) throw new Error('no answer');
+                if (args.layer === 20) return { channel: 1, layer: 20, instance: 1, frame: 0, eventSeq: this.seq, foreground: this.source && { tag: this.source.tag, producer: 'ffmpeg', frame: 5, frames: 0, paused: false, starting: !this.source.shown }, waiting: [], fallback: {} };
                 return {
                     channel: 1, layer: 10, instance: 1, frame: 0, eventSeq: this.seq,
                     foreground: this.foreground && { tag: this.foreground.tag, producer: 'ffmpeg', frame: 50, frames: 3000, paused: false, starting: !this.foreground.shown },
@@ -292,8 +299,9 @@ export class ForkEngine {
             }
             case 'caspar_fork_onair': {
                 // The item nearest to air. One that is on air already runs them at once.
+                if (args.layer === 20 && this.refusesLiveLines(args.actions)) throw new Error('no answer');
                 const clip = (args.layer === 20 ? [this.source] : [this.foreground, ...this.waiting]).find((item) => item?.tag === args.tag);
-                if (clip?.shown) args.actions.forEach((line: any) => this.runLine(line));
+                if (clip?.shown) args.actions.forEach((line: any) => this.runLine(line, args.layer === 20));
                 else clip?.lines.push(...args.actions);
                 return args.actions.map(() => ({ code: clip ? 202 : 404, body: '' }));
             }

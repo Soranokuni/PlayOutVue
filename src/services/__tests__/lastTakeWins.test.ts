@@ -1266,6 +1266,7 @@ describe('a live source that is refused after a clip, with a fallback', () => {
             if (engine.live && item.id === 'L') throw new Error('no answer');
             return draw(item);
         });
+        engine.refusesLiveLines = (lines) => lines.some(({ kind }) => kind !== 'command');
         if (by === 'a take') {
             // f still waits for its first frame when the source goes up, so the rating is drawn again.
             engine.stuckRow = 'f';
@@ -1878,6 +1879,186 @@ describe('the badge of the clip under the Live button', () => {
     });
 });
 
+describe('a live row has its rating from the first frame of its source', () => {
+    const rating = (id: string) => (edited ?? ROWS()).find((item) => item.id === id)?.complianceRating.replace('none', '') ?? '';
+    const badge = () => engine.badge.replace('none', '');
+    const seen = () => engine.liveSeen || engine.onAir;
+    /** For how long, at most, what is seen had not its own rating, by what was seen. */
+    const wrongFor = async (ms: number) => {
+        const longest: Record<string, number> = {};
+        let since = 0, last = '';
+        for (let at = 0; at < ms; at += 5) {
+            const isOne = badge() === rating(seen());
+            since = isOne ? 0 : seen() === last ? since + 5 : 5;
+            last = seen();
+            if (since) longest[seen()] = Math.max(longest[seen()] ?? 0, since);
+            await pass(5);
+        }
+        return longest;
+    };
+    /** One command to the engine and back, and the question which clip is there. */
+    const MOMENT = 60;
+    const isRight = async (ms: number, live = 0) => {
+        const wrong = await wrongFor(ms);
+        // The badge over the source of the button, on its way back, has tests of its own.
+        for (const [what, time] of Object.entries(wrong)) if (what !== 'STUDIO') expect(time, `${what} for ${time} ms: ${engine.log.join(', ')}`).toBeLessThanOrEqual(/[LM]/.test(what) ? live : MOMENT);
+    };
+    beforeEach(async () => {
+        await onAir('a');
+        await studio();
+        await pass(1000);
+    });
+
+    it.each([40, 200, 1000, 3000])('a source that opens after %i ms', async (ms) => {
+        engine.liveStartMs = ms;
+        take('L');
+        await isRight(ms + 5000);
+        expect([seen(), badge()]).toEqual(['L', '18']);
+    });
+    it('one that never opens: the clip keeps its own', async () => {
+        engine.liveStartMs = 1e9;
+        take('L');
+        await isRight(8000);
+        expect([seen(), badge()]).toEqual(['a', '16']);
+    });
+    it('and none when that clip ends meanwhile, but its own when the source opens then', async () => {
+        engine.hasFallback = true;
+        engine.liveStartMs = 90_000;
+        take('L');
+        await pass(1000);
+        const wrong = await wrongFor(70_000);
+        expect([seen(), badge()]).toEqual(['fallback', '']);
+        expect(wrong.fallback).toBeLessThanOrEqual(200);
+        await isRight(30_000);
+        expect([seen(), badge()]).toEqual(['L', '18']);
+    });
+    it.each([0, 20, 40, 60, 80, 100, 150])('the clip under it ends %i ms before its first frame', async (gap) => {
+        engine.hasFallback = true;
+        engine.liveStartMs = engine.endsAt - Date.now() + gap;
+        take('L');
+        await pass(engine.liveStartMs - 500);
+        await wrongFor(3000);
+        expect([seen(), badge()]).toEqual(['L', '18']);
+    });
+    it.each([200, 1000, 3000])('a live row over a live row, after %i ms', async (ms) => {
+        take('L');
+        await pass(2000);
+        engine.liveStartMs = ms;
+        take('M');
+        await isRight(ms + 3000);
+        expect([seen(), badge()]).toEqual(['M', rating('M')]);
+    });
+    it('the button over it, and Return', async () => {
+        take('L');
+        await pass(2000);
+        engine.liveStartMs = 1000;
+        aether.casparPlayoutService.cutToLive!().catch(() => {});
+        await pass(3000);
+        expect([engine.liveSeen, badge()]).toEqual(['STUDIO', '']);
+        aether.casparPlayoutService.returnFromLive!().catch(() => {});
+        await isRight(4000);
+        expect([seen(), badge()]).toEqual(['L', '18']);
+    });
+    it('a row without a rating', async () => {
+        await edit((rows) => rows.map((item) => item.id === 'L' ? { ...item, complianceRating: 'none' } : item));
+        engine.liveStartMs = 1000;
+        take('L');
+        await pass(500);
+        expect([seen(), badge()]).toEqual(['a', '16']);
+        await pass(1500);
+        expect([seen(), badge()]).toEqual(['L', '']);
+    });
+    it.each([0, 20, 100, 500, 990])('a take, or STOP, %i ms after it', async (gap) => {
+        engine.liveStartMs = 1000;
+        take('L');
+        await pass(gap);
+        take('b');
+        await pass(3000);
+        expect([seen(), badge()]).toEqual(['b', rating('b')]);
+        take('L');
+        await pass(gap);
+        press('STOP');
+        await pass(3000);
+        expect([seen(), badge()]).toEqual(['', '']);
+    });
+    it.each([
+        ['is refused', () => { engine.refusesLiveLines = () => true; }],
+        ['gets no answer, and did not run', () => { let left = 3; engine.refusesLiveLines = () => left-- > 0; }],
+        ['is taken, and its page does not draw', () => { engine.losesLiveBadge = () => true; }],
+    ])('the line for the first frame %s: it is there all the same', async (_, fault) => {
+        // After a STOP the logo has a page of its own.
+        press('STOP');
+        await pass(3000);
+        take('a');
+        await pass(2000);
+        fault();
+        engine.liveStartMs = 1000;
+        take('L');
+        await pass(1000);
+        // The next look, at most.
+        await wrongFor(2100);
+        await isRight(4000);
+        expect([seen(), badge()]).toEqual(['L', '18']);
+    });
+    it.each([500, 2500])('a new engine %i ms after it: the row comes back with it', async (gap) => {
+        engine.liveStartMs = 2000;
+        take('L');
+        await pass(gap);
+        engine.crash();
+        aether.casparPlayoutService.handleProcessStateEvent!({ state: 'crashed', exitCode: 1 } as any);
+        aether.isCasparConnected.value = false;
+        await pass(500);
+        engine.isDown = false;
+        aether.__forkTestHooks.engineInstanceChanged('test');
+        await pass(60_000);
+        expect([seen(), badge()], engine.log.join(', ')).toEqual(['L', '18']);
+    });
+    it.each([0, 20, 500])('the connection is lost %i ms after it, and comes back', async (gap) => {
+        engine.liveStartMs = 2000;
+        take('L');
+        await pass(gap);
+        aether.isCasparConnected.value = false;
+        await pass(700);
+        void aether.casparPlayoutService.connect();
+        await pass(20_000);
+        expect([seen(), badge()], engine.log.join(', ')).toEqual(['L', '18']);
+    });
+    it.each([500])('an Aether that opens again %i ms after it', async (gap) => {
+        engine.liveStartMs = 2000;
+        take('L');
+        await pass(gap);
+        const { context } = checkpoints.at(-1)!;
+        boot = {
+            previousHandled: false, crashLoop: false, previousSession: { clean: false },
+            previousCheckpoint: { writtenAtMs: Date.now(), onAir: { ...context.onAir, positionMs: 500, paused: false }, graphics: context.graphics },
+        };
+        aether.isCasparConnected.value = false;
+        await open();
+        void aether.casparPlayoutService.connect();
+        await pass(20_000);
+        expect([seen(), badge()], engine.log.join(', ')).toEqual(['L', '18']);
+    });
+    it('a take before it that has its first frame around the one of the source', async () => {
+        for (const start of [0, 40]) for (let ms = 1000; ms <= 1240; ms += 3) {
+            take('a');
+            await pass(1500);
+            Object.assign(engine, { startMs: ms, liveStartMs: start });
+            take('b');
+            await pass(100);
+            take('L');
+            await pass(4000);
+            expect([seen(), badge()], `${ms} ms, source ${start} ms: ${engine.log.join(', ')}`).toEqual(['L', '18']);
+            engine.startMs = 80;
+        }
+    });
+    it('the line comes when the source has its picture already', async () => {
+        engine.liveStartMs = 0;
+        take('L');
+        await isRight(4000, MOMENT);
+        expect([seen(), badge()]).toEqual(['L', '18']);
+    });
+});
+
 describe('the clip under a live row is seen again: its own rating, not the one of that row', () => {
     const cut = () => { aether.casparPlayoutService.cutToLive!().catch(() => {}); };
     const back = () => { aether.casparPlayoutService.returnFromLive!().catch(() => {}); };
@@ -1916,6 +2097,7 @@ describe('the clip under a live row is seen again: its own rating, not the one o
         await until(() => engine.live !== 'DECKLINK L');
         await pass(60);
         expect(engine.badge).toBe('16');
+        engine.liveStartMs = 40;
         back();
         await pass(2000);
         expect(seen()).toEqual(['L', '18']);

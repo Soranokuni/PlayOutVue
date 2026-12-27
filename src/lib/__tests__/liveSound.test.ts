@@ -13,6 +13,8 @@ describe('the sound under a live source', () => {
         hideBadge: say('badge off'),
         showBadge: async () => { await say('badge on')(); return 0; },
         isGone: async () => {},
+        drawRow: async () => {},
+        isRowSeen: async () => true,
         restore: say('on'),
         onLayer: async () => (!isKnown ? 'unknown' : isEmpty ? 'empty' : 'present'),
     });

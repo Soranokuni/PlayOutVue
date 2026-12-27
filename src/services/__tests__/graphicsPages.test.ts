@@ -226,6 +226,12 @@ function fakeInvoke(cmd: string, args: any = {}): unknown {
         }
         case 'caspar_fork_onair':
             meet(`ONAIR ${args.tag}`);
+            // A live source is on air at once here.
+            if (args.layer === 20) {
+                engine.lines.set(args.tag, JSON.parse(JSON.stringify(args.actions)));
+                firstFrame(args.tag);
+                return args.actions.map(() => ({ code: 202, body: '202 ONAIR RAN' }));
+            }
             engine.lines.set(args.tag, JSON.parse(JSON.stringify([...(engine.lines.get(args.tag) ?? []), ...args.actions])));
             return args.actions.map(() => ({ code: 202, body: '202 ONAIR OK' }));
         case 'caspar_clear_layer':
