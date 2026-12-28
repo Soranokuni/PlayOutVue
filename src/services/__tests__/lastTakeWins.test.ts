@@ -1697,6 +1697,29 @@ describe('the badge of the clip under the Live button', () => {
             await pass(3000);
             expect(isTagOff(), 'the show tag goes and comes back with the badge').toBe(isBadgeOff());
         });
+        describe('the row after a live row comes by itself as the button is pressed: neither its sound nor its badge stays under the source', () => {
+            // `startMs`: the clip shows its first frame after the source does.
+            it.each([80, 200, 400, 900].flatMap((startMs) => [0, 150].map((liveMs) => [startMs, liveMs] as const)))('its clip starts in %i ms, the source opens in %i ms', async (startMs, liveMs) => {
+                const wrong: string[] = [];
+                await edit((rows) => rows.map((item) => (item.id === 'L' ? { ...item, plannedDuration: 5 } : item)));
+                engine.random = seeded(startMs + liveMs);
+                for (let when = -260; when <= 200; when += 4) {
+                    Object.assign(engine, { startMs: 80, liveMs: 0, log: [] });
+                    take('L');
+                    await pass(5000 + when);
+                    Object.assign(engine, { startMs, liveMs });
+                    cut();
+                    await pass(5000);
+                    if (engine.live !== 'STUDIO' || !aether.isLiveActive.value || engine.volume || !isBadgeOff()) wrong.push(`${when} ms: on air ${engine.live || engine.onAir}, volume ${engine.volume}, badge ${isBadgeOff() ? 'off' : engine.badge}`);
+                    back();
+                    await pass(2000);
+                    if (engine.live || !engine.volume || isBadgeOff() || engine.badge !== rating(engine.onAir)) wrong.push(`${when} ms, after Return: ${engine.live || engine.onAir}, volume ${engine.volume}, badge ${isBadgeOff() ? 'off' : engine.badge}`);
+                    take('a');
+                    await pass(2000);
+                }
+                expect(wrong).toEqual([]);
+            }, 60_000);
+        });
         it('the show tag goes with the first frame of the source, and is back with the badge', async () => {
             engine.liveStartMs = 700;
             cut();
@@ -3028,6 +3051,18 @@ describe('the sound of the clip under a live source', () => {
         await pass(6000);
         expect([engine.onAir, engine.live]).toEqual(['c', '']);
         isRight();
+    });
+    it.each([45, 50])('Skip %i ms after the button, over a live row, is the newer order: the source of the button does not stay', async (gap) => {
+        const { advanceNext } = await import('../caspar');
+        engine.startMs = 80;
+        take('L');
+        await pass(2000);
+        engine.startMs = 400;
+        cut();
+        await pass(gap);
+        void advanceNext(false, null, true);
+        await pass(5000);
+        expect([engine.live, engine.onAir, engine.volume, aether.isLiveActive.value]).toEqual(['', 'd', 1, false]);
     });
     it('without a live source nothing about sound is sent with a take', async () => {
         const { invoke } = await import('@tauri-apps/api/core');

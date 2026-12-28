@@ -1237,12 +1237,14 @@ async function forkTake(
     if (isStale()) return null;
     // No live row can come from here on: it is older than this take, or this take is over.
     const live = liveLayer.last();
-    const clearsLive = !!live && !(hold.isAutomatic && live.by === 'button') && hold.order === liveOrders && liveLayer.nextTurn();
+    // A Live button on its way is newer than a take that came by itself, also one that began after it was pressed.
+    const isLast = hold.order === liveOrders && !(hold.isAutomatic && liveOnItsWay === liveOrders);
+    const clearsLive = !!live && !(hold.isAutomatic && live.by === 'button') && isLast && liveLayer.nextTurn();
     const extra: OnairAction[] = clearsLive
         ? [{ kind: 'command', cmd: `CLEAR ${PROGRAM_CHANNEL}-${CASPAR_LAYERS.live}` }]
         : [];
     // On the same frame. Also when nothing is up any more, and the sound is not back yet.
-    if (liveSound.isOff() && (clearsLive || (!liveLayer.last() && hold.order === liveOrders))) extra.push(...clipBackLines().map(asAction));
+    if (liveSound.isOff() && (clearsLive || (!liveLayer.last() && isLast))) extra.push(...clipBackLines().map(asAction));
     const graphics = await forkComplianceActions(item, tag);
     await attachForkOnair(tag, [...extra, ...graphics.actions]);
     // A newer take clears this background before it loads its own.
