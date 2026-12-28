@@ -1656,6 +1656,26 @@ async fn a_slow_engine_does_not_bring_a_take_after_its_end() {
     assert_eq!(fake.state().approved, [None, Some("operator".to_string())]);
 }
 
+/// It went up though its answer was lost, Aether started again, and the end comes during the check.
+#[tokio::test]
+async fn a_take_whose_end_comes_during_the_check_comes_down() {
+    let (fake, air) = (Fake::new(), Air::default());
+    take(&air, &fake, &fake.save("lower_third", "a")).await.unwrap();
+    let b = fake.save("next_up", "b");
+    fake.state().lose = Some(("ADD", true));
+    let by = By { requested: "claude", approved: Some("operator"), until: Some(fake.now() + 30 * SECOND) };
+    air.take_if(&fake, b, None, by, |_| Ok(())).await.unwrap_err();
+    let air = relaunched(&fake);
+    fake.pass(28 * SECOND);
+    fake.state().slow_paths = 8 * SECOND;
+    air.reconcile(&fake).await;
+    // Nobody asks for a check: the next answer of the engine starts it.
+    fake.pass(MINUTE);
+    air.seen(&fake).await;
+    tokio::time::sleep(LEFT).await;
+    assert_eq!((fake.picture(), titles(&air)), (vec![], vec![]));
+}
+
 #[tokio::test]
 async fn only_the_take_that_was_meant_is_lowered() {
     let (fake, air) = (Fake::new(), Air::default());

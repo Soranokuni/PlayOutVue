@@ -501,8 +501,10 @@ impl Bank {
                 }
             };
             tx.execute(
-                "UPDATE graphic SET name = ?2, folder = ?3, tags = ?4, thumb_asset = coalesce(?5, thumb_asset), updated_at = ?6 WHERE id = ?1",
-                params![id, name, folder, tags, graphic.thumb_asset, now_ms()],
+                // What the operator saves is theirs from then on, also with the content it had.
+                "UPDATE graphic SET name = ?2, folder = ?3, tags = ?4, thumb_asset = coalesce(?5, thumb_asset), updated_at = ?6,
+                 created_by = iif(created_by = 'mcp' AND ?7 = 'operator', 'operator', created_by) WHERE id = ?1",
+                params![id, name, folder, tags, graphic.thumb_asset, now_ms(), created_by],
             )?;
             let saved = find(&tx, &id)?;
             tx.commit()?;
@@ -516,6 +518,7 @@ impl Bank {
             find_editable(&tx, id)?;
             read_content(&tx, id, Some(version))?;
             set_current(&tx, id, version)?;
+            tx.execute("UPDATE graphic SET created_by = 'operator' WHERE id = ?1 AND created_by = 'mcp'", [id])?;
             let restored = find(&tx, id)?;
             tx.commit()?;
             Ok(restored)

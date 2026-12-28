@@ -647,7 +647,8 @@ impl Air {
                         // Also when it is refused: the next deploy may bring the page that is missing.
                         Err(Failure::Unreachable(why) | Failure::Refused(why)) => {
                             log::warn!("[Graphics] '{}' did not come back on layer {layer}: {why}", up.graphic.name);
-                            Slot { confirmed: false, ..slot }
+                            // One with an end may be up already. The next check looks at it again and takes it off after the end.
+                            Slot { confirmed: false, doubt: slot.doubt || up.until.is_some(), ..slot }
                         }
                     };
                     if slot.is_unlogged && next.confirmed {

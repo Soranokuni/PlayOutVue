@@ -67,15 +67,18 @@ pub async fn mcp_put_aside<R: Runtime>(app: AppHandle<R>, state: State<'_, McpSt
         false
     });
     if is_deleted {
+        state.requests.binned(&id);
         crate::graphics::changed(&app, Some(&subject_id));
     }
     Ok(PutAside { is_deleted })
 }
 
-/// The undo of a refusal: the graphic is back in the bank. `false`: only that, the time of the request is over.
+/// The undo of a refusal: the graphic is back in the bank, if the refusal had put it in the bin.
+/// `false`: only that, the time of the request is over.
 #[tauri::command]
 pub async fn mcp_bring_back<R: Runtime>(app: AppHandle<R>, state: State<'_, McpState>, id: String) -> Result<bool, String> {
-    let graphic = state.requests.graphic_of(&id)?;
-    crate::graphics::change(&app, move |bank| bank.undelete(&graphic)).await?;
+    if let Some(graphic) = state.requests.in_bin(&id)? {
+        crate::graphics::change(&app, move |bank| bank.undelete(&graphic)).await?;
+    }
     Ok(state.requests.bring_back(&app, &id))
 }

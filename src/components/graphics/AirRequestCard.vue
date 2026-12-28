@@ -8,7 +8,7 @@ import { minutes } from '../../lib/minutes';
 import { usePanelLayout } from '../../composables/usePanelLayout';
 import { graphicsOnAir, onGraphicsAir } from '../../services/graphicsAir';
 import { getGraphic } from '../../services/graphicsBank';
-import { airRequests, openedRequest, programName } from '../../services/mcpRequests';
+import { airRequests, openedRequest, programName, type AirRequest } from '../../services/mcpRequests';
 import { answerWithAir, answerWithNo, answerWithSave } from '../../composables/airRequestActions';
 import { useSettingsStore } from '../../stores/settings';
 import AppIcon from '../ui/AppIcon.vue';
@@ -53,7 +53,9 @@ watch(() => request.value?.id, (id) => {
 
 const leftSeconds = computed(() => Math.max(0, Math.ceil(((request.value?.endsAt ?? 0) - now.value) / 1000)));
 const left = computed(() => minutes(leftSeconds.value));
-const canAnswer = computed(() => isArmed.value && request.value?.state === 'waiting' && leftSeconds.value > 0);
+/** The answer on its way. Its second click is not an answer to anything. */
+const answered = ref<string | null>(null);
+const canAnswer = computed(() => isArmed.value && answered.value !== request.value?.id && request.value?.state === 'waiting' && leftSeconds.value > 0);
 const isLine = computed(() => {
   if (openedRequest.value === request.value?.id) return false;
   return settings.airRequestView === 'auto' ? height.value < TALL_PX : settings.airRequestView === 'line';
@@ -100,23 +102,32 @@ const warning = computed(() => {
 const width = computed(() => Math.min(360, leftWidth.value - 26) * (height.value < 760 ? 0.78 : 1));
 const bigWidth = computed(() => Math.min(1100, Math.round(window.innerWidth * 0.8)));
 
+const answer = async (how: (asked: AirRequest) => Promise<void>) => {
+  const asked = request.value;
+  if (!canAnswer.value || !asked) return;
+  answered.value = asked.id;
+  await how(asked);
+  if (answered.value === asked.id) answered.value = null;
+};
 /** A key gives a click without a count. */
 const yes = (event: MouseEvent) => {
-  if (event.detail === 0 || !canAnswer.value || !request.value) return;
-  void answerWithAir(request.value, onAir.value);
+  if (event.detail !== 0) void answer((asked) => answerWithAir(asked, onAir.value));
 };
-const save = () => { if (canAnswer.value && request.value) void answerWithSave(request.value); };
-const no = () => { if (canAnswer.value && request.value) void answerWithNo(request.value); };
+const save = () => void answer(answerWithSave);
+const no = () => void answer(answerWithNo);
 
 const onResize = () => { height.value = window.innerHeight; };
 let stop: (() => void) | null = null;
 let isGone = false;
 onMounted(async () => {
   window.addEventListener('resize', onResize);
-  const unlisten = await onGraphicsAir((next) => void readOnAir(next));
+  let hasHeard = false;
+  const unlisten = await onGraphicsAir((next) => { hasHeard = true; void readOnAir(next); });
   if (isGone) return unlisten();
   stop = unlisten;
-  void readOnAir(await graphicsOnAir());
+  const first = await graphicsOnAir();
+  // What came meanwhile is newer.
+  if (!hasHeard) void readOnAir(first);
 });
 onUnmounted(() => {
   isGone = true;

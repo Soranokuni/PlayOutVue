@@ -173,7 +173,7 @@ const MAX_ERROR_CHARS: usize = 300;
 
 /// An error can repeat what the client sent, at any length, or name a file of this PC. It goes to
 /// the client, into the list and into the log, on one line.
-fn short(why: &str) -> String {
+pub(super) fn short(why: &str) -> String {
     let is_path = |(at, _): &(usize, char)| {
         let rest = &why.as_bytes()[*at..];
         matches!(rest, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()) || rest.starts_with(br"\\")

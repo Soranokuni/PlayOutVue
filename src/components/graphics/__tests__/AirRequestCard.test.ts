@@ -112,6 +112,31 @@ it('the next one is not approved by a second click', async () => {
   expect(calls('mcp_approve').map((args) => args.id)).toEqual(['r-a', 'r-b']);
 });
 
+it('the second click of a double click is not a second answer', async () => {
+  for (const [button, cmd] of [['yes', 'mcp_approve'], ['save', 'mcp_put_aside'], ['no', 'mcp_put_aside']] as const) {
+    let go: (value: unknown) => void = () => {};
+    answer = () => new Promise((resolve) => { go = resolve; });
+    await open([request('a')]);
+    await arm();
+    invoke.mockClear();
+    for (const detail of [1, 2]) await card.get(`[data-testid=air-request-${button}]`).trigger('click', { detail });
+    expect(calls(cmd), button).toHaveLength(1);
+    go(cmd === 'mcp_approve' ? { taken: null, lowered: null } : { isDeleted: false });
+    await flushPromises();
+    card.unmount();
+  }
+});
+
+it('what went on air while the list was asked for is not lost', async () => {
+  let send: (value: unknown) => void = () => {};
+  invoke.mockImplementation((cmd: string, args: any) => (cmd === 'graphics_on_air' ? new Promise((resolve) => { send = resolve; }) : Promise.resolve(cmd === 'bank_get' ? subject(args.id) : [])));
+  await open([request('a')]);
+  await tell('graphics://air', [up('new')]);
+  send([up('old')]);
+  await flushPromises();
+  expect(card.text()).toContain('Φεύγει: Παλιό new');
+});
+
 it('never takes the focus', async () => {
   const field = document.body.appendChild(document.createElement('input'));
   field.focus();

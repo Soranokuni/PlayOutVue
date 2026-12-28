@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::tools::short;
 use crate::graphics::air::{AirGraphic, NotTaken, Taken};
 use crate::graphics::GraphicContent;
 
@@ -105,6 +106,8 @@ struct Request {
     ends: Instant,
     state: State,
     why: Option<String>,
+    /// The refusal put the graphic in the bin, so the undo of it brings the graphic back.
+    is_binned: bool,
 }
 
 /// For the card.
@@ -169,10 +172,12 @@ impl Requests {
                 old.end(State::Changed, Some("A newer request for the same graphic came.".into()));
             }
             let id: String = rand::random::<[u8; 8]>().iter().map(|b| format!("{b:02x}")).collect();
-            all.push(Request {
+            let request = Request {
                 id: id.clone(), client: client.into(), message: message.into(), wish, subject, ends: Instant::now() + waits,
-                state: State::Waiting, why: None,
-            });
+                state: State::Waiting, why: None, is_binned: false,
+            };
+            request.log();
+            all.push(request);
             // Never one that the operator still sees, however often a program asks anew.
             let is_answered = |r: &Request| !matches!(r.state, State::Waiting | State::Going);
             while all.len() > MAX_KEPT {
@@ -228,7 +233,7 @@ impl Requests {
                 _ => "This request was answered already.".into(),
             });
         }
-        request.state = next;
+        request.end(next, None);
         Ok((request.wish, request.subject.clone(), request.client.clone()))
     }
 
@@ -298,8 +303,16 @@ impl Requests {
         Ok(subject)
     }
 
-    pub fn graphic_of(&self, id: &str) -> Result<String, String> {
-        self.0.lock().iter().find(|r| r.id == id).map(|r| r.subject.id.clone()).ok_or_else(|| GONE.into())
+    /// Its graphic went to the bin with the refusal.
+    pub fn binned(&self, id: &str) {
+        if let Some(request) = self.0.lock().iter_mut().find(|r| r.id == id) {
+            request.is_binned = true;
+        }
+    }
+
+    /// The graphic that the undo of a refusal has to bring back from the bin. What the operator put there stays there.
+    pub fn in_bin(&self, id: &str) -> Result<Option<String>, String> {
+        self.0.lock().iter().find(|r| r.id == id).map(|r| r.is_binned.then(|| r.subject.id.clone())).ok_or_else(|| GONE.into())
     }
 
     /// The operator refused it by mistake. `false`: it is too late for that, and it stays as it is.
@@ -309,7 +322,8 @@ impl Requests {
             let Some(request) = all.iter_mut().find(|r| r.id == id && r.state == State::Refused && Instant::now() < r.ends) else {
                 return false;
             };
-            request.state = State::Waiting;
+            request.is_binned = false;
+            request.end(State::Waiting, None);
         }
         self.show(desk);
         true
@@ -326,9 +340,22 @@ impl Requests {
 }
 
 impl Request {
+    /// The only way from one state to another, so the log has them all.
     fn end(&mut self, state: State, why: Option<String>) {
         self.state = state;
         self.why = why;
+        self.log();
+    }
+
+    fn log(&self) {
+        log::info!("{}", self.line());
+    }
+
+    /// Who asked, for what, and how it stands. The names are of other people: quoted, on one line.
+    fn line(&self) -> String {
+        let Subject { id, version, name, .. } = &self.subject;
+        let why = self.why.as_deref().map(|why| format!(": {}", short(why))).unwrap_or_default();
+        format!("[MCP] request {} of {:?}, {:?} {name:?} ({id} version {version}): {:?}{why}", self.id, self.client, self.wish, self.state)
     }
 }
 
@@ -606,6 +633,32 @@ mod tests {
             assert_eq!((waiting.len(), studio.shown()), (1, waiting.clone()));
             requests.put_aside(&studio, &waiting[0], true).unwrap();
         }
+    }
+
+    /// Every answer goes through `end`, which writes this.
+    #[tokio::test]
+    async fn the_log_says_who_what_and_how_it_ended() {
+        let (requests, studio) = (Requests::default(), Studio::new(9));
+        let subject = Subject { name: "Guest\n[MCP] a made up line".into(), ..Subject::of(&content(1, "a")) };
+        let id = requests.ask(&studio, CLAUDE, "", Wish::Take, subject, WAITS).unwrap()["requestId"].as_str().unwrap().to_string();
+        let line = || requests.0.lock()[0].line();
+        for part in [id.as_str(), "\"claude\"", "Take", "Guest\\n", "version 1", "Waiting"] {
+            assert!(line().contains(part), "{part}: {}", line());
+        }
+        requests.end(&id, State::Failed, Some("not\nthere".into()));
+        assert!(line().ends_with("Failed: not there") && !line().contains('\n'), "{}", line());
+    }
+
+    #[tokio::test]
+    async fn only_what_the_refusal_put_in_the_bin_comes_back_from_it() {
+        let (requests, studio) = (Requests::default(), Studio::new(9));
+        let (id, _) = ask(&requests, &studio, WAITS);
+        requests.put_aside(&studio, &id, false).unwrap();
+        assert_eq!(requests.in_bin(&id), Ok(None));
+        requests.binned(&id);
+        assert!(requests.in_bin(&id).unwrap().is_some() && requests.bring_back(&studio, &id));
+        assert_eq!(requests.in_bin(&id), Ok(None));
+        assert!(requests.in_bin("none").is_err());
     }
 
     #[tokio::test]

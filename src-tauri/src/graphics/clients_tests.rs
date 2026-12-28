@@ -173,11 +173,20 @@ fn a_refused_proposal_goes_and_what_the_operator_touched_stays() {
     assert!(is_there(&only.id));
 
     type Touch = fn(&Bank, &str);
-    let touches: [(&str, Touch); 6] = [
+    let touches: [(&str, Touch); 8] = [
         ("saved", |bank, id| {
             let mine = super::super::SaveGraphic { kind: "overlay".into(), template_id: "playout/overlay".into(), ..super::super::tests::title(Some(id), "mine") };
             bank.save(&mine, "operator").unwrap();
         }),
+        ("saved as it was", |bank, id| {
+            let is = bank.get(id, None).unwrap();
+            let same = super::super::SaveGraphic {
+                kind: is.graphic.kind.clone(), template_id: is.graphic.template_id.clone(), data: is.data, style: is.style,
+                ..super::super::tests::title(Some(id), "other name")
+            };
+            assert_eq!(bank.save(&same, "operator").unwrap().current_version, is.content.version);
+        }),
+        ("an old version again", |bank, id| drop(bank.restore(id, 1).unwrap())),
         ("kept", |bank, id| bank.keep_proposal(id).unwrap()),
         ("in a folder", |bank, id| drop(bank.update_meta(id, &MetaPatch { folder: Some("Mine".into()), ..Default::default() }).unwrap())),
         ("on a key", |bank, id| drop(bank.update_meta(id, &MetaPatch { favorite: Some(Some(2)), ..Default::default() }).unwrap())),
