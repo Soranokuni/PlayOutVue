@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useSettingsStore } from '../../stores/settings';
-import { drawPreview, overlayPreview } from '../../lib/graphicsAir';
+import { drawPreview, fitOf, overlayPreview } from '../../lib/graphicsAir';
 
 /**
  * A graphic as it looks on air, small, drawn with the code of its page over a neutral picture. It
@@ -13,8 +13,11 @@ export interface PictureContent {
   style: Record<string, unknown>;
 }
 
-const props = defineProps<{ content?: PictureContent }>();
-const emit = defineEmits<{ (e: 'seen'): void }>();
+export type Fit = ReturnType<typeof fitOf>;
+
+/** `beside`: what is up at the same time, in other places. */
+const props = defineProps<{ content?: PictureContent; beside?: PictureContent[] }>();
+const emit = defineEmits<{ (e: 'seen'): void; (e: 'fit', fit: Fit): void }>();
 
 const settings = useSettingsStore();
 const frame = ref<HTMLElement | null>(null);
@@ -32,14 +35,21 @@ let draws = 0;
 const draw = async () => {
   const mine = ++draws;
   const content = props.content;
-  if (!isSeen.value || !content) return;
-  const preview = overlayPreview(content.kind, content.data, content.style, settings.cgAdvisoryConfig);
+  if (!isSeen.value) return;
+  if (!content) {
+    screen.value?.replaceChildren();
+    return;
+  }
+  const previewOf = (one: PictureContent) => overlayPreview(one.kind, one.data, one.style, settings.cgAdvisoryConfig);
+  const [preview, below] = [previewOf(content), (props.beside ?? []).map(previewOf)];
   // The texts are measured, so the letters they need have to be there.
-  await document.fonts?.load('700 88px Inter', preview.title + preview.subtitle).catch(() => {});
-  if (mine === draws && screen.value) drawPreview(screen.value, preview);
+  await document.fonts?.load('700 88px Inter', [preview, ...below].map((one) => one.title + one.subtitle).join('')).catch(() => {});
+  if (mine !== draws || !screen.value) return;
+  drawPreview(screen.value, preview, below);
+  emit('fit', fitOf(screen.value));
 };
 
-watch([isSeen, () => props.content, () => settings.cgAdvisoryConfig], draw, { flush: 'post' });
+watch([isSeen, () => props.content, () => props.beside, () => settings.cgAdvisoryConfig], draw, { flush: 'post' });
 
 onMounted(() => {
   if (typeof IntersectionObserver === 'undefined') {

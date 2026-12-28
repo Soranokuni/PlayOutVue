@@ -1,4 +1,5 @@
 import { watch } from 'vue';
+import { appProfile, saveAppProfile } from '../services/appProfile';
 import { isCasparConnected, isCasparPlaying } from '../services/caspar';
 import type { AirGraphic } from '../lib/graphicsAir';
 import { graphicLayerOf, isSamePlace } from '../lib/graphicsAir';
@@ -223,6 +224,40 @@ const commands: Record<string, (args: any) => unknown> = {
   },
 };
 
+/** What a program asked for (services/mcpRequests.ts). */
+let requests: any[] = [];
+const cards = () => requests.map(({ ends, ...card }) => ({ ...card, leftMs: Math.max(0, ends - Date.now()) }));
+const showCards = () => emit('mcp://requests', cards());
+const finish = (id: string) => {
+  const found = requests.find((one) => one.id === id);
+  if (!found) throw 'It has ended.';
+  requests = requests.filter((one) => one !== found);
+  showCards();
+  return found;
+};
+Object.assign(commands, {
+  mcp_requests: cards,
+  mcp_approve: async ({ id }: any) => {
+    const { wish, subject } = finish(id);
+    if (wish === 'take') return { taken: await commands.graphics_take!({ id: subject.id, version: subject.version, requestedBy: 'mcp' }), lowered: null };
+    return { taken: null, lowered: commands.graphics_down!({ layer: graphicLayerOf(subject.kind) }) };
+  },
+  mcp_put_aside: ({ id, keep }: any) => { finish(id); return { isDeleted: !keep }; },
+  mcp_bring_back: () => propose(),
+  set_app_profile: ({ modules }: any) => ({ ...appProfile.value, modules: modules ?? appProfile.value.modules }),
+});
+
+/** A program asks for the graphic at this place of the bank. `gfx.mcpOn()` first. */
+export function propose(at = 5, seconds = 120, wish: 'take' | 'down' = 'take', message = 'Ο τίτλος για τον καλεσμένο, όπως τον ζήτησες.', client = 'claude-ai') {
+  const { currentVersion, ...graphic } = bank[at]!;
+  const subject = { ...graphic, version: currentVersion, sha256: graphic.id, up: onAir.find((one) => one.id === graphic.id) ?? null };
+  requests = [...requests, { id: `r-${++ids}`, client, message, wish, subject, state: 'waiting', ends: Date.now() + seconds * 1000 }];
+  showCards();
+}
+
+/** As after the MCP module was turned on. */
+export const mcpOn = () => saveAppProfile({ modules: { ...appProfile.value.modules, mcp: true } });
+
 const order = () => {
   if (isEngineAway) throw 'CasparCG did not answer: not connected';
   if (!nextFailure) return;
@@ -234,6 +269,7 @@ const order = () => {
 export function start() {
   bank = [];
   onAir = [];
+  requests = [];
   nextFailure = '';
   isStuck = false;
   airDelay = 0;

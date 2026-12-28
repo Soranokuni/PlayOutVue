@@ -89,6 +89,7 @@ const ENUM_FIELDS: Record<string, readonly string[]> = {
     locale: ['el', 'en'],
     graphicsBarView: ['closed', 'names', 'pictures'],
     graphicsBarOpensWith: ['names', 'pictures'],
+    airRequestView: ['auto', 'line', 'card'],
 };
 
 const INT_FIELDS: Record<string, { min: number; max: number }> = {
@@ -254,6 +255,9 @@ export const useSettingsStore = defineStore('settings', {
         // Graphics bar under the rundown, and what its button and Ctrl+G open it with.
         graphicsBarView: 'closed' as GraphicsBarView,
         graphicsBarOpensWith: 'pictures' as Exclude<GraphicsBarView, 'closed'>,
+
+        /** How a graphic that a program suggests shows: a line, a card, or a card where there is room. */
+        airRequestView: 'auto' as 'auto' | 'line' | 'card',
 
         // Recycle Bin & Auto-Purge Policy ('disabled' | '1week' | '2weeks' | '3weeks' | '1month')
         recycleBinAutoPurge: 'disabled' as 'disabled' | '1week' | '2weeks' | '3weeks' | '1month',

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { message } from '@tauri-apps/plugin-dialog';
@@ -336,6 +336,8 @@ const workflowGuide = [
 
 // The library's width and its folded state live in `usePanelLayout`, shared
 // with the library header, Ctrl+B and Settings' "Reset panel sizes".
+/** Only with the MCP module is anything of it loaded. */
+const AirRequestCard = defineAsyncComponent(() => import('./components/graphics/AirRequestCard.vue'));
 const { leftWidth, libraryCollapsed, toggleLibraryCollapsed } = usePanelLayout();
 
 // Folding hides whatever had focus inside the library, and unfolding removes
@@ -1012,7 +1014,10 @@ onUnmounted(() => {
     
     <!-- The library stays mounted while folded, so its selection, scroll and
          open folders are where the operator left them. -->
-    <aside v-show="!libraryCollapsed" class="panel panel-library glass-panel"><MediaLibrary /></aside>
+    <aside v-show="!libraryCollapsed" class="panel panel-library glass-panel">
+      <MediaLibrary />
+      <AirRequestCard v-if="appProfile.modules.mcp" :rail="false" />
+    </aside>
     <aside v-if="libraryCollapsed" class="panel panel-library library-rail glass-panel" aria-label="Library (collapsed)">
       <button
         type="button"
@@ -1027,6 +1032,7 @@ onUnmounted(() => {
       <button type="button" class="btn btn--ghost library-rail-label" tabindex="-1" aria-hidden="true" @click="toggleLibraryCollapsed">
         Library
       </button>
+      <AirRequestCard v-if="appProfile.modules.mcp" rail />
     </aside>
     <div v-if="!libraryCollapsed" class="resizer resizer-left" v-tooltip="'Drag to resize · double-click to reset'" @mousedown="startResizeLeft" @dblclick="leftWidth = LIBRARY_WIDTH_DEFAULT"></div>
     <div v-else class="resizer-gap" aria-hidden="true"></div>
@@ -1400,7 +1406,9 @@ onUnmounted(() => {
 .ingest-shell-host {
   min-height: 100vh;
 }
-.panel-library  { grid-area: library; overflow:hidden; }
+.panel-library  { grid-area: library; overflow:hidden; display: flex; flex-direction: column; }
+/* The card of a program that asks for something sits below it and takes only what it needs. */
+.panel-library > .media-library-panel { flex: 1; min-height: 0; }
 /* Folded, the library is a rail one control wide: the expand button and the
    panel's name running down it, so the operator knows what is folded there. */
 .app-shell.is-library-collapsed {
