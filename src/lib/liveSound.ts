@@ -22,6 +22,10 @@ export function createLiveSound(engine: {
     isConnected: () => boolean;
     /** With the first frame of the source with this tag. An engine that does not have it any more does nothing. */
     cover: (tag: string, by: 'button' | 'row') => Promise<unknown>;
+    /** The badge of a row, with the first frame of its source with this tag. */
+    drawRow: (tag: string) => Promise<unknown>;
+    /** Whether the source of a row has had its first frame. Then what went with it is made sure of. */
+    isRowSeen: (tag: string) => Promise<boolean>;
     /** The badge alone, and now. */
     hideBadge: () => Promise<unknown>;
     /** Answers how long after it the badge is seen, in milliseconds. */
@@ -43,7 +47,7 @@ export function createLiveSound(engine: {
     /** How many ways back were asked for. */
     let debts = 0;
     /** The source that is up, and whether the engine knows what goes with its first frame. */
-    let tag: string | null = null, by: 'button' | 'row' | null = null, since = 0, isTold = false;
+    let tag: string | null = null, by: 'button' | 'row' | null = null, since = 0, isTold = false, isSeen = false;
     /** The last one that was asked for. */
     let asked: string | null = null;
     let last: Promise<unknown> = Promise.resolve();
@@ -115,6 +119,7 @@ export function createLiveSound(engine: {
             if (mine !== turn) return;
             if (seen !== 'empty') {
                 isBack = false;
+                if (tag && by === 'row' && !isSeen) void engine.isRowSeen(tag).then((isNow) => { if (mine === turn) isSeen = isNow; }, () => {});
                 if (isOwed) void pay(mine);
                 else if (!isTold && isDue(seen === 'present')) void cover(mine);
             } else if (!isUp) return void back();
@@ -133,15 +138,21 @@ export function createLiveSound(engine: {
     return {
         isOff: () => isOff,
         isBadgeOff: () => isBadgeOff,
+        /** Of the source that is up, or opens. */
+        tag: () => tag,
+        /** Of the source of a row whose first frame nobody has seen yet: what is drawn for the row goes with it. */
+        opening: () => by === 'row' && !isSeen ? tag : null,
         /** The tag of a source that is asked for now. */
         next: () => engine.isAble() ? asked = `live:${started}-${++sources}` : null,
         /** The engine took the source, or may have. Until its first frame the clip is seen and heard. */
         follow(source: string | null, who: 'button' | 'row') {
-            [asked, tag, by, since, isTold] = [source, source, who, Date.now(), false];
+            [asked, tag, by, since, isTold, isSeen] = [source, source, who, Date.now(), false, false];
             // Another engine leaves the sound, and a row has its own badge.
             if (!source && who === 'row' && !isBadgeOff) return void (turn += 1);
             isOff = isUp = true;
             const mine = ++turn;
+            // Whatever becomes of the sound: a row on air has its badge.
+            if (source && who === 'row') void engine.drawRow(source);
             // Refused, or not asked yet, on the way back of the button before it: a row has a badge of its own.
             if (who === 'row' && isBadgeOff) isOwed = true;
             void pay(mine).then(() => {

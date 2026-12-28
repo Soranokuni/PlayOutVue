@@ -919,6 +919,24 @@ const liveSound = createLiveSound({
         return attachForkOnair(tag, [`${SOUND_OF_CLIP} 0`, ...(by === 'button' ? badgeUnderLive(false) : [])].map(asAction), CASPAR_LAYERS.live)
             .finally(() => { if (by === 'button') tagUnderLive(false, tag); });
     },
+    async drawRow(tag) {
+        const item = liveLayer.last()?.item;
+        const early = liveRowEarly;
+        liveRowEarly = null;
+        if (item) await drawLiveRow(early?.token === playToken && early.item.id === item.id ? early.item : findLiveItemById(item.id) ?? item, tag);
+    },
+    async isRowSeen(tag) {
+        if (!await isLiveSeen(tag)) return false;
+        // The last word for the row counts, also when something else was drawn, or waited for this frame.
+        const waiting = liveRowWaiting();
+        const item = waiting ?? lastAppliedComplianceItem;
+        if (!item || item.id !== liveLayer.last()?.item?.id || liveSound.tag() !== tag) return false;
+        if (waiting) liveRowAsk = { item, tag, isDrawn: true };
+        // The page leaves the texts of the same row running. One page for everything would start them again.
+        const isRight = graphicsMode === 'combined' && (!badgePage.loaded || (liveRowLines?.tag === tag && liveRowLines.item === item));
+        if (!isRight) await drawGraphics(item, tag);
+        return true;
+    },
     hideBadge() {
         return sendAll(badgeUnderLive(false)).finally(() => tagUnderLive(false));
     },
@@ -1159,7 +1177,7 @@ async function forkComplianceActions(item: PlayoutItem, tag: string) {
     return { actions, record: { mode, addsTemplate, addsLogo, clearsLogo, ...style } };
 }
 
-async function attachForkOnair(tag: string, actions: OnairAction[], layer: number = CASPAR_LAYERS.video) {
+async function attachForkOnair(tag: string, actions: OnairAction[], layer: number = CASPAR_LAYERS.video): Promise<ForkReply[]> {
     const replies = await invoke<ForkReply[]>('caspar_fork_onair', {
         channel: PROGRAM_CHANNEL,
         layer,
@@ -1169,6 +1187,7 @@ async function attachForkOnair(tag: string, actions: OnairAction[], layer: numbe
     if (replies.some((reply) => reply.code >= 400)) {
         console.warn(`[CasparCG] ONAIR for ${tag} not attached: the item left the layer.`);
     }
+    return replies;
 }
 
 /**
@@ -1306,6 +1325,72 @@ function giveUpRetake(ended: EngineEvent) {
     playToken += 1;
     void followEngine(ended);
 }
+/** The source with this tag has had its first frame. */
+async function isLiveSeen(tag: string): Promise<boolean> {
+    const info = await invoke<ForkQueueInfo | null>('caspar_fork_probe', { channel: PROGRAM_CHANNEL, layer: CASPAR_LAYERS.live });
+    return info?.foreground?.tag === tag && info.foreground.starting === false;
+}
+/** What was asked for last for a live row, by Aether or by the operator, and whether that was drawn, or waits at the engine. */
+let liveRowAsk: { item: PlayoutItem; tag: string | null; isDrawn?: boolean } | null = null;
+/** What the operator asked for before the engine had the source of the row: the row starts with that. */
+let liveRowEarly: { item: PlayoutItem; token: number } | null = null;
+const liveRowToCome = (): PlayoutItem | null => {
+    const row = isForkMode() && !liveSound.tag() && currentKey ? findLiveItemById(currentKey) : null;
+    return row?.type === 'live' ? row : null;
+};
+/** What the engine was given last for the first frame of a source. */
+let liveRowLines: { item: PlayoutItem; tag: string } | null = null;
+/** Asked for the live row that is up or opens, and not drawn yet: a redraw may not take what it finds drawn for it. */
+const liveRowWaiting = (): PlayoutItem | null =>
+    (liveRowAsk?.tag && !liveRowAsk.isDrawn && liveRowAsk.tag === liveSound.tag() ? liveRowAsk.item : null);
+/**
+ * The rating of a live row goes on with the first frame of its source, or now if that is up: until
+ * then the clip under it is seen, with its own. A live row on air without its rating is worse than one
+ * that has it too early: what the engine does not take for sure is drawn now.
+ */
+async function drawLiveRow(item: PlayoutItem, tag: string | null): Promise<void> {
+    const ask: NonNullable<typeof liveRowAsk> = liveRowAsk = { item, tag };
+    try {
+        const isReady = arePagesLoaded();
+        if (tag && isReady) {
+            const lines = await forkComplianceActions(item, tag).catch(() => null);
+            // Something newer was asked for while a logo was read.
+            if (liveSound.tag() !== tag || liveRowAsk !== ask) return;
+            lastAppliedComplianceItem = item;
+            ask.isDrawn = true;
+            liveRowLines = { item, tag };
+            graphicsOrders += 1;
+            graphicsWanted = true;
+            const replies = lines && await attachForkOnair(tag, lines.actions, CASPAR_LAYERS.live).catch(() => null);
+            const isTaken = replies?.every(({ code }) => code < 400);
+            // The engine says yes to a line for a page that is not there any more, and it draws nothing.
+            if (isTaken && !await isPageGone()) return;
+            // It has gone already, and the clip under it is seen.
+            if (replies && !isTaken && await probeLayerOccupancy(CASPAR_LAYERS.live) === 'empty') return;
+            // The operator corrected or cleared it meanwhile.
+            const now = lastAppliedComplianceItem as PlayoutItem | null;
+            if (liveSound.tag() !== tag || !now || (now !== item && now.id === item.id)) return;
+        }
+        await casparPlayoutService.applyComplianceForItem?.(item, tag ?? undefined);
+        // What waited for the first frame before the page was loaded again finds a page now: this comes behind it.
+        if (tag && !isReady && arePagesLoaded() && liveSound.opening() === tag && liveRowAsk === ask && lastAppliedComplianceItem === item) await drawLiveRow(item, tag);
+    } catch (error) {
+        // The source is up: the row is on air, and its time runs.
+        forkFault(`The rating of the live row ${describeForkItem(item)} could not be drawn: ${String((error as any)?.message || error)}`, 'error');
+    }
+}
+/** The engine has lost a page that should be there. */
+async function isPageGone(): Promise<boolean> {
+    const pages = graphicsMode === 'split' ? [badgePage, logoPage] : [badgePage];
+    const there = await Promise.all(pages.map((page) => probeLayerOccupancy(page.layer).catch(() => 'unknown')));
+    return there.includes('empty');
+}
+/** Until the source of a live row opens: the clip under it has its own rating, and the fallback none. */
+async function ratingUntilLiveOpens(): Promise<(isWanted: () => boolean) => Promise<void>> {
+    if (lastAppliedComplianceItem?.type === 'live') return ratingUnderLive();
+    if (!await fallbackOnAir()) return async () => {};
+    return async (isWanted) => { if (isWanted()) await drawGraphics(idleStationIdItem()); };
+}
 const RATING_IS_DRAWN_MS = 400;
 /**
  * A live row draws its rating, also when a take over it or the Live button takes its place on the
@@ -1371,7 +1456,7 @@ async function followEngine(ended?: EngineEvent, before = forkForegroundTag): Pr
     // The live row before it is still up: the clip under it has nothing to say.
     if (await isLiveUp() && live?.by === 'row') {
         // A take that did not get so far may have drawn its rating.
-        if (token === playToken && live.item) await casparPlayoutService.applyComplianceForItem?.(live.item);
+        if (token === playToken && live.item) await drawLiveRow(findLiveItemById(live.item.id) ?? live.item, liveSound.tag());
         return;
     }
     if (token !== playToken) return;
@@ -1730,7 +1815,7 @@ function handleEngineEvent(event: EngineEvent) {
  */
 function onForkFallbackOnAir(event: EngineEvent) {
     // Under a live source nobody sees it. The graphics are those of the live row.
-    if (isOnAirLiveSource() && liveLayer.source.value) return;
+    if (isOnAirLiveSource() && liveLayer.source.value) return void clipEndedUnderLive();
     const wasOnFallback = isFallbackTag(forkForegroundTag);
     // With a take on its way, the current row is the one that comes, not the one that ended.
     const endedRow = !wasOnFallback && !forkPendingTakeTag && !isTakeOnItsWay() && isCasparPlaying.value ? currentKey : null;
@@ -1789,6 +1874,21 @@ async function fallbackOnAir(): Promise<EngineEvent | null> {
     const tag = info?.foreground?.tag;
     if (!info || !tag || !isFallbackTag(tag)) return null;
     return { seq: 0, kind: 'onair', tag, frame: 0, timeMs: 0, reason: 'ended', file: info.fallback.current ?? undefined };
+}
+
+/** The clip under a live row ended. While the source has not opened the fallback is seen, without the rating of that clip. */
+async function clipEndedUnderLive(): Promise<void> {
+    const [live, tag] = [liveLayer.source.value, liveSound.tag()];
+    if (live?.by !== 'row' || !live.item || !tag || !arePagesLoaded() || await isLiveSeen(tag).catch(() => true)) return;
+    if (liveSound.tag() !== tag) return;
+    const drawn = lastAppliedComplianceItem;
+    // The operator clears it at this moment.
+    if (!drawn) return;
+    await drawGraphics(idleStationIdItem());
+    // Its first frame may have come meanwhile. Also with another take on its way: until that is seen the row is on air.
+    // What the operator corrected or cleared meanwhile stays so.
+    const now = lastAppliedComplianceItem;
+    if (liveSound.tag() === tag && now) await drawLiveRow(liveRowAsk?.item.id === live.item.id ? liveRowAsk.item : live.item, tag);
 }
 
 /** The source of a live row was refused, and its rating is drawn: the fallback, if that is what is seen, has none. */
@@ -3727,8 +3827,11 @@ const idleStationIdItem = () => ({
 }) as any;
 
 /// What the graphics show now: the row on air, or nothing but the logo.
-const itemForGraphics = (): PlayoutItem =>
-    (lastAppliedComplianceItem && isCasparPlaying.value) ? lastAppliedComplianceItem : idleStationIdItem();
+const itemForGraphics = (): PlayoutItem => {
+    if (!lastAppliedComplianceItem || !isCasparPlaying.value) return idleStationIdItem();
+    const waiting = liveRowWaiting();
+    return waiting?.id === lastAppliedComplianceItem.id ? waiting : lastAppliedComplianceItem;
+};
 
 const pageOf = (draw: PageDraw) => (draw.page === 'logo' ? logoPage : badgePage);
 
@@ -3786,6 +3889,8 @@ async function drawGraphics(item: PlayoutItem, row?: string): Promise<void> {
     timelineTimers.forEach(clearTimeout);
     timelineTimers = [];
     lastAppliedComplianceItem = item;
+    // Nothing older waits for the row any more.
+    if (liveRowAsk?.item.id === item.id) liveRowAsk.isDrawn = true;
     graphicsWanted = true;
     const token = playToken;
     // A take that started after this order has sent its `PLAY`: its lines draw the
@@ -4644,15 +4749,17 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
 
         onAdvanceCallback?.(key);
         const forkVideo = isForkMode() && item.type !== 'live';
+        let drawUntilOpen: ((isWanted: () => boolean) => Promise<void>) | null = null;
         if (!forkVideo) {
             await letStopClearFirst();
             if (token !== playToken) return;
             if (isForkMode()) await clearTheWayForLive(() => token !== playToken);
             if (token !== playToken) return;
-            // After a clip that has ended, the fallback is seen until the source opens: the rating comes with it.
-            isLiveRatingLost = !isManual && isForkMode() && await fallbackOnAir() !== null;
+            isLiveRatingLost = false;
+            // Without its page the rating is loaded before the source opens: that takes longer than a frame.
+            if (isForkMode() && arePagesLoaded()) drawUntilOpen = await ratingUntilLiveOpens();
+            else if (!await applyComplianceForPlayback(item, token)) return;
             if (token !== playToken) return;
-            if (!await applyComplianceForPlayback(isLiveRatingLost ? idleStationIdItem() : item, token)) return;
         }
 
         // Synchronously persist playback state immediately at dispatch start
@@ -4677,6 +4784,8 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
             playStartTime.value = returningSince ?? Date.now();
             await liveLayer.clear();
             if (token !== playToken) return;
+            await drawUntilOpen?.(() => token === playToken);
+            if (token !== playToken) return;
             const isTakeWaiting = forkStartingTag !== null;
             try {
                 await liveLayer.play(liveCommand, { by: 'row', item });
@@ -4692,7 +4801,7 @@ async function playItemAt(index: number, token: number, isManual: boolean = fals
                 fallbackIsOver();
                 try {
                     if (isTakeWaiting) await dropTakeUnderLive(token);
-                    if (isLiveRatingLost) await applyComplianceForPlayback(item, token);
+                    if (isLiveRatingLost) await drawLiveRow(item, liveSound.tag());
                 } catch (error) {
                     // The source is up: the row is on air, and its time runs.
                     forkFault(`The rating of the live row ${describeForkItem(item)} could not be drawn: ${String((error as any)?.message || error)}`, 'error');
@@ -5928,22 +6037,38 @@ export const casparPlayoutService: PlayoutService = {
 
     /// Draws the graphics of `item`: badge, texts, logo and show tag. The button
     /// that shows the advisory again calls this too, so the texts start over.
-    async applyComplianceForItem(item) {
-        await drawGraphics(item);
+    async applyComplianceForItem(item, row) {
+        // A live row that opens: not over the clip under it, and not undone by what waits for its first frame.
+        const tag = row ? null : liveSound.opening();
+        if (!row && liveRowToCome()?.id === item.id) liveRowEarly = { item, token: playToken };
+        if (tag && item.id === liveLayer.last()?.item?.id) await drawLiveRow(item, tag);
+        else await drawGraphics(item, row);
     },
 
     /// Clears per-item compliance layers: 31 (rating), 32 (explanation), 34 (TP).
     /// The logo on layer 30 stays, with its tag, and the page of 32 comes back empty.
     async clearCompliance() {
         if (!isCasparConnected.value) return;
-        const item = itemForGraphics();
+        const openingTag = liveSound.opening();
+        const opening = openingTag ? liveLayer.last()?.item : undefined;
+        const toCome = opening ? null : liveRowToCome();
+        const item = opening ?? itemForGraphics();
+        const empty = { ...item, complianceRating: 'none' as const, complianceText: '__LOGO_ONLY__', complianceDescriptors: [] };
+        if (toCome) liveRowEarly = { item: { ...toCome, complianceRating: 'none', complianceText: '__LOGO_ONLY__', complianceDescriptors: [] }, token: playToken };
+        const ask: typeof liveRowAsk = opening ? liveRowAsk = { item: empty, tag: openingTag } : null;
         const logoStays = graphicsMode === 'split' && graphicsWanted;
         if (!logoStays) graphicsWanted = false;
         await clearBadge();
         // The engine may have cut meanwhile: then that row, with its badge.
         if (logoStays) {
-            await drawGraphics(lastAppliedComplianceItem
-                ?? { ...item, complianceRating: 'none', complianceText: '__LOGO_ONLY__', complianceDescriptors: [] });
+            await drawGraphics(lastAppliedComplianceItem ?? empty);
+            // What waits for the first frame of a live row would bring it back.
+            const tag = liveSound.opening();
+            if (tag && ask && liveRowAsk === ask && item.id === liveLayer.last()?.item?.id && lastAppliedComplianceItem === empty) await drawLiveRow(empty, tag);
+        } else if (ask && liveRowAsk === ask && !lastAppliedComplianceItem) {
+            // Its page is gone. One that is loaded before the source opens is empty too.
+            lastAppliedComplianceItem = empty;
+            ask.isDrawn = true;
         }
         pushCheckpoint('');
     },
