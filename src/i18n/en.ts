@@ -192,5 +192,7 @@ export const en: Record<MessageKey, string> = {
   'ask.refused': 'Refused: {name}',
   'ask.refusedDetail': 'It stays in the bank as it was.',
   'ask.refusedGone': 'It left the bank too.',
+  'ask.backLate': 'It is in the bank: {name}',
+  'ask.backLateDetail': 'The request ended meanwhile.',
   'ask.notAnswered': 'The answer did not go through',
 };

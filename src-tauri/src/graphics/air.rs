@@ -356,7 +356,7 @@ impl Air {
         }
         // No page of ours, or one that went away.
         if let Err(Failure::Refused(_)) = sent {
-            sent = add(station, layer, &data).await;
+            sent = add(station, layer, &data, by.until).await;
             loads += 1;
         }
         let is_same = before.as_ref().is_some_and(|g| g.id == content.graphic.id && g.version == content.content.version);
@@ -633,7 +633,7 @@ impl Air {
                     self.set(station, layer, Slot { up: None, confirmed: false, doubt: false, ..slot });
                 }
                 Found::Ours | Found::Empty => {
-                    let next = match add(station, layer, &now.data).await {
+                    let next = match add(station, layer, &now.data, up.until).await {
                         Ok(()) => Slot {
                             up: Some(Shown { seen_at: station.now(), until: None, ..now }),
                             confirmed: true,
@@ -694,12 +694,16 @@ async fn order<S: Station>(station: &S, cmd: String) -> Result<(), Failure> {
 }
 
 /// Loads the page with its data. Older files in the template folder stop it before anything is sent.
-async fn add<S: Station>(station: &S, layer: u16, data: &Value) -> Result<(), Failure> {
+async fn add<S: Station>(station: &S, layer: u16, data: &Value, until: Option<i64>) -> Result<(), Failure> {
     let paths = station.send("INFO PATHS".into()).await.map_err(Failure::Unreachable)?;
     if let Some(problem) = crate::caspar_config::engine_page_problem(&paths.body, &crate::caspar_config::OVERLAY).await {
         return Err(Failure::Refused(format!(
             "The template folder of CasparCG does not have the page of these graphics ({problem}). Press «Deploy templates» in the Settings and try again."
         )));
+    }
+    // A busy engine can take seconds for the question above.
+    if until.is_some_and(|until| station.now() >= until) {
+        return Err(Failure::Refused("The time of this request was over before CasparCG was free. Nothing went on air.".into()));
     }
     order(station, cg_add_cmd(PROGRAM_CHANNEL, layer, 1, TEMPLATE, true, &data.to_string())).await
 }

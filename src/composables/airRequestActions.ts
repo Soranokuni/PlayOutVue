@@ -27,6 +27,14 @@ export async function answerWithSave(request: AirRequest): Promise<void> {
   }
 }
 
+async function undoNo(request: AirRequest): Promise<void> {
+  try {
+    if (!(await bringRequestBack(request))) sayAboutGraphic(t('ask.backLate', { name: request.subject.name }), 'info', { detail: t('ask.backLateDetail') });
+  } catch (error) {
+    sayAboutGraphic(t('air.undoFailed'), 'info', { detail: rawErrorText(error) });
+  }
+}
+
 export async function answerWithNo(request: AirRequest): Promise<void> {
   const { name } = request.subject;
   try {
@@ -36,7 +44,7 @@ export async function answerWithNo(request: AirRequest): Promise<void> {
       timeoutMs: 9000,
       action: {
         label: t('common.undo'),
-        run: () => void bringRequestBack(request).catch((error) => sayAboutGraphic(t('air.undoFailed'), 'info', { detail: rawErrorText(error) })),
+        run: () => void undoNo(request),
       },
     });
   } catch (error) {

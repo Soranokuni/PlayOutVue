@@ -14,9 +14,10 @@ vi.mock('@tauri-apps/api/event', () => ({
   }),
 }));
 
+import { usePanelLayout } from '../../../composables/usePanelLayout';
 import { useSettingsStore } from '../../../stores/settings';
 import { clearToasts, runToastAction, toasts } from '../../../lib/toasts';
-import { followRequests, openedRequest } from '../../../services/mcpRequests';
+import { airRequests, followRequests, openedRequest } from '../../../services/mcpRequests';
 import AirRequestCard from '../AirRequestCard.vue';
 
 enableAutoUnmount(afterEach);
@@ -140,6 +141,32 @@ it('Save keeps it and Refuse can be undone', async () => {
   expect(calls('mcp_bring_back')).toEqual([{ id: 'r-b' }]);
 });
 
+it.each([
+  [true, []],
+  [false, ['Είναι στην τράπεζα: Τίτλος a']],
+])('the undo of a refusal says what it did (the card is back: %s)', async (isBack, said) => {
+  answer = (cmd) => (cmd === 'mcp_put_aside' ? { isDeleted: true } : cmd === 'mcp_bring_back' ? isBack : null);
+  await open([request('a')]);
+  await arm();
+  await card.get('[data-testid=air-request-no]').trigger('click');
+  await tell('mcp://requests', []);
+  runToastAction(toasts.value[0]!.id);
+  await flushPromises();
+  expect(toasts.value.map((toast) => toast.message)).toEqual(said);
+});
+
+it('a list that comes while the first one is still asked for is not lost', async () => {
+  stop();
+  let first!: (list: any[]) => void;
+  invoke.mockImplementation((cmd: string) => (cmd === 'mcp_requests' ? new Promise((resolve) => (first = resolve)) : Promise.resolve([])));
+  const following = followRequests();
+  await flushPromises();
+  await tell('mcp://requests', [request('b')]);
+  first([]);
+  stop = await following;
+  expect(airRequests.value.map((one) => one.id)).toEqual(['r-b']);
+});
+
 it('one that ends by itself says so, and one that the client took back does not', async () => {
   await open([request('a', { leftMs: 1000 }), request('b')]);
   await vi.advanceTimersByTimeAsync(1000);
@@ -160,6 +187,30 @@ it('a low window has one line, which opens the card of this one only', async () 
   expect(card.find('[data-testid=air-request]').exists()).toBe(true);
   await tell('mcp://requests', [request('b')]);
   expect(card.find('[data-testid=air-request-line]').exists()).toBe(true);
+});
+
+it('a double click on the line opens the card and answers nothing', async () => {
+  useSettingsStore().airRequestView = 'line';
+  await open([request('a')]);
+  await arm();
+  await card.get('[data-testid=air-request-line]').trigger('click', { detail: 1 });
+  for (const button of ['yes', 'save', 'no']) await card.get(`[data-testid=air-request-${button}]`).trigger('click', { detail: 2 });
+  expect([...calls('mcp_approve'), ...calls('mcp_put_aside')]).toEqual([]);
+  await arm();
+  await yes().trigger('click', { detail: 1 });
+  expect(calls('mcp_approve')).toHaveLength(1);
+});
+
+it('unfolding the library makes the buttons wait again', async () => {
+  await open([request('a')]);
+  await arm();
+  const { toggleLibraryCollapsed } = usePanelLayout();
+  toggleLibraryCollapsed();
+  await arm();
+  toggleLibraryCollapsed();
+  await flushPromises();
+  await yes().trigger('click', { detail: 1 });
+  expect(calls('mcp_approve')).toEqual([]);
 });
 
 it('what a program wrote is text, never a part of the page', async () => {

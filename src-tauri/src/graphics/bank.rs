@@ -580,7 +580,8 @@ impl Bank {
             }
             tx.execute(
                 "UPDATE graphic SET name = coalesce(?2, name), folder = coalesce(?3, folder), tags = coalesce(?4, tags),
-                    locked = coalesce(?5, locked), updated_at = ?6 WHERE id = ?1",
+                    locked = coalesce(?5, locked), updated_at = ?6,
+                    created_by = CASE created_by WHEN 'mcp' THEN 'operator' ELSE created_by END WHERE id = ?1",
                 params![id, name, folder, tags, patch.locked, now_ms()],
             )?;
             let changed = find(&tx, id)?;
@@ -609,16 +610,25 @@ impl Bank {
         })
     }
 
-    /// Only programs ever saved it, it was never on air, and the operator has not made it theirs.
-    pub fn is_only_a_proposal(&self, id: &str) -> Result<bool> {
+    /// Into the bin, if only programs ever saved it, it was never on air, and the operator has not
+    /// made it theirs. `false`: it stays.
+    pub fn delete_proposal(&self, id: &str) -> Result<bool> {
         self.with(|conn| {
-            Ok(conn.query_row(
-                "SELECT count(*) FROM graphic g WHERE id = ?1 AND deleted_at IS NULL AND locked = 0 AND favorite IS NULL
-                 AND NOT EXISTS (SELECT 1 FROM graphic_version v WHERE v.graphic_id = g.id AND v.created_by <> 'mcp')
-                 AND NOT EXISTS (SELECT 1 FROM onair_log l WHERE l.graphic_id = g.id)",
-                [id],
-                |r| r.get::<_, i64>(0),
+            Ok(conn.execute(
+                "UPDATE graphic SET deleted_at = ?2
+                 WHERE id = ?1 AND deleted_at IS NULL AND locked = 0 AND favorite IS NULL AND created_by = 'mcp'
+                 AND NOT EXISTS (SELECT 1 FROM graphic_version v WHERE v.graphic_id = graphic.id AND v.created_by <> 'mcp')
+                 AND NOT EXISTS (SELECT 1 FROM onair_log l WHERE l.graphic_id = graphic.id)",
+                params![id, now_ms()],
             )? > 0)
+        })
+    }
+
+    /// The operator keeps what a program made: from now on it is theirs.
+    pub fn keep_proposal(&self, id: &str) -> Result<()> {
+        self.with(|conn| {
+            conn.execute("UPDATE graphic SET created_by = 'operator' WHERE id = ?1 AND created_by = 'mcp'", [id])?;
+            Ok(())
         })
     }
 

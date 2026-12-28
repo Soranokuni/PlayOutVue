@@ -86,7 +86,7 @@ impl Subject {
     /// The same content, and for one that is on air the same take of it.
     fn is(&self, other: &Self) -> bool {
         let since = |subject: &Self| subject.up.as_ref().map(|up| up.since);
-        self.id == other.id && self.sha256 == other.sha256 && since(self) == since(other)
+        (&self.id, self.version, &self.sha256, since(self)) == (&other.id, other.version, &other.sha256, since(other))
     }
 }
 
@@ -140,16 +140,21 @@ pub struct Answered {
     pub lowered: Option<AirGraphic>,
 }
 
+/// The second lock is the turn of the lists that go to the card. See `show`.
 #[derive(Clone, Default)]
-pub struct Requests(Arc<Mutex<Vec<Request>>>);
+pub struct Requests(Arc<Mutex<Vec<Request>>>, Arc<Mutex<()>>);
 
 const GONE: &str = "There is no such request. Aether forgets them when it closes.";
 
 impl Requests {
-    /// The one that waits already, if the same is asked for twice.
-    pub fn ask<D: Desk>(&self, desk: &D, client: &str, message: &str, wish: Wish, subject: Subject, waits: Duration) -> Result<Value, String> {
+    /// The one that waits already, if the same is asked for twice. `may_ask` is looked at together with
+    /// the list, so a key that is revoked before that opens no card, and after it `drop_all` finds the card.
+    pub fn ask<D: Desk>(&self, desk: &D, (client, may_ask): (&str, &dyn Fn() -> bool), message: &str, wish: Wish, subject: Subject, waits: Duration) -> Result<Value, String> {
         let id = {
             let mut all = self.0.lock();
+            if !may_ask() {
+                return Err("Nobody was asked: the key was revoked, or the client left.".into());
+            }
             expire(&mut all);
             let is_same = |r: &&Request| r.state == State::Waiting && r.wish == wish && r.subject.is(&subject);
             if let Some(same) = all.iter().find(is_same) {
@@ -205,7 +210,9 @@ impl Requests {
             .collect()
     }
 
+    /// Read and sent as one thing: a list that was read earlier never comes to the card later.
     fn show<D: Desk>(&self, desk: &D) {
+        let _turn = self.1.lock();
         desk.show(self.cards());
     }
 
@@ -295,18 +302,17 @@ impl Requests {
         self.0.lock().iter().find(|r| r.id == id).map(|r| r.subject.id.clone()).ok_or_else(|| GONE.into())
     }
 
-    /// The operator refused it by mistake.
-    pub fn bring_back<D: Desk>(&self, desk: &D, id: &str) -> Result<(), String> {
+    /// The operator refused it by mistake. `false`: it is too late for that, and it stays as it is.
+    pub fn bring_back<D: Desk>(&self, desk: &D, id: &str) -> bool {
         {
             let mut all = self.0.lock();
-            let request = all.iter_mut().find(|r| r.id == id).ok_or(GONE)?;
-            if request.state != State::Refused || Instant::now() >= request.ends {
-                return Err("The time of this request is over.".into());
-            }
+            let Some(request) = all.iter_mut().find(|r| r.id == id && r.state == State::Refused && Instant::now() < r.ends) else {
+                return false;
+            };
             request.state = State::Waiting;
         }
         self.show(desk);
-        Ok(())
+        true
     }
 
     /// The key was revoked or the module switched off: nobody asks any more.
@@ -359,6 +365,7 @@ mod tests {
     use crate::graphics::{Graphic, GraphicVersion};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    const CLAUDE: (&str, &dyn Fn() -> bool) = ("claude", &|| true);
     const LONGEST_WAIT: Duration = Duration::from_secs(LONGEST);
 
     /// An air that waits for `gate`, and a bank with one graphic.
@@ -371,13 +378,18 @@ mod tests {
         now: Mutex<GraphicContent>,
         fails: AtomicBool,
         shown: Mutex<Vec<Card>>,
+        /// A longer list takes longer to arrive.
+        is_slow: AtomicBool,
+        /// What is to come down is not there any more.
+        is_down: AtomicBool,
     }
 
     impl Studio {
         fn new(gate: usize) -> Self {
             Self(Arc::new(Inner {
                 taken: AtomicUsize::default(), gate: tokio::sync::Semaphore::new(gate), now: Mutex::new(content(1, "a")),
-                fails: AtomicBool::default(), shown: Mutex::default(),
+                fails: AtomicBool::default(), shown: Mutex::default(), is_slow: AtomicBool::default(),
+                is_down: AtomicBool::default(),
             }))
         }
         fn taken(&self) -> usize {
@@ -403,9 +415,13 @@ mod tests {
             })
         }
         fn down(&self, _: &Subject, _: String) -> BoxFuture<'static, Result<bool, String>> {
-            Box::pin(async { Ok(true) })
+            let is_there = !self.0.is_down.load(Ordering::SeqCst);
+            Box::pin(async move { Ok(is_there) })
         }
         fn show(&self, cards: Vec<Card>) {
+            if self.0.is_slow.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5 * cards.len() as u64));
+            }
             *self.0.shown.lock() = cards;
         }
     }
@@ -426,7 +442,7 @@ mod tests {
     fn ask(requests: &Requests, studio: &Studio, waits: Duration) -> (String, String) {
         let subject = Subject::of(&studio.0.now.lock());
         let sha = subject.sha256.clone();
-        let answer = requests.ask(studio, "claude", "hello", Wish::Take, subject, waits).unwrap();
+        let answer = requests.ask(studio, CLAUDE, "hello", Wish::Take, subject, waits).unwrap();
         (answer["requestId"].as_str().unwrap().into(), sha)
     }
 
@@ -486,6 +502,55 @@ mod tests {
         assert_eq!((state(&requests, &id), studio.taken()), (json!("waiting"), 0));
     }
 
+    /// The same content once more as a newer version, for example restored: only that one can go on air.
+    #[tokio::test]
+    async fn a_newer_version_with_the_same_content_is_a_new_request() {
+        let (requests, studio) = (Requests::default(), Studio::new(9));
+        let (old, _) = ask(&requests, &studio, WAITS);
+        *studio.0.now.lock() = content(3, "a");
+        let (next, sha) = ask(&requests, &studio, WAITS);
+        assert_eq!((state(&requests, &old), studio.shown()), (json!("changed"), vec![next.clone()]));
+        requests.approve(&studio, &next, &sha).await.unwrap();
+        assert_eq!(studio.taken(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_revoked_key_asks_for_nothing_and_what_waited_is_over() {
+        let (requests, studio) = (Requests::default(), Studio::new(0));
+        let (waiting, sha) = ask(&requests, &studio, WAITS);
+        let mut other = Subject::of(&content(1, "a"));
+        other.id = "other".into();
+        let refused = requests.ask(&studio, CLAUDE, "", Wish::Take, other.clone(), WAITS).unwrap()["requestId"].as_str().unwrap().to_string();
+        requests.put_aside(&studio, &refused, false).unwrap();
+        requests.drop_all(&studio);
+        assert!(requests.approve(&studio, &waiting, &sha).await.is_err() && !requests.bring_back(&studio, &refused));
+        // One that was on its way in.
+        assert!(requests.ask(&studio, ("claude", &|| false), "", Wish::Take, other, WAITS).is_err());
+        assert_eq!((studio.shown().len(), studio.taken()), (0, 0));
+
+        // The operator had said yes already: it goes on air, once.
+        let (going, sha) = ask(&requests, &studio, WAITS);
+        let (press, ()) = tokio::join!(requests.approve(&studio, &going, &sha), async {
+            requests.drop_all(&studio);
+            studio.0.gate.add_permits(9);
+        });
+        press.unwrap();
+        assert_eq!((state(&requests, &going), studio.taken()), (json!("done"), 1));
+    }
+
+    #[tokio::test]
+    async fn off_takes_nothing_and_says_when_it_was_gone() {
+        for is_gone in [false, true] {
+            let (requests, studio) = (Requests::default(), Studio::new(9));
+            studio.0.is_down.store(is_gone, Ordering::SeqCst);
+            let subject = Subject::on_air(&content(1, "a"), AirGraphic { id: "g".into(), since: 5, ..Default::default() });
+            let sha = subject.sha256.clone();
+            let id = requests.ask(&studio, CLAUDE, "", Wish::Down, subject, WAITS).unwrap()["requestId"].as_str().unwrap().to_string();
+            assert_eq!(requests.approve(&studio, &id, &sha).await.is_ok(), !is_gone);
+            assert_eq!((state(&requests, &id), studio.taken()), (json!(if is_gone { "changed" } else { "done" }), 0));
+        }
+    }
+
     #[tokio::test]
     async fn they_queue_up_to_a_number_and_the_same_one_waits_once() {
         let (requests, studio) = (Requests::default(), Studio::new(9));
@@ -498,7 +563,7 @@ mod tests {
         for i in 0..9 {
             let mut other = Subject::of(&content(1, "a"));
             other.id = format!("other {i}");
-            assert_eq!(requests.ask(&studio, "claude", "", Wish::Take, other, WAITS).is_ok(), i < MAX_WAITING - 1);
+            assert_eq!(requests.ask(&studio, CLAUDE, "", Wish::Take, other, WAITS).is_ok(), i < MAX_WAITING - 1);
         }
         assert_eq!(studio.shown().len(), MAX_WAITING);
         // A program that asks anew again and again pushes out nothing that waits.
@@ -512,23 +577,54 @@ mod tests {
         assert!(studio.shown().is_empty());
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn the_last_list_that_the_card_gets_is_the_newest() {
+        let (requests, studio) = (Requests::default(), Studio::new(9));
+        studio.0.is_slow.store(true, Ordering::SeqCst);
+        let subject = |name: String| Subject { id: name, ..Subject::of(&content(1, "a")) };
+        for round in 0..10 {
+            let old: Vec<_> = (1..MAX_WAITING)
+                .map(|i| {
+                    let asked = requests.ask(&studio, CLAUDE, "", Wish::Take, subject(format!("{round} {i}")), WAITS).unwrap();
+                    asked["requestId"].as_str().unwrap().to_string()
+                })
+                .collect();
+            // All of them are answered while one more comes.
+            let work = old.into_iter().map(Some).chain([None]).map(|old| {
+                let (requests, studio, new) = (requests.clone(), studio.clone(), subject(format!("{round} new")));
+                tokio::spawn(async move {
+                    match old {
+                        Some(old) => drop(requests.put_aside(&studio, &old, true).unwrap()),
+                        None => drop(requests.ask(&studio, CLAUDE, "", Wish::Take, new, WAITS).unwrap()),
+                    }
+                })
+            });
+            for done in futures_util::future::join_all(work).await {
+                done.unwrap();
+            }
+            let waiting: Vec<_> = requests.cards().into_iter().map(|card| card.id).collect();
+            assert_eq!((waiting.len(), studio.shown()), (1, waiting.clone()));
+            requests.put_aside(&studio, &waiting[0], true).unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn an_answer_can_be_undone_only_after_a_refusal_and_in_time() {
         let (requests, studio) = (Requests::default(), Studio::new(9));
         let (id, sha) = ask(&requests, &studio, Duration::from_millis(80));
         requests.put_aside(&studio, &id, false).unwrap();
         assert!(requests.approve(&studio, &id, &sha).await.is_err());
-        requests.bring_back(&studio, &id).unwrap();
+        assert!(requests.bring_back(&studio, &id));
         assert_eq!((state(&requests, &id), studio.shown().len()), (json!("waiting"), 1));
         requests.put_aside(&studio, &id, false).unwrap();
         tokio::time::sleep(Duration::from_millis(120)).await;
-        assert!(requests.bring_back(&studio, &id).is_err());
+        assert!(!requests.bring_back(&studio, &id));
         assert_eq!((state(&requests, &id), studio.taken()), (json!("refused"), 0));
 
         studio.0.fails.store(true, Ordering::SeqCst);
         let (id, sha) = ask(&requests, &studio, WAITS);
         assert!(requests.approve(&studio, &id, &sha).await.is_err());
         assert_eq!(state(&requests, &id), "failed");
-        assert!(requests.bring_back(&studio, &id).is_err() && requests.approve(&studio, &id, &sha).await.is_err());
+        assert!(!requests.bring_back(&studio, &id) && requests.approve(&studio, &id, &sha).await.is_err());
     }
 }

@@ -68,7 +68,29 @@ pub struct Pass {
     key: watch::Receiver<Option<Key>>,
 }
 
+/// The key that somebody came in with. Says at once whether it is still the one, also before
+/// `is_revoked` had its turn.
+#[derive(Clone)]
+pub struct HeldKey(watch::Receiver<Option<Key>>);
+
+impl HeldKey {
+    pub fn is_good(&self) -> bool {
+        // The door is gone: so is the key.
+        self.0.has_changed().is_ok_and(|is_changed| !is_changed)
+    }
+}
+
+impl std::fmt::Debug for HeldKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HeldKey")
+    }
+}
+
 impl Pass {
+    pub fn key(&self) -> HeldKey {
+        HeldKey(self.key.clone())
+    }
+
     pub async fn is_revoked(&mut self) {
         // The door is gone: so is the key.
         let _ = self.key.changed().await;
@@ -246,11 +268,14 @@ mod tests {
             let headers = head(&[("host", "127.0.0.1:4383"), ("authorization", &format!("Bearer {token}"))]);
             let mut pass = door.admit(&headers, 4383).unwrap();
             assert!(tokio::time::timeout(Duration::from_millis(30), pass.is_revoked()).await.is_err(), "still good");
+            let key = pass.key();
+            assert!(key.is_good());
             if replaced {
                 assert_ne!(door.new_token(Permission::Read).unwrap(), token);
             } else {
                 door.revoke().unwrap();
             }
+            assert!(!key.is_good() && !pass.key().is_good(), "known at once");
             tokio::time::timeout(Duration::from_millis(30), pass.is_revoked()).await.expect("noticed");
             assert_eq!(door.admit(&headers, 4383).map(|p| p.may).unwrap_err(), 401);
             let door = after_a_restart(door);

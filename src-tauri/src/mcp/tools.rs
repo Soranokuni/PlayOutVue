@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 
+use super::door::HeldKey;
 use super::door::Permission::{self, Prepare, Read};
 use super::requests::{LONGEST, MAX_MESSAGE_CHARS, SHORTEST};
 use crate::graphics::{is_hidden, CLIENT_KINDS, MAX_TEXT_CHARS};
@@ -131,6 +132,7 @@ pub struct Caller {
     pub client: String,
     /// The key was revoked, the client left, or it took too long. Whoever writes looks at it right before.
     pub ended: CancellationToken,
+    pub key: HeldKey,
     /// One of the few that are worked on at the same time. It is free when the work has ended, which
     /// can be later than the answer.
     pub _turn: Arc<OwnedSemaphorePermit>,

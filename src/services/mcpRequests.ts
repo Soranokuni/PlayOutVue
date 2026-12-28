@@ -60,8 +60,14 @@ function show(next: Omit<AirRequest, 'endsAt'>[]): void {
 const answered = new Set<string>();
 
 export async function followRequests(): Promise<UnlistenFn> {
-  const stop = await listen<Omit<AirRequest, 'endsAt'>[]>('mcp://requests', (event) => show(event.payload));
-  show(await invoke<Omit<AirRequest, 'endsAt'>[]>('mcp_requests'));
+  let isTold = false;
+  const stop = await listen<Omit<AirRequest, 'endsAt'>[]>('mcp://requests', (event) => {
+    isTold = true;
+    show(event.payload);
+  });
+  const first = await invoke<Omit<AirRequest, 'endsAt'>[]>('mcp_requests');
+  // A list that came meanwhile is newer than this answer.
+  if (!isTold) show(first);
   return () => {
     stop();
     airRequests.value = [];
@@ -79,4 +85,5 @@ export const putRequestAside = ({ id }: AirRequest, keep: boolean) => {
   return invoke<{ isDeleted: boolean }>('mcp_put_aside', { id, keep });
 };
 
-export const bringRequestBack = ({ id }: AirRequest) => invoke<void>('mcp_bring_back', { id });
+/** `false`: the graphic is back in the bank, but the time of the request is over. */
+export const bringRequestBack = ({ id }: AirRequest) => invoke<boolean>('mcp_bring_back', { id });

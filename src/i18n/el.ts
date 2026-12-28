@@ -195,5 +195,7 @@ export const el = {
   'ask.refused': 'Απορρίφθηκε: {name}',
   'ask.refusedDetail': 'Μένει στην τράπεζα όπως ήταν.',
   'ask.refusedGone': 'Βγήκε και από την τράπεζα.',
+  'ask.backLate': 'Είναι στην τράπεζα: {name}',
+  'ask.backLateDetail': 'Το αίτημα έληξε στο μεταξύ.',
   'ask.notAnswered': 'Η απάντηση δεν έγινε',
 } as const;

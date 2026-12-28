@@ -56,20 +56,14 @@ pub struct PutAside {
 #[tauri::command]
 pub async fn mcp_put_aside<R: Runtime>(app: AppHandle<R>, state: State<'_, McpState>, id: String, keep: bool) -> Result<PutAside, String> {
     let subject = state.requests.put_aside(&app, &id, keep)?;
-    if keep || subject.up.is_some() {
+    if subject.up.is_some() {
         return Ok(PutAside { is_deleted: false });
     }
     let (subject_id, graphic) = (subject.id.clone(), subject.id);
-    let is_deleted = crate::graphics::run(&app, move |bank| {
-        let is_proposal = bank.is_only_a_proposal(&graphic)?;
-        if is_proposal {
-            bank.delete(&graphic)?;
-        }
-        Ok(is_proposal)
-    });
-    // It is refused all the same.
+    let is_deleted = crate::graphics::run(&app, move |bank| if keep { bank.keep_proposal(&graphic).map(|()| false) } else { bank.delete_proposal(&graphic) });
+    // It is answered all the same.
     let is_deleted = is_deleted.await.unwrap_or_else(|why| {
-        log::warn!("[MCP] A refused graphic stays in the bank: {why}");
+        log::warn!("[MCP] The bank did not hear the answer about a graphic: {why}");
         false
     });
     if is_deleted {
@@ -78,10 +72,10 @@ pub async fn mcp_put_aside<R: Runtime>(app: AppHandle<R>, state: State<'_, McpSt
     Ok(PutAside { is_deleted })
 }
 
-/// The undo of a refusal.
+/// The undo of a refusal: the graphic is back in the bank. `false`: only that, the time of the request is over.
 #[tauri::command]
-pub async fn mcp_bring_back<R: Runtime>(app: AppHandle<R>, state: State<'_, McpState>, id: String) -> Result<(), String> {
+pub async fn mcp_bring_back<R: Runtime>(app: AppHandle<R>, state: State<'_, McpState>, id: String) -> Result<bool, String> {
     let graphic = state.requests.graphic_of(&id)?;
     crate::graphics::change(&app, move |bank| bank.undelete(&graphic)).await?;
-    state.requests.bring_back(&app, &id)
+    Ok(state.requests.bring_back(&app, &id))
 }

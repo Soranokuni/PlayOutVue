@@ -176,12 +176,9 @@ impl<R: Runtime> Aether<R> {
 
     /// The card opens whole or not at all: nothing waits between the look at the key and the card.
     fn ask(&self, caller: &Caller, message: &str, seconds: Option<u64>, wish: Wish, subject: Subject) -> Result<Value, String> {
-        if caller.ended.is_cancelled() {
-            return Err("Nobody was asked: the key was revoked, or the client left.".into());
-        }
         let waits = seconds.map_or(WAITS, |seconds| Duration::from_secs(seconds.clamp(SHORTEST, LONGEST)));
         let message: String = graphics::one_line(message).chars().take(MAX_MESSAGE_CHARS).collect();
-        self.0.state::<super::McpState>().requests.ask(&self.0, &caller.client, &message, wish, subject, waits)
+        self.0.state::<super::McpState>().requests.ask(&self.0, (&caller.client, &|| !caller.ended.is_cancelled() && caller.key.is_good()), &message, wish, subject, waits)
     }
 
     async fn saved(

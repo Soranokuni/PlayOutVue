@@ -243,7 +243,10 @@ Object.assign(commands, {
     return { taken: null, lowered: commands.graphics_down!({ layer: graphicLayerOf(subject.kind) }) };
   },
   mcp_put_aside: ({ id, keep }: any) => { finish(id); return { isDeleted: !keep }; },
-  mcp_bring_back: () => propose(),
+  mcp_bring_back: () => {
+    propose();
+    return true;
+  },
   set_app_profile: ({ modules }: any) => ({ ...appProfile.value, modules: modules ?? appProfile.value.modules }),
 });
 

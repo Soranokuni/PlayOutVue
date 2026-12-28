@@ -22,7 +22,7 @@ import GraphicPicture, { type Fit, type PictureContent } from './GraphicPicture.
  */
 const props = defineProps<{ rail: boolean }>();
 const settings = useSettingsStore();
-const { leftWidth, toggleLibraryCollapsed } = usePanelLayout();
+const { leftWidth, libraryCollapsed, toggleLibraryCollapsed } = usePanelLayout();
 
 /** The buttons of a card that has just come in answer to nothing: the click was for the one before it. */
 const ARM_AFTER_MS = 800;
@@ -44,14 +44,11 @@ let arm: ReturnType<typeof setTimeout> | undefined;
 
 watch(() => request.value?.id, (id) => {
   clearInterval(tick);
-  clearTimeout(arm);
-  isArmed.value = false;
   isBig.value = false;
   fit.value = null;
   if (!id) return;
   now.value = performance.now();
   tick = setInterval(() => { now.value = performance.now(); }, 500);
-  arm = setTimeout(() => { isArmed.value = true; }, ARM_AFTER_MS);
 }, { immediate: true });
 
 const leftSeconds = computed(() => Math.max(0, Math.ceil(((request.value?.endsAt ?? 0) - now.value) / 1000)));
@@ -61,6 +58,13 @@ const isLine = computed(() => {
   if (openedRequest.value === request.value?.id) return false;
   return settings.airRequestView === 'auto' ? height.value < TALL_PX : settings.airRequestView === 'line';
 });
+
+// Also when the card opens from its line, or the library unfolds: a second click is for what was there.
+watch([() => request.value?.id, isLine, libraryCollapsed], () => {
+  clearTimeout(arm);
+  isArmed.value = false;
+  if (request.value) arm = setTimeout(() => { isArmed.value = true; }, ARM_AFTER_MS);
+}, { immediate: true });
 
 const who = computed(() => programName(request.value?.client ?? ''));
 
@@ -207,7 +211,7 @@ onUnmounted(() => {
 .ar header div b { font-size: var(--fs-sm); }
 .ar header div span { color: var(--text-secondary); }
 .ar em { font-style: normal; font-weight: var(--fw-bold); color: var(--accent-purple); }
-.ar-who { flex: none; padding: var(--space-1) var(--space-2); border-radius: var(--radius-sm); background: var(--accent-purple); color: var(--bg-primary); font-weight: var(--fw-bold); }
+.ar-who { flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: var(--space-1) var(--space-2); border-radius: var(--radius-sm); background: var(--accent-purple); color: var(--bg-primary); font-weight: var(--fw-bold); }
 .ar-left { font-family: var(--font-mono); color: var(--text-secondary); white-space: nowrap; }
 .ar-left.is-soon { color: var(--status-warning); }
 /* What a program wrote: three lines, whatever its length. */
@@ -221,8 +225,9 @@ onUnmounted(() => {
 .ar footer { display: flex; gap: var(--space-2); }
 .ar footer .btn { height: var(--control-h-md); padding: 0 var(--space-2); font-size: var(--fs-xs); }
 .ar-yes { flex: 1; border-color: transparent; background: var(--status-onair); color: var(--text-on-danger); }
+.ar-yes:hover:not(:disabled) { border-color: transparent; background: color-mix(in srgb, var(--status-onair) 86%, var(--text-on-danger)); }
 .ar-line { flex-direction: row; align-items: center; width: 100%; height: auto; padding: var(--space-2) var(--space-3); text-align: left; cursor: pointer; }
-.ar-line-text { flex: 1; min-width: 0; }
+.ar-line-text { flex: 1; min-width: 0; line-height: 1.25; }
 .ar-line-text b, .ar-line-text span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ar-rail { display: grid; place-items: center; gap: var(--space-1); width: 32px; height: auto; margin: var(--space-2) auto; padding: var(--space-2) 0; border: 1px solid var(--accent-purple); border-radius: var(--radius-md); background: var(--bg-active); color: var(--text-primary); cursor: pointer; }
 </style>
