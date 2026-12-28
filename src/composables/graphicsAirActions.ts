@@ -111,38 +111,46 @@ const undoLower = (lowered: AirGraphic[]) =>
 /** `onAir` is what the operator sees on air, to tell apart names that begin the same. */
 export async function takeToAir(id: string, version: number, name: string, onAir: Named[]): Promise<void> {
   try {
-    const { graphic, replaced, stillUp } = await takeGraphic(id, version);
-    const others = [graphic, ...replaced, ...onAir, ...(stillUp?.graphic ? [stillUp.graphic] : [])];
-    const names = replaced.map((one) => nameOnScreen(one, others)).join(', ');
-    const stuck = saysStillUp(stillUp, (up) => nameOnScreen(up, others));
-    sayAboutGraphic(t('air.taken', { name: nameOnScreen(graphic, others) }), stillUp ? 'warning' : 'success', {
-      // Two lines: with a warning, what it replaced is only in the hint.
-      detail: stuck || (names && t('air.replaced', { name: names })) || undefined,
-      hint: [
-        t('air.taken', { name: graphic.name }),
-        ...replaced.map((one) => t('air.replaced', { name: one.name })),
-        saysStillUp(stillUp, (up) => up.name),
-      ].filter(Boolean).join('\n'),
-      timeoutMs: UNDO_MS,
-      // Only this one puts something on air again.
-      action: { label: t('common.undo'), run: undoTake(graphic, replaced), pointerOnly: replaced.length > 0 },
-    });
+    sayTaken(await takeGraphic(id, version), onAir);
   } catch (error) {
-    notTaken(t('air.notTaken', { name: nameOnScreen({ id, name }, onAir) }), error, onAir, { id, version, name });
+    sayNotTaken({ id, version, name }, error, onAir);
   }
 }
+
+export const sayNotTaken = (asked: Pick<AirGraphic, 'id' | 'version' | 'name'>, error: unknown, onAir: Named[]) =>
+  notTaken(t('air.notTaken', { name: nameOnScreen(asked, onAir) }), error, onAir, asked);
+
+export function sayTaken({ graphic, replaced, stillUp }: TakenGraphic, onAir: Named[]): void {
+  const others = [graphic, ...replaced, ...onAir, ...(stillUp?.graphic ? [stillUp.graphic] : [])];
+  const names = replaced.map((one) => nameOnScreen(one, others)).join(', ');
+  const stuck = saysStillUp(stillUp, (up) => nameOnScreen(up, others));
+  sayAboutGraphic(t('air.taken', { name: nameOnScreen(graphic, others) }), stillUp ? 'warning' : 'success', {
+    // Two lines: with a warning, what it replaced is only in the hint.
+    detail: stuck || (names && t('air.replaced', { name: names })) || undefined,
+    hint: [
+      t('air.taken', { name: graphic.name }),
+      ...replaced.map((one) => t('air.replaced', { name: one.name })),
+      saysStillUp(stillUp, (up) => up.name),
+    ].filter(Boolean).join('\n'),
+    timeoutMs: UNDO_MS,
+    // Only this one puts something on air again.
+    action: { label: t('common.undo'), run: undoTake(graphic, replaced), pointerOnly: replaced.length > 0 },
+  });
+}
+
+export const sayLowered = (lowered: AirGraphic, onAir: Named[]) =>
+  sayAboutGraphic(t('air.lowered', { name: nameOnScreen(lowered, onAir) }), 'info', {
+    detail: t('air.loweredDetail'),
+    hint: lowered.name,
+    timeoutMs: UNDO_MS,
+    action: { label: t('common.undo'), run: undoLower([lowered]), pointerOnly: true },
+  });
 
 export async function lowerFromAir(graphic: AirGraphic, onAir: Named[]): Promise<void> {
   try {
     const lowered = await lowerGraphic(graphic.layer);
     forgetWaiting((waiting) => isSamePlace(waiting.layer, graphic.layer));
-    if (!lowered) return;
-    sayAboutGraphic(t('air.lowered', { name: nameOnScreen(lowered, onAir) }), 'info', {
-      detail: t('air.loweredDetail'),
-      hint: lowered.name,
-      timeoutMs: UNDO_MS,
-      action: { label: t('common.undo'), run: undoLower([lowered]), pointerOnly: true },
-    });
+    if (lowered) sayLowered(lowered, onAir);
   } catch (error) {
     failed(t('air.notLowered', { name: nameOnScreen(graphic, onAir) }), error, graphic.name);
   }

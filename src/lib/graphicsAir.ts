@@ -51,11 +51,23 @@ export function overlayPreview(
 /**
  * Draws it in `host` with the code of the page itself, at rest, in place of what is there. `host`
  * is a box of 1920x1080 in the document; make it small with a CSS transform. The texts are
- * measured, so wait for `document.fonts.ready` first. Returns whether there was something to draw.
+ * measured, so wait for `document.fonts.ready` first. `below` is up with it, in other places. Returns whether there was something to draw.
  */
-export function drawPreview(host: HTMLElement, preview: OverlayData): boolean {
+export function drawPreview(host: HTMLElement, preview: OverlayData, below: OverlayData[] = []): boolean {
   host.replaceChildren();
+  for (const other of below) {
+    const under = readOverlay(other);
+    if (under) drawOverlay(host, under);
+  }
   const overlay = readOverlay(preview);
   if (overlay) drawOverlay(host, overlay);
   return overlay !== null;
+}
+
+/** How the texts of the last graphic in `host` came out: all there, a lot smaller, or cut. */
+export function fitOf(host: HTMLElement): 'whole' | 'small' | 'cut' {
+  const lines = [...(host.lastElementChild?.querySelectorAll<HTMLElement>('*') ?? [])].filter((el) => el.textContent && !el.children.length);
+  if (lines.some((el) => el.scrollWidth > el.clientWidth + 1)) return 'cut';
+  // The box of a line keeps the height of its full size.
+  return lines.some((el) => (parseFloat(el.style.fontSize) * 1.15) / parseFloat(el.style.lineHeight) < 0.75) ? 'small' : 'whole';
 }

@@ -3,7 +3,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { ref } from 'vue';
 
 const heard = new Map<string, (event: { payload: any }) => void>();
-const invoke = vi.hoisted(() => vi.fn(async (_cmd: string, _args?: any): Promise<any> => null));
+const invoke = vi.hoisted(() => vi.fn(async (cmd: string, _args?: any): Promise<any> => (cmd === 'mcp_requests' ? [] : null)));
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 vi.mock('@tauri-apps/api/event', () => ({
   emit: vi.fn(),

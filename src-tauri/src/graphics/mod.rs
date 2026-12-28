@@ -31,7 +31,7 @@ pub(crate) use bank::KINDS;
 pub use upload::{Imported, Refusal, StationLogo};
 
 pub(crate) use bank::{now_ms, Bank, BankError, Result as BankResult};
-pub(crate) use clients::{Seen, StillWanted, KINDS as CLIENT_KINDS, MAX_TEXT_CHARS};
+pub(crate) use clients::{is_hidden, one_line, Seen, StillWanted, KINDS as CLIENT_KINDS, MAX_TEXT_CHARS};
 
 use base64::Engine;
 use serde::Serialize;
@@ -89,7 +89,7 @@ pub async fn place_logo_image<R: Runtime>(app: &AppHandle<R>, pages: PathBuf, im
 }
 
 /// Tells the screens to read again.
-fn changed<R: Runtime>(app: &AppHandle<R>, id: Option<&str>) {
+pub(crate) fn changed<R: Runtime>(app: &AppHandle<R>, id: Option<&str>) {
     if let Err(e) = app.emit(CHANGED_EVENT, id) {
         log::warn!("[GraphicsBank] the change was not announced: {e}");
     }

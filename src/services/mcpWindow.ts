@@ -1,6 +1,7 @@
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { currentCasparDurationMs, currentCasparMs, isCasparConnected, isCasparPlaying, isLiveActive } from './caspar';
+import { followRequests } from './mcpRequests';
 import { useRundownStore, type RundownItem } from '../stores/rundown';
 
 /**
@@ -71,7 +72,13 @@ function rundown() {
   };
 }
 
-export function answerMcp(): Promise<UnlistenFn> {
+/** Until it is stopped: answers questions about the rundown, and knows what waits for the operator. */
+export async function answerMcp(): Promise<UnlistenFn> {
+  const stops = await Promise.all([answerQuestions(), followRequests()]);
+  return () => stops.forEach((stop) => stop());
+}
+
+function answerQuestions(): Promise<UnlistenFn> {
   return listen<{ id: number; what: string }>('mcp://ask', ({ payload: { id, what } }) => {
     const answer = what === 'status' ? status() : what === 'rundown' ? rundown() : null;
     void invoke('mcp_answer', { id, answer });

@@ -52,6 +52,9 @@ fn a_name_is_given_only_to_what_was_read() {
     for read in [json!({ "name": "b" }), json!({ "name": "b", "updatedAt": made.updated_at }), json!({ "folder": "b", "title": "c" })] {
         assert!(bank.change_for_client(change(&made, read.clone()), YES).is_err(), "{read}");
     }
+    // Between the look and the write.
+    let next = super::super::tests::title(Some(&made.id), "b");
+    assert!(bank.save_over(&made, 1, &next, YES).is_err());
     let next = bank.change_for_client(change(&now, json!({ "name": "b", "updatedAt": now.updated_at })), YES).unwrap();
     assert_eq!((next.name.as_str(), next.current_version), ("b", 1));
 }
@@ -152,4 +155,50 @@ fn a_picture_passes_the_same_checks_and_there_is_an_end_to_them() {
     })
     .unwrap();
     assert_eq!(bank.picture_from_client("a.svg", &picture(2), YES).unwrap_err().code, "too_many");
+}
+
+/// What the operator refuses goes only if nobody but a program ever had anything to do with it.
+#[test]
+fn a_refused_proposal_goes_and_what_the_operator_touched_stays() {
+    let home = Home::new();
+    let bank = home.bank();
+    let made = || bank.create_for_client(new("overlay", "a"), YES).unwrap();
+    let is_there = |id: &str| bank.get(id, None).unwrap().graphic.deleted_at.is_none();
+
+    let only = made();
+    let only = bank.change_for_client(change(&only, json!({ "title": "b" })), YES).unwrap();
+    assert!(bank.delete_proposal(&only.id).unwrap() && !is_there(&only.id));
+    assert!(!bank.delete_proposal(&only.id).unwrap(), "it has gone already");
+    bank.undelete(&only.id).unwrap();
+    assert!(is_there(&only.id));
+
+    type Touch = fn(&Bank, &str);
+    let touches: [(&str, Touch); 8] = [
+        ("saved", |bank, id| {
+            let mine = super::super::SaveGraphic { kind: "overlay".into(), template_id: "playout/overlay".into(), ..super::super::tests::title(Some(id), "mine") };
+            bank.save(&mine, "operator").unwrap();
+        }),
+        ("saved as it was", |bank, id| {
+            let is = bank.get(id, None).unwrap();
+            let same = super::super::SaveGraphic {
+                kind: is.graphic.kind.clone(), template_id: is.graphic.template_id.clone(), data: is.data, style: is.style,
+                ..super::super::tests::title(Some(id), "other name")
+            };
+            assert_eq!(bank.save(&same, "operator").unwrap().current_version, is.content.version);
+        }),
+        ("an old version again", |bank, id| drop(bank.restore(id, 1).unwrap())),
+        ("kept", |bank, id| bank.keep_proposal(id).unwrap()),
+        ("in a folder", |bank, id| drop(bank.update_meta(id, &MetaPatch { folder: Some("Mine".into()), ..Default::default() }).unwrap())),
+        ("on a key", |bank, id| drop(bank.update_meta(id, &MetaPatch { favorite: Some(Some(2)), ..Default::default() }).unwrap())),
+        ("locked", |bank, id| drop(bank.update_meta(id, &MetaPatch { locked: Some(true), ..Default::default() }).unwrap())),
+        ("on air", |bank, id| {
+            let entry = super::super::OnAirEntry { graphic_id: id.into(), version: Some(1), layer: 38, action: "take".into(), requested_by: "operator".into(), approved_by: None, at: 1 };
+            bank.log_onair(&entry).unwrap();
+        }),
+    ];
+    for (what, touch) in touches {
+        let graphic = made();
+        touch(&bank, &graphic.id);
+        assert!(!bank.delete_proposal(&graphic.id).unwrap() && is_there(&graphic.id), "{what}");
+    }
 }

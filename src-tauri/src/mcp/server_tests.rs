@@ -29,7 +29,7 @@ impl Backend for Slow {
             let _open = self.gate.acquire().await;
             if tool.needs == Permission::Prepare {
                 if caller.ended.is_cancelled() {
-                    return Err("too late".into());
+                    return Err("too late:\n".repeat(500));
                 }
                 self.written.fetch_add(1, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -259,6 +259,7 @@ async fn what_writes_is_done_whole_or_not_at_all_and_is_seen() {
         assert!(bench.has_ended().await);
         let seen = bench.seen(1).await;
         assert_eq!((seen.len(), seen[0].tool, seen[0].error.is_none()), (1, "create_graphic", is_written), "{is_written} {off}");
+        assert!(seen[0].error.as_ref().is_none_or(|why| why.len() < 400 && !why.contains('\n')), "{:?}", seen[0].error);
         assert_eq!(bench.backend.written.load(Ordering::SeqCst), usize::from(is_written));
         bench.server = server;
     }
@@ -270,7 +271,7 @@ async fn what_writes_is_done_whole_or_not_at_all_and_is_seen() {
 async fn a_key_that_may_read_sees_only_what_reads() {
     let mut bench = Bench::new(9, LIMITS);
     let reads = ["get_status", "get_rundown", "list_graphics", "get_graphic", "render_preview", "list_templates", "get_brand_kit"];
-    let writes = ["create_graphic", "update_graphic", "duplicate_graphic", "restore_version", "import_asset"];
+    let writes = ["create_graphic", "update_graphic", "duplicate_graphic", "restore_version", "import_asset", "request_air", "request_off_air", "get_request"];
     let names = |answer: Value| -> Vec<String> {
         answer["result"]["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap().into()).collect()
     };

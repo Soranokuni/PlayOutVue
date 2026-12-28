@@ -1,6 +1,6 @@
 //! The graphics of the bar against an engine that keeps what is on its layers.
 
-use super::air::{Air, AirGraphic, Shown, Station};
+use super::air::{Air, AirGraphic, By, Shown, Station};
 use super::bank::{Bank, GraphicContent, OnAirEntry, SaveGraphic};
 use super::tests::Home;
 use crate::amcp::{AmcpResponse, AmcpStatus};
@@ -27,6 +27,8 @@ struct State {
     /// What the engine was told, without the questions.
     orders: Vec<String>,
     questions: usize,
+    /// How long the next `INFO PATHS` takes, in milliseconds.
+    slow_paths: i64,
     /// The connection is gone.
     is_away: bool,
     /// The next order that starts like this gets no reply. `true`: it runs all the same.
@@ -43,6 +45,8 @@ struct State {
     hold_pause: bool,
     look: Option<Value>,
     log: Vec<(String, String, String)>,
+    /// Who said yes, in the order of `log`.
+    approved: Vec<Option<String>>,
     kept: Vec<Shown>,
     /// How many times the checkpoint was given something.
     keeps: usize,
@@ -185,7 +189,13 @@ impl Station for Fake {
             return Err("connection lost".into());
         }
         if cmd.starts_with("INFO") {
-            self.state().questions += 1;
+            let mut state = self.state();
+            state.questions += 1;
+            if cmd == "INFO PATHS" {
+                let took = std::mem::take(&mut state.slow_paths);
+                state.clock += took;
+            }
+            drop(state);
             return match cmd.as_str() {
                 "INFO PATHS" => reply(201, &format!("INFO PATHS OK\r\n<paths><template-path>{}</template-path></paths>", self.0.home.0.join("template").display())),
                 _ => {
@@ -233,7 +243,9 @@ impl Station for Fake {
     }
     fn log(&self, entry: OnAirEntry) {
         self.0.bank.log_onair(&entry).unwrap_or(());
-        self.state().log.push((entry.action, entry.graphic_id, entry.requested_by));
+        let mut state = self.state();
+        state.approved.push(entry.approved_by);
+        state.log.push((entry.action, entry.graphic_id, entry.requested_by));
     }
     fn keep(&self, kept: Vec<Shown>) {
         let mut state = self.state();
@@ -1374,9 +1386,10 @@ async fn one_that_is_too_old_does_not_take_the_place_of_the_other() {
     let fake = Fake::new();
     let now = fake.now();
     let shown = |layer: u16, title: &str, since: i64, seen_at: i64| Shown {
-        graphic: AirGraphic { layer, id: title.into(), version: 1, kind: "x".into(), name: title.into(), title: title.into(), since, requested_by: String::new() },
+        graphic: AirGraphic { layer, id: title.into(), version: 1, kind: "x".into(), name: title.into(), title: title.into(), since, requested_by: String::new(), approved_by: None },
         data: json!({ "title": title }),
         seen_at,
+        until: None,
     };
     for (old, young) in [(36, 37), (37, 36)] {
         fake.restart();
@@ -1585,4 +1598,103 @@ async fn the_last_of_two_takes_with_a_lost_reply_wins() {
     air.reconcile(&fake).await;
     tokio::time::sleep(LEFT).await;
     assert_eq!((fake.picture(), titles(&air)), (one(36, "a"), one(36, "a")));
+}
+
+/// The yes of the operator to a program has an end. With the reply lost, the graphic comes on air
+/// before it or not at all, also when Aether starts again in between.
+#[tokio::test]
+async fn a_take_with_an_end_does_not_come_on_air_after_it() {
+    for case in 0..16 {
+        let [is_late, starts_again, did_run] = [1, 2, 4].map(|bit| case & bit != 0);
+        let next = if case & 8 == 0 { "next_up" } else { "breaking" };
+        let case = format!("late {is_late}, starts again {starts_again}, ran {did_run}, {next}");
+        let (fake, mut air) = (Fake::new(), Air::default());
+        take(&air, &fake, &fake.save("lower_third", "a")).await.unwrap();
+        let b = fake.save(next, "b");
+        fake.state().lose = Some(("ADD", did_run));
+        let by = By { requested: "claude", approved: Some("operator"), until: Some(fake.now() + 30 * SECOND) };
+        air.take_if(&fake, b, None, by, |_| Ok(())).await.unwrap_err();
+        if is_late {
+            fake.pass(31 * SECOND);
+        }
+        if starts_again {
+            air = relaunched(&fake);
+        }
+        air.reconcile(&fake).await;
+        tokio::time::sleep(LEFT).await;
+        let has = |title: &str| fake.picture().iter().any(|(_, shown)| shown == title);
+        assert_eq!(has("b"), !is_late, "{case}");
+        assert_eq!(titles(&air).iter().any(|(_, title)| title == "b"), !is_late, "{case}");
+        // The one beside it has a layer of its own, and it is known.
+        assert_eq!(has("a"), is_late && next == "breaking", "{case}");
+        // Once it is there it stays, and comes back with the engine like any other.
+        if !is_late {
+            fake.pass(MINUTE);
+            fake.restart();
+            air.reconcile(&fake).await;
+            assert!(has("b"), "{case}");
+        }
+    }
+}
+
+/// The engine answers, but after the end of the order.
+#[tokio::test]
+async fn a_slow_engine_does_not_bring_a_take_after_its_end() {
+    let (fake, air) = (Fake::new(), Air::default());
+    let (a, b) = (fake.save("lower_third", "a"), fake.save("next_up", "b"));
+    take(&air, &fake, &a).await.unwrap();
+    let by = |fake: &Fake| By { requested: "claude", approved: Some("operator"), until: Some(fake.now() + 5 * SECOND) };
+    fake.state().slow_paths = 8 * SECOND;
+    let why = air.take_if(&fake, b.clone(), None, by(&fake), |_| Ok(())).await.unwrap_err();
+    assert!(why.message.contains("time") && why.waiting.is_none());
+    air.reconcile(&fake).await;
+    assert_eq!((fake.picture(), titles(&air)), (one(36, "a"), one(36, "a")));
+
+    fake.state().slow_paths = 3 * SECOND;
+    air.take_if(&fake, b, None, by(&fake), |_| Ok(())).await.unwrap();
+    assert_eq!(fake.picture(), one(36, "b"));
+    assert_eq!(fake.state().approved, [None, Some("operator".to_string())]);
+}
+
+/// It went up though its answer was lost, Aether started again, and the end comes during the check.
+#[tokio::test]
+async fn a_take_whose_end_comes_during_the_check_comes_down() {
+    let (fake, air) = (Fake::new(), Air::default());
+    take(&air, &fake, &fake.save("lower_third", "a")).await.unwrap();
+    let b = fake.save("next_up", "b");
+    fake.state().lose = Some(("ADD", true));
+    let by = By { requested: "claude", approved: Some("operator"), until: Some(fake.now() + 30 * SECOND) };
+    air.take_if(&fake, b, None, by, |_| Ok(())).await.unwrap_err();
+    let air = relaunched(&fake);
+    fake.pass(28 * SECOND);
+    fake.state().slow_paths = 8 * SECOND;
+    air.reconcile(&fake).await;
+    // Nobody asks for a check: the next answer of the engine starts it.
+    fake.pass(MINUTE);
+    air.seen(&fake).await;
+    tokio::time::sleep(LEFT).await;
+    assert_eq!((fake.picture(), titles(&air)), (vec![], vec![]));
+}
+
+#[tokio::test]
+async fn only_the_take_that_was_meant_is_lowered() {
+    let (fake, air) = (Fake::new(), Air::default());
+    let (a, b) = (fake.save("lower_third", "a"), fake.save("next_up", "b"));
+    let first = take(&air, &fake, &a).await.unwrap().graphic.since;
+    take(&air, &fake, &b).await.unwrap();
+    fake.pass(SECOND);
+    let second = take(&air, &fake, &a).await.unwrap().graphic.since;
+    let by = By { requested: "claude", approved: Some("operator"), until: None };
+    assert_eq!(air.lower_this(&fake, &a, first, by).await, Ok(false));
+    assert_eq!(titles(&air), one(36, "a"));
+    assert_eq!(air.lower_this(&fake, &a, second, by).await, Ok(true));
+    assert!(titles(&air).is_empty());
+}
+
+#[test]
+fn a_checkpoint_of_an_earlier_build_is_read_and_the_new_parts_are_left_out() {
+    let old = json!({ "layer": 36, "id": "g", "version": 2, "kind": "clock", "name": "n", "title": "t", "since": 5, "requestedBy": "operator", "data": {}, "seenAt": 7 });
+    let shown: Shown = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!((shown.until, shown.graphic.approved_by.clone()), (None, None));
+    assert_eq!(serde_json::to_value(&shown).unwrap(), old);
 }
